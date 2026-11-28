@@ -14,18 +14,25 @@ internal readonly struct LoadProgress
     }
 
     public CancellationToken CancellationToken { get; }
+    public bool IsReported => _reportProgress is not null;
 
     public static LoadProgress Unreported(CancellationToken cancellationToken = default)
         => new(cancellationToken, null);
 
-    public void Report(double progress)
+    public static double Normalize(double progress)
     {
         if (!double.IsFinite(progress))
         {
             throw new ArgumentOutOfRangeException(nameof(progress), "load progress must be finite");
         }
 
-        _reportProgress?.Invoke(Math.Clamp(progress, 0d, 1d));
+        return Math.Clamp(progress, 0d, 1d);
+    }
+
+    public void Report(double progress)
+    {
+        progress = Normalize(progress);
+        _reportProgress?.Invoke(progress);
     }
 
     public LoadProgress Slice(double start, double end)
@@ -45,13 +52,19 @@ internal readonly struct LoadProgress
             return new LoadProgress(CancellationToken, null);
         }
 
-        return new LoadProgress(
-            CancellationToken,
-            progress => reportProgress(start + ((end - start) * Math.Clamp(progress, 0d, 1d))));
+        return new LoadProgress(CancellationToken, progress => reportProgress(progress switch
+        {
+            <= 0d => start,
+            >= 1d => end,
+            _ => Math.Clamp(start + ((end - start) * progress), start, end),
+        }));
     }
 
     public LoadProgressPlan CreatePlan(double totalWeight = 100d)
         => new(this, totalWeight);
+
+    public static int GetReportInterval(int total)
+        => Math.Clamp(total / 100, 1, 256);
 
     public void ReportItems(int completed, int total, int reportInterval = 256)
     {

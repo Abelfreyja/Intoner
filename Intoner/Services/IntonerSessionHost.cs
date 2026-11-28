@@ -16,34 +16,40 @@ internal sealed class IntonerSessionHost : IAsyncDisposable
     private readonly EditorChatCommands _commands;
     private int _disposed;
 
-    private IntonerSessionHost(AsyncServiceScope scope, EditorChatCommands commands)
+    public IntonerSession Session { get; }
+
+    private IntonerSessionHost(AsyncServiceScope scope, IntonerSession session, EditorChatCommands commands)
     {
         _scope = scope;
+        Session = session;
         _commands = commands;
     }
 
-    public static async Task<IntonerSessionHost> CreateAsync(IServiceProvider provider)
+    public static async Task<IntonerSessionHost> PrepareAsync(IServiceProvider provider, CancellationToken cancellationToken)
     {
         AsyncServiceScope scope = provider.CreateAsyncScope();
 
         try
         {
             IServiceProvider scopedProvider = scope.ServiceProvider;
-            await Task.Run(() =>
+            await Task.Run(async () =>
             {
                 _ = scopedProvider.GetRequiredService<IObjectLayoutRecoveryService>().TryPrepareSession();
-                _ = scopedProvider.GetRequiredService<FurnitureEmoteGuard>();
-                _ = scopedProvider.GetRequiredService<ObjectSoundService>();
-                _ = scopedProvider.GetRequiredService<CameraCollisionService>();
-            }).ConfigureAwait(false);
-            await scopedProvider.GetRequiredService<FurnitureEmoteGuard>().StartAsync().ConfigureAwait(false);
-            await scopedProvider.GetRequiredService<ObjectLayoutService>().StartAsync().ConfigureAwait(false);
-            await scopedProvider.GetRequiredService<CameraCollisionService>().StartAsync().ConfigureAwait(false);
-            await scopedProvider.GetRequiredService<ObjectSoundService>().StartAsync().ConfigureAwait(false);
-            IntonerSession session = await Task.Run(() => scopedProvider.GetRequiredService<IntonerSession>()).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                var emoteGuard = scopedProvider.GetRequiredService<FurnitureEmoteGuard>();
+                var sound = scopedProvider.GetRequiredService<ObjectSoundService>();
+                var collision = scopedProvider.GetRequiredService<CameraCollisionService>();
+                var layouts = scopedProvider.GetRequiredService<ObjectLayoutService>();
+
+                await emoteGuard.StartAsync(cancellationToken).ConfigureAwait(false);
+                await layouts.StartAsync(cancellationToken).ConfigureAwait(false);
+                await collision.StartAsync(cancellationToken).ConfigureAwait(false);
+                await sound.StartAsync(cancellationToken).ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false);
+            IntonerSession session = await Task.Run(() => scopedProvider.GetRequiredService<IntonerSession>(), cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             EditorChatCommands commands = scopedProvider.GetRequiredService<EditorChatCommands>();
-            session.Start();
-            return new IntonerSessionHost(scope, commands);
+            return new IntonerSessionHost(scope, session, commands);
         }
         catch
         {

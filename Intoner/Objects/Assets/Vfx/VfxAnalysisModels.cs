@@ -75,7 +75,6 @@ internal enum VfxAnalysisFeatures : ushort
     AllStopOnHide     = 1 << 2,
     UsesWaterLayer    = 1 << 3,
     UsesScreenLayer   = 1 << 4,
-    StrongContextPath = 1 << 5,
     BoundTimelineItem = 1 << 6,
 }
 
@@ -106,7 +105,8 @@ internal readonly record struct VfxLoopFacts(
         => Behavior == VfxLoopBehavior.Permanent;
 }
 
-internal sealed record VfxBinderFacts(
+[StructLayout(LayoutKind.Auto)]
+internal readonly record struct VfxBinderFacts(
     int Count,
     int TimelineCount,
     VfxBinderTypes Types,
@@ -228,9 +228,6 @@ internal sealed record VfxAnalysis(
     public bool UsesScreenLayer
         => FeatureFlags.HasAny(VfxAnalysisFeatures.UsesScreenLayer);
 
-    public bool HasStrongContextPath
-        => FeatureFlags.HasAny(VfxAnalysisFeatures.StrongContextPath);
-
     public bool HasBoundTimelineItems
         => FeatureFlags.HasAny(VfxAnalysisFeatures.BoundTimelineItem);
 
@@ -244,10 +241,12 @@ internal sealed record VfxAnalysis(
         => SchedulerTriggerCount > 0
          && SchedulerItemCount == 0;
 
+    public bool HasContent
+        => EmitterCount > 0 || ParticleCount > 0 || ModelCount > 0;
+
     public bool HasRenderableContent
-        => EmitterCount > 0
-         || ParticleCount > 0
-         || ModelCount > 0;
+        => ParticleCount > 0
+         && (ParticleTypes & ~(VfxParticleTypes.Parameter | VfxParticleTypes.Reserve0)) != VfxParticleTypes.None;
 }
 
 internal static class VfxAnalysisFlagExtensions

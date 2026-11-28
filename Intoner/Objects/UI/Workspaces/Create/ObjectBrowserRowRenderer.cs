@@ -24,6 +24,7 @@ internal sealed class ObjectBrowserRowRenderer
     {
         public required string Id { get; init; }
         public required string Title { get; init; }
+        public string? TitleSuffix { get; init; }
         public required string Detail { get; init; }
         public required bool Selected { get; init; }
         public EditorBadge? TrailingBadge { get; init; }
@@ -125,7 +126,7 @@ internal sealed class ObjectBrowserRowRenderer
         float titleWidth = MathF.Max(
             1f,
             contentRight - contentMinX - titleIconMetrics.Size.X - titleIconSpacing);
-        string title = EditorTextUtility.ClipTextToWidth(row.Title, titleWidth);
+        (string title, bool titleClipped) = EditorTextUtility.ClipTextToWidthResult(row.Title, titleWidth);
         Vector2 titlePosition = new(contentMinX, min.Y + padY);
         drawList.AddText(titlePosition, ImGui.GetColorU32(text), title);
 
@@ -147,6 +148,17 @@ internal sealed class ObjectBrowserRowRenderer
                         row.TitleIconTooltip,
                         options: new IntonerTooltipOptions { Accent = iconColor });
                 }
+            }
+        }
+
+        if (row.TitleSuffix is { Length: > 0 } suffix && !titleClipped)
+        {
+            float suffixX = titlePosition.X + ImGui.CalcTextSize(title).X + titleIconSpacing + titleIconMetrics.Size.X + padX;
+            float suffixWidth = contentRight - suffixX;
+            if (suffixWidth >= EditorLayout.Scaled(44f))
+            {
+                drawList.AddText(new Vector2(suffixX, titlePosition.Y), ImGui.GetColorU32(Vector4.Lerp(disabledText, text, 0.30f)),
+                    EditorTextUtility.ClipTextToWidth(suffix, suffixWidth));
             }
         }
 

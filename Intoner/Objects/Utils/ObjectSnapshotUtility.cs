@@ -6,10 +6,6 @@ namespace Intoner.Objects.Utils;
 
 internal static class ObjectSnapshotUtility
 {
-    /// <summary> copies snapshots with fresh ids, remapping internal attachments and clearing external attachments </summary>
-    public static bool TryCopyWithNewIds(IReadOnlyList<ObjectSnapshot> snapshots, out List<ObjectSnapshot> copies)
-        => TryCopyWithNewIds(snapshots, [], out copies, out _);
-
     /// <summary> copies objects and groups together, detaching membership and attachments outside the copied set </summary>
     public static bool TryCopyWithNewIds(
         IReadOnlyList<ObjectSnapshot> snapshots,
@@ -41,12 +37,7 @@ internal static class ObjectSnapshotUtility
 
             if (model is FurnitureModel { AttachmentParentId: { } parentId } furniture)
             {
-                model = furniture with
-                {
-                    AttachmentParentId = copiedIds.TryGetValue(parentId, out Guid copiedParentId)
-                        ? copiedParentId
-                        : null,
-                };
+                model = RemapFurnitureAttachment(furniture, parentId, copiedIds);
             }
 
             copies.Add(snapshot with
@@ -59,6 +50,14 @@ internal static class ObjectSnapshotUtility
         groupCopies = groups.Select(group => group with { Id = groupIds[group.Id] }).ToList();
 
         return true;
+    }
+
+    public static FurnitureModel RemapFurnitureAttachment(
+        FurnitureModel model, Guid? sourceParentId, IReadOnlyDictionary<Guid, Guid> copiedIds)
+    {
+        Guid? parentId = sourceParentId is { } sourceId && copiedIds.TryGetValue(sourceId, out Guid copiedParentId)
+            ? copiedParentId : null;
+        return model.AttachmentParentId == parentId ? model : model with { AttachmentParentId = parentId };
     }
 
     public static bool IsCollectionOnlyChange(ObjectSnapshot previousSnapshot, ObjectSnapshot nextSnapshot)

@@ -1,35 +1,85 @@
+using Intoner.Objects.Utils;
+using System.Collections.Frozen;
+using System.Runtime.CompilerServices;
+
 namespace Intoner.Objects.Library;
 
 /// <summary> provides read-only queries over an object library snapshot </summary>
 internal static class ObjectLibraryQuery
 {
+    private static readonly ConditionalWeakTable<ObjectLibrarySnapshot, ExactPresetIndex> ExactPresets = new();
+    private static readonly ConditionalWeakTable<ObjectLibrarySnapshot, FrozenDictionary<ObjectLibraryPreset, IReadOnlyList<ObjectLibraryEntry>>> Sources = new();
+
+    private sealed class SourceComparer : IEqualityComparer<ObjectLibraryPreset>
+    {
+        public static readonly SourceComparer Instance = new();
+
+        public bool Equals(ObjectLibraryPreset? left, ObjectLibraryPreset? right)
+            => ReferenceEquals(left, right) || left is not null && right is not null && ObjectLibraryRules.HasSameSource(left, right);
+
+        public int GetHashCode(ObjectLibraryPreset preset)
+        {
+            HashCode hash = new();
+            hash.Add(preset.Kind);
+            hash.Add(ObjectSnapshotUtility.GetDeclaredRootResourcePath(preset.Model), StringComparer.OrdinalIgnoreCase);
+            return hash.ToHashCode();
+        }
+    }
+
+    private sealed record PresetMatches(ObjectLibraryPreset Preset, IReadOnlyList<ObjectLibraryEntry> Entries);
+
+    private sealed class ExactPresetIndex(ObjectLibrarySnapshot library)
+    {
+        private readonly FrozenDictionary<ObjectLibraryPreset, IReadOnlyList<ObjectLibraryEntry>> _entries = IndexPresets(library);
+        private PresetMatches? _lastNormalizedMatches;
+
+        public IReadOnlyList<ObjectLibraryEntry> Find(ObjectLibraryPreset preset)
+        {
+            if (Volatile.Read(ref _lastNormalizedMatches) is { } previous && previous.Preset == preset)
+            {
+                return previous.Entries;
+            }
+
+            _ = ObjectLibraryRules.TryNormalizePreset(preset, out ObjectLibraryPreset? normalized);
+            IReadOnlyList<ObjectLibraryEntry> matches = normalized is not null
+                ? _entries.GetValueOrDefault(normalized) ?? []
+                : [];
+
+            if (!ReferenceEquals(preset, normalized))
+            {
+                Volatile.Write(ref _lastNormalizedMatches, new PresetMatches(preset, matches));
+            }
+
+            return matches;
+        }
+    }
+
     public static IReadOnlyList<ObjectLibraryEntry> FindEntries(
         ObjectLibrarySnapshot library,
-        ObjectLibraryPreset preset)
-    {
-        if (!ObjectLibraryRules.TryNormalizePreset(preset, out ObjectLibraryPreset? normalizedPreset))
-        {
-            return [];
-        }
-
-        return library.Entries
-            .Where(candidate => candidate.Preset == normalizedPreset)
-            .ToArray();
-    }
+        ObjectLibraryPreset? preset)
+        => preset is null || library.Entries.Count == 0
+            ? [] : ExactPresets.GetValue(library, static snapshot => new(snapshot)).Find(preset);
 
     public static IReadOnlyList<ObjectLibraryEntry> FindEntriesBySource(
         ObjectLibrarySnapshot library,
         ObjectLibraryPreset preset)
     {
-        if (!ObjectLibraryRules.TryNormalizePreset(preset, out ObjectLibraryPreset? normalizedPreset))
+        if (library.Entries.Count == 0 || !ObjectLibraryRules.TryNormalizePreset(preset, out ObjectLibraryPreset? normalizedPreset))
         {
             return [];
         }
 
-        return library.Entries
-            .Where(candidate => ObjectLibraryRules.HasSameSource(candidate.Preset, normalizedPreset))
-            .ToArray();
+        return Sources.GetValue(library, static snapshot => IndexPresets(snapshot, SourceComparer.Instance))
+            .GetValueOrDefault(normalizedPreset) ?? [];
     }
+
+    private static FrozenDictionary<ObjectLibraryPreset, IReadOnlyList<ObjectLibraryEntry>> IndexPresets(
+        ObjectLibrarySnapshot library,
+        IEqualityComparer<ObjectLibraryPreset>? comparer = null)
+        => library.Entries.GroupBy(static entry => entry.Preset, comparer)
+            .ToFrozenDictionary(static entries => entries.Key,
+                static entries => (IReadOnlyList<ObjectLibraryEntry>)Array.AsReadOnly(entries.ToArray()),
+                comparer);
 
     public static ObjectLibraryEntry? FindEntry(ObjectLibrarySnapshot library, Guid entryId)
         => library.Entries.FirstOrDefault(candidate => candidate.Id == entryId);

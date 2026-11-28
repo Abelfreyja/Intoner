@@ -1,22 +1,18 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Utility.Raii;
-using Dalamud.Interface.Utility;
 using Dalamud.Interface;
+using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using Intoner.Objects.Catalog;
 using Intoner.Objects.Library;
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
 using Intoner.Objects.UI.Components;
-using Intoner.Objects.Utils;
 using System.Numerics;
 
 namespace Intoner.Objects.UI;
 
 internal sealed class CreateWorkspace
 {
-    private readonly IObjectSceneView _sceneView;
-    private readonly IObjectLayoutManager _layoutManager;
-    private readonly LayoutActions _layoutActions;
     private readonly IObjectHousingModePolicy _housingModePolicy;
     private readonly EditorOverlayLayer _editorOverlayLayer;
     private readonly SceneTransformEditor _transformEditor;
@@ -26,14 +22,13 @@ internal sealed class CreateWorkspace
     private readonly CreateBrowserSelection _browserSelection;
     private readonly ObjectCreationDraft _draft;
     private readonly ObjectPreviewRenderer _preview;
-    private readonly ObjectCreateActions _createActions;
+    private readonly CreatePlacementControls _placementControls;
     private readonly ObjectCatalogBrowser _catalogBrowser;
     private readonly ObjectLibraryBrowser _libraryBrowser;
-    private (long Revision, Guid? LayoutId, IReadOnlyList<string> Folders)? _placementFolders;
+    private readonly LibraryPresetMenu _presetMenu;
     private const string PreviewControlsText = "drag to rotate | scroll to zoom | double click to reset";
 
     public CreateWorkspace(
-        IObjectSceneView sceneView,
         IObjectHousingModePolicy housingModePolicy,
         EditorOverlayLayer editorOverlayLayer,
         SceneTransformEditor transformEditor,
@@ -43,15 +38,11 @@ internal sealed class CreateWorkspace
         CreateBrowserSelection browserSelection,
         ObjectCreationDraft draft,
         ObjectPreviewRenderer preview,
-        ObjectCreateActions createActions,
+        CreatePlacementControls placementControls,
         ObjectCatalogBrowser catalogBrowser,
         ObjectLibraryBrowser libraryBrowser,
-        IObjectLayoutManager layoutManager,
-        LayoutActions layoutActions)
+        LibraryPresetMenu presetMenu)
     {
-        _sceneView             = sceneView;
-        _layoutManager         = layoutManager;
-        _layoutActions         = layoutActions;
         _housingModePolicy     = housingModePolicy;
         _editorOverlayLayer    = editorOverlayLayer;
         _transformEditor       = transformEditor;
@@ -61,9 +52,23 @@ internal sealed class CreateWorkspace
         _browserSelection      = browserSelection;
         _draft                 = draft;
         _preview               = preview;
-        _createActions         = createActions;
+        _placementControls     = placementControls;
         _catalogBrowser        = catalogBrowser;
         _libraryBrowser        = libraryBrowser;
+        _presetMenu            = presetMenu;
+    }
+
+    internal void DrawBrowser(ObjectCatalogData catalog)
+    {
+        ObjectCatalogBrowser.ActiveCatalog activeCatalog = _catalogBrowser.ResolveActiveCatalog(catalog);
+
+        if (_browserSelection.Source == CreateBrowserSelection.CreateBrowserSource.Library)
+        {
+            _libraryBrowser.DrawObjectLibraryBrowser(activeCatalog.Count);
+            return;
+        }
+
+        _catalogBrowser.DrawCatalogPanel(activeCatalog);
     }
 
     private void DrawCreateHero(FontAwesomeIcon icon, string title, string description)
@@ -105,39 +110,12 @@ internal sealed class CreateWorkspace
             });
     }
 
-    private void DrawBottomAlignedCreateActionHost(string id, float hostHeight, Action content)
-    {
-        var style = ImGui.GetStyle();
-        using var zeroVerticalPadding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(style.WindowPadding.X, 0f));
-        using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
-        using var child = ImRaii.Child(
-            $"##{id}",
-            new Vector2(0f, EditorLayout.Positive(hostHeight)),
-            false,
-            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse | ImGuiWindowFlags.NoBackground);
-        if (!child)
-        {
-            return;
-        }
-
-        content();
-        var bottomInset = ResolveCreateActionHostBottomInset();
-        if (bottomInset > 0f)
-        {
-            ImGui.Dummy(new Vector2(0f, bottomInset));
-        }
-
-        _editorOverlayLayer.CaptureCurrentWindow();
-    }
-
     private void DrawScrollableCreateSettingsCard(string id, float height, Action content)
-        => DrawScrollableCreateCard(id, height, null, content, ThemeColors.AccentPrimary);
-
-    private void DrawScrollableCreateCard(string id, float height, Action? drawHeader, Action content, Vector4 accent)
     {
-        var background = ThemeColors.ButtonDefault with { W = 0.24f };
-        var rounding = EditorLayout.Scaled(8f);
-        var padding = EditorLayout.ResolveObjectListCardPadding();
+        Vector4 accent = ThemeColors.AccentPrimary;
+        Vector4 background = ThemeColors.ButtonDefault with { W = 0.24f };
+        float rounding = EditorLayout.Scaled(8f);
+        Vector2 padding = EditorLayout.ResolveObjectListCardPadding();
 
         EditorCard.DrawPanelCard(
             id,
@@ -148,9 +126,7 @@ internal sealed class CreateWorkspace
             height,
             () =>
             {
-                var contentStartY = ImGui.GetCursorPosY();
-                drawHeader?.Invoke();
-                var innerHeight = EditorLayout.ResolveScrollableCardInnerHeight(height, padding, contentStartY);
+                float innerHeight = EditorLayout.Positive(height - (padding.Y * 2f) - ImGui.GetStyle().ItemSpacing.Y);
 
                 using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
                 _preview.ResetHover();
@@ -171,126 +147,18 @@ internal sealed class CreateWorkspace
             });
     }
 
-    private static float MeasureCreateActionCardHeight()
-    {
-        var paddingY = EditorLayout.Scaled(8f);
-        var wrapperSpacingY = ImGui.GetStyle().ItemSpacing.Y * 2f;
-        return (paddingY * 2f) + EditorButton.PrimaryHeight + wrapperSpacingY;
-    }
-
-    private static float MeasureCreateActionHostHeight()
-    {
-        return MeasureCreateActionCardHeight() + ResolveCreateActionHostBottomInset();
-    }
-
-    private static float ResolveCreateActionHostBottomInset()
-    {
-        return ImGui.GetStyle().ItemSpacing.Y;
-    }
-
-    private void DrawCreateActionCard(
-        string id,
-        string label,
-        string description,
-        Guid? selectedLayoutId,
-        string selectedFolderPath,
-        bool enabled,
-        Action onClick)
-    {
-        EditorCard.DrawPanelCard(
-            $"create-action-{id}",
-            ThemeColors.AccentPrimary with { W = 0.14f },
-            ThemeColors.AccentPrimary with { W = 0.32f },
-            EditorLayout.Scaled(8f),
-            EditorLayout.ResolveObjectListCardPadding(),
-            () =>
-            {
-                var buttonGap = EditorLayout.Scaled(8f);
-                var availableWidth = EditorLayout.Positive(ImGui.GetContentRegionAvail().X);
-                var buttonHeight = EditorButton.PrimaryHeight;
-                var folderButtonWidth = buttonHeight;
-                var buttonWidth = EditorLayout.Positive(availableWidth - folderButtonWidth - buttonGap);
-                var folderPopupId = $"##create-action-folder-popup:{id}";
-                string layoutName = selectedLayoutId.HasValue && _layoutManager.TryGetLayout(selectedLayoutId.Value, out ObjectLayoutSnapshot layout)
-                    ? layout.Name : ObjectDestinationMenu.UnassignedLabel;
-                string destination = selectedFolderPath.Length > 0 ? $"{layoutName} / {selectedFolderPath}" : layoutName;
-                string placementLabel = $"{label} ({destination})";
-                bool folderSelected = selectedLayoutId.HasValue || selectedFolderPath.Length > 0;
-
-                if (EditorButton.DrawPrimary(
-                        $"createAction:{id}:place",
-                        FontAwesomeIcon.Play,
-                        placementLabel,
-                        ThemeColors.AccentOrange,
-                        new Vector2(buttonWidth, buttonHeight),
-                        enabled))
-                {
-                    onClick();
-                }
-
-                if (ImGui.IsItemHovered())
-                {
-                    IntonerTooltip.Attach(
-                        FontAwesomeIcon.Play,
-                        placementLabel,
-                        description,
-                        new IntonerTooltipOptions { Accent = ThemeColors.AccentOrange });
-                }
-
-                ImGui.SameLine(0f, buttonGap);
-                FontAwesomeIcon folderIcon = selectedFolderPath.Length > 0 ? FontAwesomeIcon.FolderOpen : FontAwesomeIcon.LayerGroup;
-                bool folderButtonClicked = EditorIconButton.DrawToggle(
-                        $"createAction:{id}:folder",
-                        folderIcon,
-                        new Vector2(folderButtonWidth, buttonHeight),
-                        folderSelected,
-                        ThemeColors.AccentPrimary,
-                        ThemeColors.AccentOrange);
-                bool folderButtonHovered = ImGui.IsItemHovered();
-
-                using (EditorContextMenu.PopupScope popup = EditorContextMenu.BeginDropdownForLastItem(folderPopupId, folderButtonClicked))
-                {
-                    if (popup)
-                    {
-                        ObjectDestinationMenu.Draw(_layoutManager.GetEnabledLayouts(), _sceneView.GetPlacedFolders,
-                            selectedLayoutId, selectedFolderPath, SelectPlacementDestination);
-                    }
-                }
-
-                if (folderButtonHovered)
-                {
-                    IntonerTooltip.Attach(
-                        folderIcon,
-                        "Placement Destination",
-                        destination,
-                        new IntonerTooltipOptions
-                        {
-                            Accent = folderSelected ? ThemeColors.AccentPrimary : ThemeColors.AccentOrange,
-                        });
-                }
-            });
-    }
-
-    private void SelectPlacementDestination(Guid? layoutId, string folderPath)
-    {
-        if (_layoutActions.SetCreation(layoutId))
-        {
-            _draft.SetCreatePlacementFolderPath(layoutId, folderPath);
-        }
-    }
-
     private float ResolveCreateBrowserActionButtonEdge()
         => EditorIconButton.MeasureMaxEdge(
             FontAwesomeIcon.LayerGroup,
             FontAwesomeIcon.FolderPlus,
-            SceneItemPresentation.ResolveObjectKindIcon(ObjectEditorCatalog.ToObjectKind(_browserSelection.Kind)));
+            SceneItemPresentation.ResolveObjectKindIcon(_browserSelection.Kind));
 
     private void DrawCreateBrowserActionButton()
     {
         float edge = ResolveCreateBrowserActionButtonEdge();
         if (_browserSelection.Source == CreateBrowserSelection.CreateBrowserSource.Library)
         {
-            FontAwesomeIcon catalogIcon = SceneItemPresentation.ResolveObjectKindIcon(ObjectEditorCatalog.ToObjectKind(_browserSelection.Kind));
+            FontAwesomeIcon catalogIcon = SceneItemPresentation.ResolveObjectKindIcon(_browserSelection.Kind);
             if (EditorIconButton.DrawToggle(
                     "createOpenCatalog",
                     catalogIcon,
@@ -298,7 +166,7 @@ internal sealed class CreateWorkspace
                     false,
                     ThemeColors.AccentPrimary,
                     ThemeColors.AccentPrimary,
-                    $"Open in {ObjectEditorCatalog.GetDraftKindLabel(_browserSelection.Kind)} Catalog"))
+                    $"Open in {_browserSelection.Kind.GetDisplayName()} Catalog"))
             {
                 _catalogBrowser.OpenCurrentDraftInCatalog();
             }
@@ -307,51 +175,41 @@ internal sealed class CreateWorkspace
         }
 
         _draft.TryCaptureCurrentLibraryPreset(out string name, out ObjectLibraryPreset? preset);
-        _libraryBrowser.DrawPresetLibraryButton(name, preset, edge);
+        _presetMenu.DrawPresetButton(name, preset, edge);
     }
 
     internal void DrawCreatePanel(IReadOnlyList<ObjectKindInfo> kindInfos)
     {
-        if (_browserSelection.Kind == DraftKind.Furniture && !_housingModePolicy.AllowsFurniturePath(_draft.Furniture.Model.SharedGroupPath))
+        if (_browserSelection.Kind == ObjectKind.Furniture && !_housingModePolicy.AllowsFurniturePath(_draft.Furniture.Model.SharedGroupPath))
         {
             _draft.ClearFurnitureCatalogSelection();
         }
 
-        var (icon, title, description) = _browserSelection.Kind switch
+        ObjectKind kind = _browserSelection.Kind;
+        FontAwesomeIcon icon = SceneItemPresentation.ResolveObjectKindIcon(kind);
+        string title = ObjectEditorCatalog.ResolveCreateObjectTitle(kind);
+        string description = kind switch
         {
-            DraftKind.BgObject  => (FontAwesomeIcon.Cube, "Create BgObject", "Create a specific world object anywhere."),
-            DraftKind.Furniture => (FontAwesomeIcon.Home, "Create Furniture", "Create housing furniture object anywhere."),
-            DraftKind.Vfx       => (FontAwesomeIcon.Magic, "Create VFX", "Create a VFX object anywhere."),
-            DraftKind.Light     => (FontAwesomeIcon.Sun, "Create Light", "Create a light object from /gpose anywhere."),
-            _                   => throw new InvalidOperationException($"unsupported draft kind {_browserSelection.Kind}"),
+            ObjectKind.BgObject  => "Create a specific world object anywhere.",
+            ObjectKind.Furniture => "Create housing furniture object anywhere.",
+            ObjectKind.Vfx       => "Create a VFX object anywhere.",
+            ObjectKind.Light     => "Create a light object from /gpose anywhere.",
+            _                    => throw new InvalidOperationException($"unsupported draft kind {kind}"),
         };
-        (title, description) = _browserSelection.Kind switch
+        (title, description) = kind switch
         {
-            DraftKind.BgObject when !string.IsNullOrWhiteSpace(_draft.BgObject.Model.ModelPath)
+            ObjectKind.BgObject when !string.IsNullOrWhiteSpace(_draft.BgObject.Model.ModelPath)
                 => (_catalogInfo.ResolveCatalogName(ObjectCatalogKind.BgObject, _draft.BgObject.Model.ModelPath, title), _draft.BgObject.Model.ModelPath),
-            DraftKind.Furniture when !string.IsNullOrWhiteSpace(_draft.Furniture.Model.SharedGroupPath)
-                => (_catalogInfo.ResolveFurnitureCatalogName(_draft.Furniture.Model.SharedGroupPath, _draft.Furniture.Model.HousingRowId, _draft.Furniture.Model.ItemRowId), _draft.Furniture.Model.SharedGroupPath),
-            DraftKind.Vfx when !string.IsNullOrWhiteSpace(_draft.Vfx.Model.VfxPath)
+            ObjectKind.Furniture when !string.IsNullOrWhiteSpace(_draft.Furniture.Model.SharedGroupPath)
+                => (_catalogInfo.ResolveFurnitureCatalogName(_draft.Furniture.Model), _draft.Furniture.Model.SharedGroupPath),
+            ObjectKind.Vfx when !string.IsNullOrWhiteSpace(_draft.Vfx.Model.VfxPath)
                 => (_catalogInfo.ResolveCatalogName(ObjectCatalogKind.Vfx, _draft.Vfx.Model.VfxPath, title), _draft.Vfx.Model.VfxPath),
-            DraftKind.Light when ObjectEditorCatalog.FindLightCatalogEntry(_draft.Light.Model.LightType) is { } light
+            ObjectKind.Light when ObjectEditorCatalog.FindLightCatalogEntry(_draft.Light.Model.LightType) is { } light
                 => (light.Name, light.Description),
             _ => (title, description),
         };
-        var actionDescription = _browserSelection.Kind switch
-        {
-            DraftKind.BgObject  => "The object will be placed at your current character position.",
-            DraftKind.Furniture => "The furniture will be placed at your current character position.",
-            DraftKind.Vfx       => "The VFX will be placed at your current character position.",
-            DraftKind.Light     => "The light will be created at your current character position.",
-            _                   => throw new InvalidOperationException($"unsupported draft kind {_browserSelection.Kind}"),
-        };
-        string actionLabel = ObjectEditorCatalog.ResolvePlacementActionLabel(ObjectEditorCatalog.ToObjectKind(_browserSelection.Kind));
-        Guid? placementLayoutId = _sceneView.GetCreationLayoutId();
-        IReadOnlyList<string> placedFolders = GetPlacementFolders(placementLayoutId);
-        string selectedPlacementFolderPath = _draft.ResolveCreatePlacementFolderPath(placementLayoutId, placedFolders);
-
         var spacingY = ImGui.GetStyle().ItemSpacing.Y;
-        var actionHostHeight = MeasureCreateActionHostHeight();
+        float actionHostHeight = CreatePlacementControls.MeasureHeight();
 
         DrawCreateHero(icon, title, description);
         var availableAfterHero = ImGui.GetContentRegionAvail().Y;
@@ -359,7 +217,6 @@ internal sealed class CreateWorkspace
             40f * ImGuiHelpers.GlobalScale,
             availableAfterHero - actionHostHeight - spacingY);
 
-        ObjectKind kind = ObjectEditorCatalog.ToObjectKind(_browserSelection.Kind);
         ObjectKindInfo? kindInfo = FindKindInfo(kindInfos, kind);
         if (kindInfo is null)
         {
@@ -371,59 +228,22 @@ internal sealed class CreateWorkspace
         {
             switch (_browserSelection.Kind)
             {
-                case DraftKind.BgObject:
+                case ObjectKind.BgObject:
                     DrawBgObjectCreateSettings();
                     break;
-                case DraftKind.Furniture:
+                case ObjectKind.Furniture:
                     DrawFurnitureCreateSettings();
                     break;
-                case DraftKind.Vfx:
+                case ObjectKind.Vfx:
                     DrawVfxCreateSettings();
                     break;
-                case DraftKind.Light:
+                case ObjectKind.Light:
                     DrawLightCreateSettings();
                     break;
             }
         });
 
-        DrawBottomAlignedCreateActionHost($"{id}-action-host", actionHostHeight, () =>
-        {
-            bool canPlace = kindInfo.CanCreate
-                && _draft.HasCurrentCreateAsset()
-                && (_browserSelection.Kind != DraftKind.Furniture || _createActions.CanCreateFurnitureInHousingMode(_draft.Furniture.Model.SharedGroupPath));
-            DrawCreateActionCard(
-                id,
-                actionLabel,
-                actionDescription,
-                placementLayoutId,
-                selectedPlacementFolderPath,
-                canPlace,
-                () =>
-                {
-                    ObjectLibraryPreset preset = _draft.CaptureCreatePreset();
-                    _createActions.CreateObject(kind, new ObjectPlacementOverrides
-                    {
-                        Name = _catalogInfo.ResolveObjectName(preset.Model),
-                        Visible = preset.Visible,
-                        FolderPath = selectedPlacementFolderPath,
-                        Scale = kind == ObjectKind.Light ? null : preset.Scale,
-                        Model = preset.Model,
-                    });
-                });
-        });
-    }
-
-    private IReadOnlyList<string> GetPlacementFolders(Guid? layoutId)
-    {
-        long revision = _sceneView.GetPersistentSceneRevision();
-        if (_placementFolders is { } cached && cached.Revision == revision && cached.LayoutId == layoutId)
-        {
-            return cached.Folders;
-        }
-
-        IReadOnlyList<string> folders = _sceneView.GetPlacedFolders(layoutId);
-        _placementFolders = (revision, layoutId, folders);
-        return folders;
+        _placementControls.Draw(id, kindInfo, actionHostHeight);
     }
 
     private void DrawBgObjectCreateSettings()

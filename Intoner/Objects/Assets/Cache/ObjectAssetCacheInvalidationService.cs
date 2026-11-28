@@ -13,12 +13,12 @@ internal sealed class ObjectAssetCacheInvalidationService : IObjectAssetCacheInv
 {
     private readonly IObjectAssetGameVersionService _gameVersionService;
     private readonly ISqpackIndexFingerprintService _sqpackIndexFingerprintService;
-    private readonly IObjectAssetGameData _gameData;
+    private readonly IObjectAssetSheets _gameData;
 
     public ObjectAssetCacheInvalidationService(
         IObjectAssetGameVersionService gameVersionService,
         ISqpackIndexFingerprintService sqpackIndexFingerprintService,
-        IObjectAssetGameData gameData)
+        IObjectAssetSheets gameData)
     {
         _gameVersionService = gameVersionService;
         _sqpackIndexFingerprintService = sqpackIndexFingerprintService;

@@ -29,19 +29,17 @@ internal static class PreviewCachePolicy
         => !HasQueueInterest(lastAccessAtMs, now);
 
     public static bool HasRecentLoadInterest(PreviewCacheState.Asset state, long now)
-        => HasQueueInterest(state.LastThumbnailAccessAtMs, now)
+        => HasQueueInterest(state.ThumbnailRenderState.LastAccessAtMs, now)
             || HasQueueInterest(state.LastDetailAccessAtMs, now);
 
-    public static bool CanProcessRequestedRender(
-        PreviewCacheState.Asset assetState,
-        PreviewCacheState.Render renderState,
-        long now)
-        => assetState.HasLoadedGeometry
-            && !assetState.LoadQueued && !assetState.LoadRunning
-            && renderState.HasRequestedRequest
-            && !renderState.RenderRunning
-            && !IsThumbnailWorkExpired(renderState.LastAccessAtMs, now)
-            && NeedsRender(renderState, renderState.RequestedRequest, now);
+    public static PreviewRender.Request? GetRequestedRender(PreviewCacheState.Asset state, long now)
+    {
+        PreviewCacheState.Render render = state.ThumbnailRenderState;
+        return state.HasLoadedGeometry && !state.LoadQueued && !state.LoadRunning
+            && render.Requested is { } request && render.ActiveRequest is null
+            && !IsThumbnailWorkExpired(render.LastAccessAtMs, now) && NeedsRender(render, request, now)
+                ? request : null;
+    }
 
     public static long GetLoadRetryDelayMilliseconds(int failureCount)
         => GetRetryDelayMilliseconds(failureCount, LoadFailureRetryBaseDelay, MaxLoadFailureRetryDelay);
@@ -56,7 +54,6 @@ internal static class PreviewCachePolicy
         string error)
     {
         renderState.LastRenderedRequest = request;
-        renderState.HasRenderedRequest = true;
         renderState.LastRenderSucceeded = false;
         renderState.RenderFailureCount++;
         renderState.NextRenderRetryAtMs = now + GetRenderRetryDelayMilliseconds(renderState.RenderFailureCount);
@@ -73,7 +70,7 @@ internal static class PreviewCachePolicy
             return pendingTexture.Request != request;
         }
 
-        if (!renderState.HasRenderedRequest || renderState.LastRenderedRequest != request)
+        if (renderState.LastRenderedRequest != request)
         {
             return true;
         }

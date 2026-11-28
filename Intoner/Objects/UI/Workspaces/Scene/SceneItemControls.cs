@@ -16,7 +16,6 @@ namespace Intoner.Objects.UI;
 internal sealed class SceneItemControls
 {
     private readonly IHistoryCoordinator     _historyCoordinator;
-    private readonly IObjectKindService      _objectKindService;
     private readonly IObjectClipboardService _objectClipboard;
     private readonly IObjectLayoutManager    _layoutManager;
     private readonly IObjectSceneView        _sceneView;
@@ -25,14 +24,13 @@ internal sealed class SceneItemControls
     private readonly SceneEditorCommands     _sceneCommands;
     private readonly SceneListRow            _sceneListRow;
     private readonly IFurnitureStainService  _furnitureStainService;
-    private readonly ObjectLibraryBrowser    _libraryBrowser;
+    private readonly LibraryDialogs          _libraryDialogs;
 
     private readonly List<EditorIconButton.Item> _selectedActions = [];
     private readonly Action<string> _executeSelectedObjectAction;
 
     public SceneItemControls(
         IHistoryCoordinator historyCoordinator,
-        IObjectKindService objectKindService,
         IObjectClipboardService objectClipboard,
         EditorInteraction interaction,
         EditorSceneState sceneState,
@@ -41,10 +39,9 @@ internal sealed class SceneItemControls
         IFurnitureStainService furnitureStainService,
         IObjectLayoutManager layoutManager,
         IObjectSceneView sceneView,
-        ObjectLibraryBrowser libraryBrowser)
+        LibraryDialogs libraryDialogs)
     {
         _historyCoordinator    = historyCoordinator;
-        _objectKindService     = objectKindService;
         _objectClipboard       = objectClipboard;
         _layoutManager         = layoutManager;
         _sceneView             = sceneView;
@@ -53,7 +50,7 @@ internal sealed class SceneItemControls
         _sceneCommands         = sceneCommands;
         _sceneListRow          = sceneListRow;
         _furnitureStainService = furnitureStainService;
-        _libraryBrowser        = libraryBrowser;
+        _libraryDialogs        = libraryDialogs;
 
         _executeSelectedObjectAction = ExecuteSelectedObjectAction;
     }
@@ -98,7 +95,7 @@ internal sealed class SceneItemControls
             Id = $"placedObjectEntry:{snapshot.Id}",
             Name = snapshot.Name,
             Detail = ObjectSnapshotUtility.GetAssetName(snapshot),
-            TypeLabel = _objectKindService.GetDisplayName(snapshot.Kind),
+            TypeLabel = snapshot.Kind.GetDisplayName(),
             TypeIcon = SceneItemPresentation.ResolveObjectKindIcon(snapshot.Kind),
             Status = SceneListRow.Status.Activity(isActive),
             Accent = ThemeColors.AccentPrimary,
@@ -241,9 +238,11 @@ internal sealed class SceneItemControls
             _ = _sceneCommands.PasteObjectsIntoGroup(group);
         DrawSceneItemDuplicateAction(contextItems);
         EditorContextMenu.DrawSeparator();
+
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.LayerGroup, "Save Group to Library",
-                enabled: _libraryBrowser.CanSavePlacedObjectsAsPrefab(members.Length)))
-            _libraryBrowser.OpenSaveGroupAsPrefabDialog(group, members.Length);
+                enabled: _sceneCommands.TryGetPrefabSaveContext(members.Length, out _)))
+            _libraryDialogs.OpenSaveGroupAsPrefabDialog(group, members.Length);
+
         DrawSceneItemDestinationMenu(group, contextItems);
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.Edit, "Rename Group"))
         {

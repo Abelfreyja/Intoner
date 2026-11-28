@@ -8,8 +8,10 @@ namespace Intoner.Objects.UI;
 /// <summary> prepares furniture rows only when the catalog, filters, housing area, or selected variant changes </summary>
 internal sealed class FurnitureCatalogView
 {
-    private Query _query;
+    private BrowseQuery _query;
     private IReadOnlyList<ObjectCatalogFurnitureResult>? _entries;
+    private Selection _selection;
+    private IReadOnlyList<ObjectCatalogFurnitureResult>? _selectedEntries;
 
     public IReadOnlyList<ObjectCatalogFurnitureResult> GetEntries(
         ObjectCatalogSection section,
@@ -18,51 +20,50 @@ internal sealed class FurnitureCatalogView
         ObjectHousingModeState housing,
         FurnitureModel selected)
     {
-        Query query = new(section, filter, category, housing.IsHousingMode, housing.Area,
-            selected.SharedGroupPath, selected.HousingRowId, selected.ItemRowId);
-        if (_entries is not null && _query == query)
+        BrowseQuery query = new(section, filter, category, housing.IsHousingMode ? housing.Area : null);
+        if (_entries is null || _query != query)
+        {
+            IReadOnlyList<ObjectCatalogFurnitureResult> matches = section.FilterFurniture(filter, category);
+            _entries = query.Area is { } area
+                ? matches.Where(entry => HousingFurnitureAreaPolicy.AllowsArea(entry.Variant.HousingMetadata, area)).ToArray()
+                : matches;
+            _query = query;
+            _selectedEntries = null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(filter) || !string.IsNullOrWhiteSpace(category)
+            || string.IsNullOrWhiteSpace(selected.SharedGroupPath))
         {
             return _entries;
         }
 
-        _entries = BuildEntries(query);
-        _query = query;
-        return _entries;
-    }
-
-    private static IReadOnlyList<ObjectCatalogFurnitureResult> BuildEntries(Query query)
-    {
-        IReadOnlyList<ObjectCatalogFurnitureResult> entries = query.Section.FilterFurniture(query.Filter, query.Category);
-        if (query.IsHousingMode)
+        Selection selection = new(selected.SharedGroupPath, selected.HousingRowId, selected.ItemRowId);
+        if (_selectedEntries is null || _selection != selection)
         {
-            entries = entries.Where(entry => HousingFurnitureAreaPolicy.AllowsArea(entry.Variant.HousingMetadata, query.Area)).ToArray();
+            _selectedEntries = ResolveSelectedVariant(_entries, query.Area, selection);
+            _selection = selection;
         }
 
-        return ResolveSelectedVariant(entries, query);
+        return _selectedEntries;
     }
 
     private static IReadOnlyList<ObjectCatalogFurnitureResult> ResolveSelectedVariant(
         IReadOnlyList<ObjectCatalogFurnitureResult> entries,
-        Query query)
+        ObjectHousingArea? area,
+        Selection selection)
     {
-        if (!string.IsNullOrWhiteSpace(query.Filter)
-         || !string.IsNullOrWhiteSpace(query.Category)
-         || string.IsNullOrWhiteSpace(query.SelectedPath))
-        {
-            return entries;
-        }
-
         for (int i = 0; i < entries.Count; ++i)
         {
             ObjectCatalogFurnitureResult entry = entries[i];
-            if (!string.Equals(entry.Entry.PlacementPath, query.SelectedPath, StringComparison.OrdinalIgnoreCase)
+
+            if (!string.Equals(entry.Entry.PlacementPath, selection.Path, StringComparison.OrdinalIgnoreCase)
              || entry.Entry.FurnitureInfo is not { } info
-             || !info.TryResolveVariant(query.HousingRowId, query.ItemRowId, out ObjectCatalogFurnitureVariant? selectedVariant))
+             || !info.TryResolveVariant(selection.HousingRowId, selection.ItemRowId, out ObjectCatalogFurnitureVariant? selectedVariant))
             {
                 continue;
             }
 
-            if ((query.IsHousingMode && !HousingFurnitureAreaPolicy.AllowsArea(selectedVariant.HousingMetadata, query.Area))
+            if ((area is { } restrictedArea && !HousingFurnitureAreaPolicy.AllowsArea(selectedVariant.HousingMetadata, restrictedArea))
              || (entry.Variant.HousingRowId == selectedVariant.HousingRowId && entry.Variant.ItemRowId == selectedVariant.ItemRowId))
             {
                 return entries;
@@ -76,13 +77,11 @@ internal sealed class FurnitureCatalogView
         return entries;
     }
 
-    private readonly record struct Query(
+    private readonly record struct BrowseQuery(
         ObjectCatalogSection Section,
         string Filter,
         string Category,
-        bool IsHousingMode,
-        ObjectHousingArea Area,
-        string SelectedPath,
-        uint HousingRowId,
-        uint ItemRowId);
+        ObjectHousingArea? Area);
+
+    private readonly record struct Selection(string Path, uint HousingRowId, uint ItemRowId);
 }

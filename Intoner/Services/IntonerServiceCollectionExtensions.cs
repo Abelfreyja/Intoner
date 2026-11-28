@@ -1,5 +1,6 @@
 using Dalamud.Interface;
 using Dalamud.Interface.ImGuiFileDialog;
+using Dalamud.Plugin.Services;
 using Intoner.Displays;
 using Intoner.Logging;
 using Intoner.Objects.Api;
@@ -145,22 +146,22 @@ internal static class IntonerServiceCollectionExtensions
 
     private static IServiceCollection AddObjectAssetServices(this IServiceCollection services)
     {
+        services.AddSingleton(provider => new SqpackAssetReader(provider.GetRequiredService<IDataManager>().GameData));
         services.AddSingleton<IObjectAssetGameData, DalamudObjectAssetGameData>();
+        services.AddSingleton<IObjectAssetSheets>(provider => provider.GetRequiredService<IObjectAssetGameData>());
+        services.AddSingleton<IObjectAssetFiles>(provider => provider.GetRequiredService<IObjectAssetGameData>());
         services.AddSingleton<IObjectAssetGameVersionService, ObjectAssetGameVersionService>();
         services.AddSingleton<ISqpackIndexFingerprintService, SqpackIndexFingerprintService>();
-        services.AddSingleton<SqpackIndexStore>();
-        services.AddSingleton<GameDataLayoutAssetResolver>();
-        services.AddSingleton<GameDataVfxResolver>();
+        services.AddSingleton<ISqpackIndexLoader, SqpackIndexLoader>();
+        services.AddSingleton<IGameDataLayoutAssetResolver, GameDataLayoutAssetResolver>();
+        services.AddSingleton<StaticVfxDiscovery>();
         services.AddSingleton<RootExlResolver>();
         services.AddSingleton<RootExlVfxFamilyResolver>();
-        services.AddSingleton<NativeVfxFamilyResolver>();
         services.AddSingleton<ObjectAssetStaticDiscovery>();
-        services.AddSingleton<ObjectAssetStandaloneVfxCatalog>();
-        services.AddSingleton<ObjectAssetSharedGroupCache>();
+        services.AddSingleton<IObjectAssetSharedGroupCache, ObjectAssetSharedGroupCache>();
         services.AddSingleton<ObjectAssetStateIngestor>();
         services.AddSingleton<ObjectAssetDependencyResolver>();
         services.AddSingleton<IObjectAssetCacheInvalidationService, ObjectAssetCacheInvalidationService>();
-        services.AddSingleton<ObjectAssetCachePayloadReader>();
         services.AddSingleton<IObjectAssetCacheService, ObjectAssetCacheService>();
         services.AddSingleton<IObjectAssetIndex, ObjectAssetIndex>();
         services.AddSingleton<ObjectCatalogBuilder>();
@@ -395,10 +396,13 @@ internal static class IntonerServiceCollectionExtensions
         services.AddTransient<FurnitureModelEditor>();
         services.AddScoped<SceneItemInspector>();
         services.AddScoped<CreateWorkspace>();
+        services.AddScoped<CreatePlacementControls>();
         services.AddScoped<CreateBrowserSelection>();
         services.AddScoped<ObjectCreationDraft>();
         services.AddScoped<ObjectPreviewRenderer>();
         services.AddScoped<ObjectCatalogBrowser>();
+        services.AddScoped<LibraryDialogs>();
+        services.AddScoped<LibraryPresetMenu>();
         services.AddScoped<ObjectLibraryBrowser>();
         services.AddScoped<ObjectCreateActions>();
         services.AddScoped<ObjectBrowserPanel>();

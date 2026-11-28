@@ -14,52 +14,21 @@ internal sealed class ObservedBgModelState(string path)
     ];
 
     private IReadOnlyList<string>? _searchTerms;
+    private readonly HashSet<string> _sources = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _additionalSearchTerms = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ObjectTerritoryMetadataSet _territoryMetadata = new();
+    private ObjectTerritoryUsage.Builder _territories = new();
 
     public string Path { get; } = path;
-    public HashSet<string> Sources { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     public bool IsRuntimeObserved
-        => Sources.Contains(ObjectAssetCaptureSources.ObservedResource)
-        || Sources.Contains(ObjectAssetCaptureSources.ObservedSharedGroup);
+        => _sources.Contains(ObjectAssetCaptureSources.ObservedResource)
+        || _sources.Contains(ObjectAssetCaptureSources.ObservedSharedGroup);
 
-    public bool AddSource(string source)
+    public bool Observe(string source, in ObjectTerritoryMetadata territory)
     {
-        if (!Sources.Add(source))
-        {
-            return false;
-        }
-
-        _searchTerms = null;
-        return true;
-    }
-
-    public bool AddTerritoryMetadata(in ObjectTerritoryMetadata territoryMetadata)
-    {
-        bool changed = _territoryMetadata.Add(territoryMetadata);
-        if (changed)
-        {
-            _searchTerms = null;
-        }
-
-        return changed;
-    }
-
-    public bool AddTerritoryMetadata(IReadOnlyList<uint> territoryIds, IReadOnlyList<string> territoryNames)
-    {
-        bool changed = _territoryMetadata.Add(territoryIds, territoryNames);
-        if (changed)
-        {
-            _searchTerms = null;
-        }
-
-        return changed;
-    }
-
-    public bool AddSearchTerms(IReadOnlyList<string> searchTerms)
-    {
-        bool changed = SearchTermUtility.AddTerms(_additionalSearchTerms, searchTerms);
+        bool changed = _sources.Add(source);
+        changed |= _territories.Add(territory);
+        changed |= SearchTermUtility.AddTerms(_additionalSearchTerms, territory.SearchTerms);
 
         if (changed)
         {
@@ -69,68 +38,74 @@ internal sealed class ObservedBgModelState(string path)
         return changed;
     }
 
-    public static ObservedBgModelState FromCache(ObjectAssetCacheBgModel bgModel)
+    public static ObservedBgModelState? FromCache(ObjectAssetCacheBgModel bgModel)
     {
-        ObservedBgModelState asset = new(ObjectResolvedPath.FromGamePath(bgModel.Path).Path);
-        foreach (string source in bgModel.Sources.Where(static source => !string.IsNullOrWhiteSpace(source)))
+        string path = ObjectResolvedPath.FromGamePath(bgModel.Path).Path;
+        if (!ObjectAssetPathRules.IsCatalogModelPath(path))
         {
-            _ = asset.AddSource(source);
+            return null;
         }
 
-        _ = asset.AddTerritoryMetadata(bgModel.TerritoryIds, bgModel.TerritoryNames);
-        _ = asset.AddSearchTerms(bgModel.SearchTerms);
-        if (asset.Sources.Count == 0)
+        ObservedBgModelState asset = new(path);
+        asset._sources.UnionWith(bgModel.Sources.Where(static source => !string.IsNullOrWhiteSpace(source)));
+        if (asset._sources.Count == 0)
         {
-            _ = asset.AddSource(ObjectAssetCaptureSources.ObservedResource);
+            asset._sources.Add(ObjectAssetCaptureSources.ObservedResource);
         }
 
+        asset._territories.UnionWith(new(bgModel.TerritoryIds, bgModel.TerritoryNames));
+        SearchTermUtility.AddTerms(asset._additionalSearchTerms, bgModel.SearchTerms);
         return asset;
     }
 
     public ObjectAssetCacheBgModel ToCacheModel()
-        => new(
-            Path,
-            Sources.OrderBy(static source => source, StringComparer.OrdinalIgnoreCase).ToArray(),
-            BuildStableTerritoryIds(),
-            BuildStableTerritoryNames(),
-            SearchTermUtility.BuildStableTerms(_additionalSearchTerms));
-
-    public BgObjectAsset ToAsset()
-        => new(
-            Path,
-            GetPrimarySource(),
-            0,
-            Path,
-            BuildStableTerritoryIds(),
-            BuildStableTerritoryNames(),
-            BuildSearchTerms());
-
-    private string GetPrimarySource()
     {
-        return PreferredPrimarySources.FirstOrDefault(Sources.Contains)
-            ?? ObjectAssetCaptureSources.ObservedResource;
+        ObjectTerritoryUsage territories = _territories.Build();
+        return new(Path, DistinctStringSet.ToSortedArray(_sources), territories.Ids, territories.Names,
+            DistinctStringSet.ToSortedArray(_additionalSearchTerms));
     }
 
-    private IReadOnlyList<string> BuildSearchTerms()
+    public BgObjectAsset ToAsset(BgObjectAsset? authored = null)
+    {
+        ObjectTerritoryUsage observed = _territories.Build();
+        IReadOnlyList<string> terms = BuildSearchTerms(observed);
+
+        if (authored is null)
+        {
+            string source = PreferredPrimarySources.FirstOrDefault(_sources.Contains) ?? ObjectAssetCaptureSources.ObservedResource;
+            return new(Path, source, 0, Path, observed.Ids, observed.Names, terms);
+        }
+
+        ObjectTerritoryUsage.Builder territories = new();
+        territories.UnionWith(new(authored.TerritoryIds, authored.TerritoryNames));
+        territories.UnionWith(observed);
+        ObjectTerritoryUsage combined = territories.Build();
+        return authored with
+        {
+            TerritoryIds = combined.Ids,
+            TerritoryNames = combined.Names,
+            SearchTerms = SearchTermUtility.MergeTerms(authored.SearchTerms, terms),
+        };
+    }
+
+    private IReadOnlyList<string> BuildSearchTerms(ObjectTerritoryUsage territories)
     {
         if (_searchTerms is not null)
         {
             return _searchTerms;
         }
 
-        HashSet<string> searchTerms = SearchTermUtility.CreateSet(Path);
-        _ = SearchTermUtility.AddTerms(searchTerms, Sources);
+        using var lease = SearchTermUtility.RentSet(out HashSet<string> searchTerms);
+        _ = SearchTermUtility.AddTerm(searchTerms, Path);
+        foreach (string source in _sources)
+        {
+            _ = SearchTermUtility.AddTerm(searchTerms, ObjectAssetCaptureSources.GetBgObjectSearchTerm(source));
+        }
+
         _ = SearchTermUtility.AddTerms(searchTerms, _additionalSearchTerms);
         _ = SearchTermUtility.AddPathSegments(searchTerms, Path);
-        _territoryMetadata.AddSearchTerms(searchTerms);
+        territories.AddSearchTerms(searchTerms);
 
-        _searchTerms = SearchTermUtility.BuildStableTerms(searchTerms);
-        return _searchTerms;
+        return _searchTerms = DistinctStringSet.ToSortedArray(searchTerms);
     }
-
-    private IReadOnlyList<uint> BuildStableTerritoryIds()
-        => _territoryMetadata.BuildStableIds();
-
-    private IReadOnlyList<string> BuildStableTerritoryNames()
-        => _territoryMetadata.BuildStableNames();
 }

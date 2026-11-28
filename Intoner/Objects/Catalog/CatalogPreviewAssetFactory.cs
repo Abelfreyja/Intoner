@@ -8,16 +8,6 @@ namespace Intoner.Objects.Catalog;
 
 internal static class CatalogPreviewAssetFactory
 {
-    public static PreviewAsset Create(ObjectCatalogEntry entry)
-    {
-        string normalizedPath = ObjectResolvedPath.FromGamePath(entry.PlacementPath).Path;
-        return new PreviewAsset(
-            new PreviewAsset.Key(GetSource(entry.Kind), normalizedPath),
-            entry.DisplayPath,
-            entry.PreviewModels,
-            ResolveUntexturedDiffuseColor(entry.Kind));
-    }
-
     public static bool TryCreate(
         IObjectCatalogService objectCatalog,
         ObjectCatalogKind kind,
@@ -38,6 +28,9 @@ internal static class CatalogPreviewAssetFactory
     public static bool IsSupportedPath(ObjectCatalogKind kind, string normalizedPath)
         => normalizedPath.Length > 0 && (kind != ObjectCatalogKind.BgObject || ObjectAssetPathRules.IsCatalogModelPath(normalizedPath));
 
+    public static PreviewAsset Create(ObjectCatalogEntry entry)
+        => CreateAsset(entry.Kind, ObjectResolvedPath.FromGamePath(entry.PlacementPath).Path, entry.PlacementPath, entry.PreviewModels);
+
     public static PreviewAsset Create(ObjectCatalogKind kind, string path, IReadOnlyList<PreviewModelInfo> models, ushort? materialVariant = null)
     {
         if (materialVariant is > 0)
@@ -45,8 +38,11 @@ internal static class CatalogPreviewAssetFactory
             models = models.Select(info => info.MaterialVariant.HasValue ? info with { MaterialVariant = materialVariant } : info).ToArray();
         }
 
-        return new PreviewAsset(new PreviewAsset.Key(GetSource(kind), path), path, models, ResolveUntexturedDiffuseColor(kind));
+        return CreateAsset(kind, path, path, models);
     }
+
+    private static PreviewAsset CreateAsset(ObjectCatalogKind kind, string identifier, string path, IReadOnlyList<PreviewModelInfo> models)
+        => new(new PreviewAsset.Key(GetSource(kind), identifier), path, models, ResolveUntexturedDiffuseColor(kind));
 
     private static string GetSource(ObjectCatalogKind kind)
         => kind switch

@@ -119,7 +119,7 @@ internal interface IObjectSceneState
     /// Clears runtime failure codes for objects that are no longer relevant.
     /// </summary>
     /// <param name="ids">The object ids to keep.</param>
-    void ClearRuntimeFailuresExcept(IReadOnlyCollection<Guid> ids);
+    void ClearRuntimeFailuresExcept(IReadOnlySet<Guid> ids);
 
     /// <summary>
     /// Marks that the current location scene should be refreshed.
@@ -156,11 +156,6 @@ internal interface IObjectSceneState
     /// Marks the runtime as leaving a zone transition.
     /// </summary>
     void EndZoning();
-
-    /// <summary>
-    /// Marks the runtime as logged out.
-    /// </summary>
-    void HandleLogout();
 }
 
 internal sealed class ObjectSceneState : IObjectSceneState
@@ -426,13 +421,24 @@ internal sealed class ObjectSceneState : IObjectSceneState
         }
     }
 
-    public void ClearRuntimeFailuresExcept(IReadOnlyCollection<Guid> ids)
+    public void ClearRuntimeFailuresExcept(IReadOnlySet<Guid> ids)
     {
         lock (_stateLock)
         {
-            foreach (var failureId in _runtimeFailureCodes.Keys.Except(ids).ToList())
+            if (_runtimeFailureCodes.Count == 0)
             {
-                _runtimeFailureCodes.Remove(failureId);
+                return;
+            }
+
+            using var failures = _runtimeFailureCodes.Keys.GetEnumerator();
+            while (failures.MoveNext())
+            {
+                Guid failureId = failures.Current;
+
+                if (!ids.Contains(failureId))
+                {
+                    _runtimeFailureCodes.Remove(failureId);
+                }
             }
         }
     }
@@ -500,16 +506,6 @@ internal sealed class ObjectSceneState : IObjectSceneState
         }
     }
 
-    public void HandleLogout()
-    {
-        lock (_stateLock)
-        {
-            ++_refreshRevision;
-            _isZoning = true;
-            _needsLocationRefresh = true;
-            _hasLoadedLocation = false;
-        }
-    }
 }
 
 internal sealed class ObjectSceneEntry
@@ -555,8 +551,10 @@ internal readonly record struct SceneResourceCollectionState(
     public SceneResourceCollectionState WithRevision(ObjectResourceRevision? revision)
         => revision is { } current ? this with { Revision = current } : Pending;
 
-    public bool MatchesCurrentRevision(ObjectResourceRevision? revision)
-        => Status == SceneResourceCollectionStatus.Current && Revision == revision;
+    public bool CanKeepLoadedResources(ObjectResourceRevision? current, ObjectResourceRoots roots)
+        => current.HasValue
+            ? Status == SceneResourceCollectionStatus.Current && Revision == current
+            : Status == SceneResourceCollectionStatus.Pending || Revision == roots.MissingCollectionRevision;
 }
 
 [StructLayout(LayoutKind.Auto)]

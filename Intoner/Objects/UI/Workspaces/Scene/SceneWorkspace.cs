@@ -33,7 +33,7 @@ internal sealed class SceneWorkspace
     private readonly SceneListRow                 _sceneListRow;
     private readonly SceneItemControls            _sceneItems;
     private readonly EditorFilterBar              _filterBar;
-    private readonly ObjectLibraryBrowser         _libraryBrowser;
+    private readonly LibraryDialogs               _libraryDialogs;
     private readonly EditorColumnPanel            _columnPanel;
     private readonly HashSet<string>              _collapsedPlacedFolders = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string>              _expandedPlacedGroups = new(StringComparer.OrdinalIgnoreCase);
@@ -68,7 +68,7 @@ internal sealed class SceneWorkspace
         SceneListRow sceneListRow,
         SceneItemControls sceneItems,
         EditorFilterBar filterBar,
-        ObjectLibraryBrowser libraryBrowser,
+        LibraryDialogs libraryDialogs,
         EditorColumnPanel columnPanel)
     {
         _objectFolderService  = objectFolderService;
@@ -85,7 +85,7 @@ internal sealed class SceneWorkspace
         _sceneListRow         = sceneListRow;
         _sceneItems           = sceneItems;
         _filterBar            = filterBar;
-        _libraryBrowser       = libraryBrowser;
+        _libraryDialogs       = libraryDialogs;
         _columnPanel          = columnPanel;
     }
 
@@ -851,9 +851,9 @@ internal sealed class SceneWorkspace
         if (EditorContextMenu.DrawItem(
                 FontAwesomeIcon.LayerGroup,
                 "Save Folder to Library",
-                enabled: _libraryBrowser.CanSavePlacedObjectsAsPrefab(group.AllObjects.Count)))
+                enabled: _sceneCommands.TryGetPrefabSaveContext(group.AllObjects.Count, out _)))
         {
-            _libraryBrowser.OpenSaveLibraryPrefabDialog(group.LayoutId, group.FolderKey, group.DisplayLabel, group.AllObjects.Count);
+            _libraryDialogs.OpenSaveLibraryPrefabDialog(group.LayoutId, group.FolderKey, group.DisplayLabel, group.AllObjects.Count);
         }
 
         DrawPlacedFolderMoveMenu(group);

@@ -21,6 +21,9 @@ internal interface ILoadOperation
 /// <summary> describes the visible state of one load operation </summary>
 internal readonly record struct LoadStatus(LoadPhase Phase, string Message, double Progress)
 {
+    /// <summary> overrides the default estimate when the required work is known </summary>
+    public double? EstimatedMilliseconds { get; init; }
+
     public bool IsReady
         => Phase == LoadPhase.Ready;
 
@@ -28,23 +31,15 @@ internal readonly record struct LoadStatus(LoadPhase Phase, string Message, doub
         => Phase == LoadPhase.Failed;
 
     public LoadStatus WithProgress(double progress)
-    {
-        if (!double.IsFinite(progress))
-        {
-            throw new ArgumentOutOfRangeException(nameof(progress), "load progress must be finite");
-        }
-
-        return this with { Progress = Math.Clamp(progress, 0d, 1d) };
-    }
+        => this with { Progress = LoadProgress.Normalize(progress) };
 }
 
 /// <summary> starts and combines any number of weighted load operations without owning their lifetime </summary>
 internal sealed class LoadGroup : ILoadOperation
 {
-    private readonly (ILoadOperation Operation, double Weight)[] _operations;
-    private readonly double _totalWeight;
+    private readonly (ILoadOperation Operation, double EstimatedMilliseconds)[] _operations;
 
-    public LoadGroup(params (ILoadOperation Operation, double Weight)[] operations)
+    public LoadGroup(params (ILoadOperation Operation, double EstimatedMilliseconds)[] operations)
     {
         ArgumentNullException.ThrowIfNull(operations);
         if (operations.Length == 0)
@@ -52,7 +47,8 @@ internal sealed class LoadGroup : ILoadOperation
             throw new ArgumentException("load group requires at least one operation", nameof(operations));
         }
 
-        _operations = ((ILoadOperation Operation, double Weight)[])operations.Clone();
+        _operations = ((ILoadOperation Operation, double EstimatedMilliseconds)[])operations.Clone();
+        double totalWeight = 0d;
         foreach ((ILoadOperation operation, double weight) in _operations)
         {
             if (operation is null)
@@ -61,8 +57,8 @@ internal sealed class LoadGroup : ILoadOperation
             }
 
             ValidateWeight(weight);
-            _totalWeight += weight;
-            if (!double.IsFinite(_totalWeight))
+            totalWeight += weight;
+            if (!double.IsFinite(totalWeight))
             {
                 throw new ArgumentOutOfRangeException(nameof(operations), "combined load weight must be finite");
             }
@@ -74,13 +70,14 @@ internal sealed class LoadGroup : ILoadOperation
         get
         {
             double weightedProgress = 0d;
+            double totalWeight = 0d;
             LoadStatus firstIncomplete = default;
             LoadStatus firstFailure = default;
             LoadStatus last = default;
             bool hasIncomplete = false;
             bool hasFailure = false;
 
-            foreach ((ILoadOperation operation, double weight) in _operations)
+            foreach ((ILoadOperation operation, double estimatedMilliseconds) in _operations)
             {
                 LoadStatus status = operation.Status;
                 if (!double.IsFinite(status.Progress) || status.Progress < 0d || status.Progress > 1d)
@@ -88,6 +85,9 @@ internal sealed class LoadGroup : ILoadOperation
                     throw new InvalidOperationException("load operation reported progress outside the normalized range");
                 }
 
+                double weight = status.EstimatedMilliseconds ?? estimatedMilliseconds;
+                ValidateWeight(weight);
+                totalWeight += weight;
                 last = status;
                 weightedProgress += status.Progress * weight;
                 if (!hasFailure && status.HasFailed)
@@ -113,7 +113,8 @@ internal sealed class LoadGroup : ILoadOperation
                 current = firstIncomplete;
             }
 
-            return current.WithProgress(weightedProgress / _totalWeight);
+            ValidateWeight(totalWeight);
+            return current.WithProgress(weightedProgress / totalWeight) with { EstimatedMilliseconds = totalWeight };
         }
     }
 

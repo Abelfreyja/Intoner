@@ -95,10 +95,11 @@ internal sealed class EditorFilterBar
         return selected;
     }
 
-    internal string DrawCatalogFilterButtons(string id, string filterValue, IReadOnlyList<ObjectCatalogFilterCount> filterCounts)
+    internal bool DrawCatalogFilterButtons(string id, ref string selected, IReadOnlyList<ObjectCatalogFilterCount> filterCounts, string allLabel = "All")
     {
+        string filterValue = selected;
         FilterState state = GetFilterState(id);
-        UpdateChips(state, filterCounts);
+        UpdateChips(state, filterCounts, allLabel);
         Vector2 cursor = ImGui.GetCursorPos();
         Vector2 min = ImGui.GetCursorScreenPos();
         float scale = ImGuiHelpers.GlobalScale;
@@ -124,7 +125,7 @@ internal sealed class EditorFilterBar
         {
             ImGui.SetCursorScreenPos(allMin);
 
-            if (EditorSegmentedControl.DrawFilterSegment("all", "All", null, string.IsNullOrWhiteSpace(filterValue),
+            if (EditorSegmentedControl.DrawFilterSegment("all", allLabel, null, string.IsNullOrWhiteSpace(filterValue),
                     accent, new Vector2(allWidth, buttonHeight)))
             {
                 filterValue = string.Empty;
@@ -136,8 +137,8 @@ internal sealed class EditorFilterBar
             filterValue = DrawRail(state, filterValue, new Vector2(railWidth, buttonHeight), accent);
             ImGui.SetCursorScreenPos(new Vector2(actionX, allMin.Y));
             bool open = EditorSegmentedControl.DrawFilterAction("categories", FontAwesomeIcon.ChevronDown,
-                ImGui.IsPopupOpen("categoryMenu"), "Choose category", accent, new Vector2(actionWidth, buttonHeight));
-            filterValue = state.Menu.Draw("categoryMenu", state.Chips, filterValue, open, min, max, accent, "Search categories...",
+                ImGui.IsPopupOpen("categoryMenu"), "Choose filter", accent, new Vector2(actionWidth, buttonHeight));
+            filterValue = state.Menu.Draw("categoryMenu", state.Chips, filterValue, open, min, max, accent, "Search filters...",
                 static (chip, selected, rowAccent, rowHeight) => EditorContextMenu.DrawChoice(
                     chip.Value, chip.Label, selected, rowAccent, count: chip.Count, height: rowHeight), _editorOverlayLayer);
             bool active = ImGui.IsItemActive() || ImGui.IsPopupOpen("categoryMenu");
@@ -147,7 +148,9 @@ internal sealed class EditorFilterBar
             ImGui.InvisibleButton("background", new Vector2(width, height));
         }
 
-        return filterValue;
+        bool changed = !string.Equals(selected, filterValue, StringComparison.Ordinal);
+        selected = filterValue;
+        return changed;
     }
 
     private string DrawRail(FilterState state, string selected, Vector2 size, Vector4 accent)
@@ -225,19 +228,20 @@ internal sealed class EditorFilterBar
         return selected;
     }
 
-    private static void UpdateChips(FilterState state, IReadOnlyList<ObjectCatalogFilterCount> counts)
+    private static void UpdateChips(FilterState state, IReadOnlyList<ObjectCatalogFilterCount> counts, string allLabel = "All")
     {
         ImFontPtr font = ImGui.GetFont();
         float fontSize = ImGui.GetFontSize();
         float scale = ImGuiHelpers.GlobalScale;
 
-        if (ReferenceEquals(state.Source, counts) && state.Font == font && state.FontSize.Equals(fontSize) && state.Scale.Equals(scale))
+        if (ReferenceEquals(state.Source, counts) && state.Font == font && state.FontSize.Equals(fontSize) && state.Scale.Equals(scale)
+         && state.Chips.Length > 0 && string.Equals(state.Chips[0].Label, allLabel, StringComparison.Ordinal))
         {
             return;
         }
 
         FilterChip[] chips = new FilterChip[counts.Count + 1];
-        chips[0] = new FilterChip(string.Empty, "All", null, EditorSegmentedControl.MeasureFilterWidth("All"), 0f);
+        chips[0] = new FilterChip(string.Empty, allLabel, null, EditorSegmentedControl.MeasureFilterWidth(allLabel), 0f);
         float offset = 0f;
 
         for (int index = 0; index < counts.Count; ++index)

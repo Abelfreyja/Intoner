@@ -6,7 +6,7 @@ namespace Intoner.Objects.Assets;
 
 internal sealed class PathKnowledgeBase
 {
-    private readonly Dictionary<string, KnownAssetPathState> _paths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, KnownAssetPath> _paths = new(StringComparer.OrdinalIgnoreCase);
 
     public int Count
         => _paths.Count;
@@ -15,102 +15,54 @@ internal sealed class PathKnowledgeBase
         string path,
         AssetPathSource source,
         AssetPathContract contract = AssetPathContract.None,
-        IEnumerable<string>? searchTerms = null,
+        IReadOnlyList<string>? searchTerms = null,
+        KnownVfxFamily vfxFamily = KnownVfxFamily.None)
+        => AddPath(ObjectResolvedPath.FromGamePath(path), source, contract, searchTerms, vfxFamily);
+
+    public bool AddPath(
+        ObjectResolvedPath path,
+        AssetPathSource source,
+        AssetPathContract contract,
+        IReadOnlyList<string>? searchTerms,
         KnownVfxFamily vfxFamily = KnownVfxFamily.None)
     {
-        string normalizedPath = ObjectResolvedPath.FromGamePath(path).Path;
-        AssetPathKind kind = ObjectAssetPathRules.ClassifyKnownAssetPath(normalizedPath);
-        if (kind == AssetPathKind.Unknown)
+        if (path.Kind != ObjectResolvedPathKind.GamePath || string.IsNullOrEmpty(path.Path))
         {
             return false;
         }
 
-        if (!_paths.TryGetValue(normalizedPath, out KnownAssetPathState? assetPathState))
+        if (!_paths.TryGetValue(path.Path, out KnownAssetPath? current))
         {
-            assetPathState = new KnownAssetPathState(normalizedPath, kind);
-            _paths.Add(normalizedPath, assetPathState);
+            AssetPathKind kind = ObjectAssetPathRules.ClassifyKnownAssetPathNormalized(path.Path);
+
+            if (kind == AssetPathKind.Unknown)
+            {
+                return false;
+            }
+
+            IReadOnlyList<string> terms = SearchTermUtility.MergeTerms([], searchTerms);
+            _paths.Add(path.Path, new(path.Path, kind, source, contract, vfxFamily, terms));
+            return source != AssetPathSource.None || contract != AssetPathContract.None || vfxFamily != KnownVfxFamily.None || terms.Count != 0;
         }
 
-        return assetPathState.Merge(source, contract, vfxFamily, searchTerms);
-    }
+        source |= current.Sources;
+        contract |= current.Contracts;
+        vfxFamily |= current.VfxFamily;
+        IReadOnlyList<string> mergedTerms = SearchTermUtility.MergeTerms(current.SearchTerms, searchTerms);
 
-    public bool TryGetPath(string path, [NotNullWhen(true)] out KnownAssetPath? asset)
-    {
-        asset = null;
-
-        if (!_paths.TryGetValue(ObjectResolvedPath.FromGamePath(path).Path, out KnownAssetPathState? state))
+        if (source == current.Sources && contract == current.Contracts && vfxFamily == current.VfxFamily
+            && ReferenceEquals(mergedTerms, current.SearchTerms))
         {
             return false;
         }
 
-        asset = state.GetSnapshot();
+        _paths[path.Path] = current with { Sources = source, Contracts = contract, VfxFamily = vfxFamily, SearchTerms = mergedTerms };
         return true;
     }
 
-    private sealed class KnownAssetPathState
+    public bool TryGetPath(ObjectResolvedPath path, [NotNullWhen(true)] out KnownAssetPath? asset)
     {
-        private readonly HashSet<string> _searchTerms = new(StringComparer.OrdinalIgnoreCase);
-        private KnownAssetPath? _snapshot;
-        private bool _includePathSegments;
-
-        public KnownAssetPathState(string path, AssetPathKind kind)
-        {
-            Path = path;
-            Kind = kind;
-        }
-
-        public string Path { get; }
-        public AssetPathKind Kind { get; }
-        public AssetPathSource Sources { get; private set; }
-        public AssetPathContract Contracts { get; private set; }
-        public KnownVfxFamily VfxFamily { get; private set; }
-
-        public bool Merge(
-            AssetPathSource source,
-            AssetPathContract contract,
-            KnownVfxFamily vfxFamily,
-            IEnumerable<string>? searchTerms)
-        {
-            AssetPathSource previousSources = Sources;
-            AssetPathContract previousContracts = Contracts;
-            KnownVfxFamily previousFamily = VfxFamily;
-
-            Sources |= source;
-            Contracts |= contract;
-            VfxFamily |= vfxFamily;
-
-            bool changed = previousSources != Sources
-                || previousContracts != Contracts
-                || previousFamily != VfxFamily;
-
-            if (searchTerms is not null)
-            {
-                changed |= SearchTermUtility.AddTerms(_searchTerms, searchTerms);
-            }
-
-            if (changed)
-            {
-                _includePathSegments = true;
-                _snapshot = null;
-            }
-
-            return changed;
-        }
-
-        public KnownAssetPath GetSnapshot()
-            => _snapshot ??= new(Path, Kind, Sources, Contracts, VfxFamily, BuildSearchTerms());
-
-        private IReadOnlyList<string> BuildSearchTerms()
-        {
-            HashSet<string> searchTerms = SearchTermUtility.CreateSet(Path);
-            if (_includePathSegments)
-            {
-                _ = SearchTermUtility.AddPathSegments(searchTerms, Path);
-            }
-
-            _ = SearchTermUtility.AddTerms(searchTerms, _searchTerms);
-
-            return SearchTermUtility.BuildStableTerms(searchTerms);
-        }
+        asset = null;
+        return path.Kind == ObjectResolvedPathKind.GamePath && !string.IsNullOrEmpty(path.Path) && _paths.TryGetValue(path.Path, out asset);
     }
 }

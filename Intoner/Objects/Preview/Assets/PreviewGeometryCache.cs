@@ -10,7 +10,7 @@ internal sealed class PreviewGeometryCache(PreviewMaterialResolver materialResol
 
     private readonly Lock _lock = new();
     private readonly Dictionary<string, PreviewAssetState.GeometryEntry> _entries = new(StringComparer.Ordinal);
-    private bool _disposed;
+    private volatile bool _disposed;
 
     [StructLayout(LayoutKind.Auto)]
     internal readonly record struct Snapshot(int Count, long ByteCount, int ActiveUseCount);
@@ -25,103 +25,80 @@ internal sealed class PreviewGeometryCache(PreviewMaterialResolver materialResol
 
     public PreviewAssetState.GeometryEntry GetOrCreate(
         string cacheKey,
-        ModelPreviewGeometryReader.PreviewGeometry geometry,
-        IReadOnlyList<PreviewAssetState.MaterialRequest>? missingMaterials,
-        int modelCount,
-        IReadOnlySet<int> loadedModelIndices)
+        PreviewGeometryBuilder.BuiltGeometry built,
+        CancellationToken cancellationToken = default)
     {
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (_entries.TryGetValue(cacheKey, out PreviewAssetState.GeometryEntry? existingEntry))
             {
                 lock (existingEntry.SyncRoot)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
+
                     if (existingEntry.Models.Error is null
-                        && (!existingEntry.Models.IsIncomplete || loadedModelIndices.Count <= existingEntry.Models.LoadedIndices.Count
-                            || !existingEntry.Models.LoadedIndices.IsSubsetOf(loadedModelIndices)))
+                        && (!existingEntry.Models.IsIncomplete || built.LoadedModelIndices.Count <= existingEntry.Models.LoadedIndices.Count
+                            || !existingEntry.Models.LoadedIndices.IsSubsetOf(built.LoadedModelIndices)))
                     {
                         return existingEntry;
                     }
                 }
             }
 
-            PreviewAssetState.GeometryEntry entry = new(cacheKey, geometry, missingMaterials, new(modelCount, loadedModelIndices))
+            PreviewAssetState.GeometryEntry entry = new(cacheKey, built.Geometry, built.MissingMaterials, new(built.ModelCount, built.LoadedModelIndices))
             {
-                NextTextureRetryAtMs = materialResolver.GetNextTextureRetryAtMs(geometry, Environment.TickCount64),
+                NextTextureRetryAtMs = materialResolver.GetNextTextureRetryAtMs(built.Geometry, Environment.TickCount64, cancellationToken),
             };
+            cancellationToken.ThrowIfCancellationRequested();
             _entries[cacheKey] = entry;
             return entry;
         }
     }
 
-    public PreviewAssetState.GeometryEntry? Invalidate(PreviewAssetState.GeometryEntry expected, string error)
+    public PreviewAssetState.GeometryEntry? Invalidate(
+        PreviewAssetState.GeometryEntry expected,
+        string error,
+        CancellationToken cancellationToken = default)
     {
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            expected.Models.Invalidate(error);
+            expected.Models.Invalidate(error, cancellationToken);
             return _entries.GetValueOrDefault(expected.CacheKey);
         }
     }
 
-    public static void MarkAccess(PreviewAssetState.GeometryEntry entry, PreviewRender.Mode mode, long now)
-    {
-        lock (entry.SyncRoot)
-        {
-            if (mode == PreviewRender.Mode.Thumbnail)
-            {
-                entry.LastThumbnailAccessAtMs = now;
-            }
-            else
-            {
-                entry.LastDetailAccessAtMs = now;
-            }
-        }
-    }
-
-    public static void SyncAccess(PreviewAssetState.GeometryEntry entry, long lastThumbnailAccessAtMs, long lastDetailAccessAtMs)
-    {
-        if (lastThumbnailAccessAtMs > 0)
-        {
-            MarkAccess(entry, PreviewRender.Mode.Thumbnail, lastThumbnailAccessAtMs);
-        }
-
-        if (lastDetailAccessAtMs > 0)
-        {
-            MarkAccess(entry, PreviewRender.Mode.Detail, lastDetailAccessAtMs);
-        }
-    }
-
-    public void BeginUse(PreviewAssetState.GeometryEntry entry, PreviewRender.Mode mode, long now)
+    public PreviewAssetState.GeometryEntry.Lease Acquire(PreviewAssetState.GeometryEntry entry, PreviewRender.Mode mode, long now)
     {
         lock (entry.SyncRoot)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            if (mode == PreviewRender.Mode.Thumbnail)
-            {
-                entry.LastThumbnailAccessAtMs = now;
-            }
-            else
-            {
-                entry.LastDetailAccessAtMs = now;
-            }
-
-            entry.ActiveUseCount++;
+            entry.RecordAccessLocked(
+                mode == PreviewRender.Mode.Thumbnail ? now : 0,
+                mode == PreviewRender.Mode.Detail ? now : 0);
+            return new(entry);
         }
     }
 
-    public PreviewAssetState.GeometryEntry RefreshResources(PreviewAssetState.GeometryEntry entry, long now)
+    public PreviewAssetState.GeometryEntry RefreshResources(
+        PreviewAssetState.GeometryEntry entry,
+        long now,
+        CancellationToken cancellationToken = default)
     {
         ModelPreviewGeometryReader.PreviewGeometry snapshot;
         List<PreviewAssetState.MaterialRequest> missingMaterials;
         bool refreshMaterials;
+        PreviewAssetState.GeometryEntry.Lease lease;
 
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
 
             if (!_entries.TryGetValue(entry.CacheKey, out PreviewAssetState.GeometryEntry? current))
             {
@@ -140,68 +117,76 @@ internal sealed class PreviewGeometryCache(PreviewMaterialResolver materialResol
                     return entry;
                 }
 
-                snapshot = entry.Geometry.CreateRenderSnapshot();
+                snapshot = entry.Geometry.CreateRenderSnapshot(cancellationToken);
                 missingMaterials = [.. entry.MissingMaterials];
                 refreshMaterials = missingMaterials.Count > 0 && now >= entry.NextMaterialRetryAtMs;
-                entry.ActiveUseCount++;
+                lease = new(entry);
             }
         }
 
-        using PreviewAssetState.GeometryLease lease = new(entry);
-
-        if (refreshMaterials)
+        using (lease)
         {
-            materialResolver.RefreshMaterials(snapshot, missingMaterials);
-        }
-
-        materialResolver.EnsureTextures(snapshot);
-        long nextTextureRetryAtMs = materialResolver.GetNextTextureRetryAtMs(snapshot, now);
-        PreviewAssetState.GeometryEntry replacement;
-
-        lock (entry.SyncRoot)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            long nextMaterialRetryAtMs = entry.NextMaterialRetryAtMs;
-
             if (refreshMaterials)
             {
-                nextMaterialRetryAtMs = missingMaterials.Count > 0
-                    ? now + (long)ObjectAssetFileUtility.AssetReadRetryDelay.TotalMilliseconds : 0;
+                materialResolver.RefreshMaterials(snapshot, missingMaterials, cancellationToken);
             }
 
-            bool changed = missingMaterials.Count != entry.MissingMaterials.Count;
+            materialResolver.EnsureTextures(snapshot, cancellationToken);
+            long nextTextureRetryAtMs = materialResolver.GetNextTextureRetryAtMs(snapshot, now, cancellationToken);
+            PreviewAssetState.GeometryEntry replacement;
 
-            for (int index = 0; !changed && index < snapshot.Materials.Length; ++index)
+            lock (entry.SyncRoot)
             {
-                changed = !ReferenceEquals(snapshot.Materials[index].DiffuseTexture, entry.Geometry.Materials[index].DiffuseTexture);
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                cancellationToken.ThrowIfCancellationRequested();
+                long nextMaterialRetryAtMs = entry.NextMaterialRetryAtMs;
+
+                if (refreshMaterials)
+                {
+                    nextMaterialRetryAtMs = missingMaterials.Count > 0
+                        ? now + (long)ObjectAssetFileUtility.AssetReadRetryDelay.TotalMilliseconds : 0;
+                }
+
+                bool changed = missingMaterials.Count != entry.MissingMaterials.Count;
+
+                for (int index = 0; !changed && index < snapshot.Materials.Length; ++index)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    changed = !ReferenceEquals(snapshot.Materials[index].DiffuseTexture, entry.Geometry.Materials[index].DiffuseTexture);
+                }
+
+                if (!changed)
+                {
+                    entry.NextMaterialRetryAtMs = nextMaterialRetryAtMs;
+                    entry.NextTextureRetryAtMs = nextTextureRetryAtMs;
+                    return entry;
+                }
+
+                replacement = new(entry.CacheKey, snapshot, missingMaterials, entry.Models)
+                {
+                    NextMaterialRetryAtMs = nextMaterialRetryAtMs,
+                    NextTextureRetryAtMs = nextTextureRetryAtMs,
+                };
             }
 
-            if (!changed)
+            if (TryReplace(entry, replacement, cancellationToken))
             {
-                entry.NextMaterialRetryAtMs = nextMaterialRetryAtMs;
-                entry.NextTextureRetryAtMs = nextTextureRetryAtMs;
-                return entry;
+                return replacement;
             }
 
-            replacement = new(entry.CacheKey, snapshot, missingMaterials, entry.Models)
-            {
-                NextMaterialRetryAtMs = nextMaterialRetryAtMs,
-                NextTextureRetryAtMs = nextTextureRetryAtMs,
-            };
+            return TryGet(entry.CacheKey, out PreviewAssetState.GeometryEntry? latest) && latest is not null ? latest : entry;
         }
-
-        if (TryReplace(entry, replacement))
-        {
-            return replacement;
-        }
-
-        return TryGet(entry.CacheKey, out PreviewAssetState.GeometryEntry? latest) && latest is not null ? latest : entry;
     }
 
-    private bool TryReplace(PreviewAssetState.GeometryEntry expected, PreviewAssetState.GeometryEntry replacement)
+    private bool TryReplace(
+        PreviewAssetState.GeometryEntry expected,
+        PreviewAssetState.GeometryEntry replacement,
+        CancellationToken cancellationToken)
     {
         lock (_lock)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (_disposed || !_entries.TryGetValue(expected.CacheKey, out PreviewAssetState.GeometryEntry? current)
              || !ReferenceEquals(current, expected))
             {
@@ -210,28 +195,18 @@ internal sealed class PreviewGeometryCache(PreviewMaterialResolver materialResol
 
             lock (expected.SyncRoot)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 if (expected.Models.Error is not null)
                 {
                     return false;
                 }
 
-                replacement.LastThumbnailAccessAtMs = expected.LastThumbnailAccessAtMs;
-                replacement.LastDetailAccessAtMs = expected.LastDetailAccessAtMs;
+                replacement.RecordAccessLocked(expected.LastThumbnailAccessAtMs, expected.LastDetailAccessAtMs);
             }
 
             _entries[expected.CacheKey] = replacement;
             return true;
-        }
-    }
-
-    public static void EndUse(PreviewAssetState.GeometryEntry entry)
-    {
-        lock (entry.SyncRoot)
-        {
-            if (entry.ActiveUseCount > 0)
-            {
-                entry.ActiveUseCount--;
-            }
         }
     }
 
@@ -259,34 +234,7 @@ internal sealed class PreviewGeometryCache(PreviewMaterialResolver materialResol
         return new Snapshot(count, byteCount, activeUseCount);
     }
 
-    public void Trim(long now, List<PreviewAssetState.GeometryEntry> evictedEntries)
-    {
-        TrimMaterialTextures(now);
-        TrimEntries(now, evictedEntries);
-    }
-
-    public void Dispose()
-    {
-        lock (_lock)
-        {
-            _disposed = true;
-            foreach (PreviewAssetState.GeometryEntry entry in _entries.Values)
-            {
-                lock (entry.SyncRoot)
-                {
-                    PreviewMaterialResolver.ReleaseTextures(entry.Geometry);
-                    entry.MissingMaterials.Clear();
-                    entry.NextMaterialRetryAtMs = 0;
-                    entry.NextTextureRetryAtMs = 0;
-                    entry.ActiveUseCount = 0;
-                }
-            }
-
-            _entries.Clear();
-        }
-    }
-
-    private void TrimMaterialTextures(long now)
+    public void Trim(long now)
     {
         List<PreviewAssetState.GeometryEntry> entries;
         lock (_lock)
@@ -294,51 +242,24 @@ internal sealed class PreviewGeometryCache(PreviewMaterialResolver materialResol
             entries = [.. _entries.Values];
         }
 
+        long totalBytes = 0;
         foreach (PreviewAssetState.GeometryEntry entry in entries)
         {
-            lock (entry.SyncRoot)
-            {
-                if (entry.ActiveUseCount > 0
-                 || !PreviewCachePolicy.IsExpired(entry.LastThumbnailAccessAtMs, now, PreviewCachePolicy.ThumbnailTextureRetention)
-                 || !PreviewCachePolicy.IsExpired(entry.LastDetailAccessAtMs, now, PreviewCachePolicy.DetailGeometryRetention))
-                {
-                    continue;
-                }
-
-                if (PreviewMaterialResolver.ReleaseTextures(entry.Geometry))
-                {
-                    entry.NextTextureRetryAtMs = now;
-                }
-            }
-        }
-    }
-
-    private void TrimEntries(long now, List<PreviewAssetState.GeometryEntry> evictedEntries)
-    {
-        List<PreviewAssetState.GeometryEntry> entries;
-        long totalGeometryBytes = 0;
-        lock (_lock)
-        {
-            entries = [.. _entries.Values];
-            foreach (PreviewAssetState.GeometryEntry entry in entries)
-            {
-                totalGeometryBytes += entry.GeometryByteCount;
-            }
+            totalBytes += entry.GeometryByteCount;
+            TrimMaterialTextures(entry, now);
         }
 
-        if (entries.Count <= MaxSharedGeometryCount
-         && totalGeometryBytes <= MaxSharedGeometryBytes)
+        if (entries.Count <= MaxSharedGeometryCount && totalBytes <= MaxSharedGeometryBytes)
         {
             return;
         }
 
-        List<PreviewAssetState.GeometryEntry> candidates = GetTrimCandidates(entries, now);
-        foreach (PreviewAssetState.GeometryEntry candidate in candidates)
+        foreach ((PreviewAssetState.GeometryEntry candidate, _) in GetTrimCandidates(entries, now))
         {
             lock (_lock)
             {
                 if (_entries.Count <= MaxSharedGeometryCount
-                 && totalGeometryBytes <= MaxSharedGeometryBytes)
+                 && totalBytes <= MaxSharedGeometryBytes)
                 {
                     break;
                 }
@@ -359,16 +280,47 @@ internal sealed class PreviewGeometryCache(PreviewMaterialResolver materialResol
                     PreviewMaterialResolver.ReleaseTextures(candidate.Geometry);
                 }
 
-                if (_entries.Remove(candidate.CacheKey))
-                {
-                    totalGeometryBytes -= candidate.GeometryByteCount;
-                    evictedEntries.Add(candidate);
-                }
+                _entries.Remove(candidate.CacheKey);
+                totalBytes -= candidate.GeometryByteCount;
             }
         }
     }
 
-    private static List<PreviewAssetState.GeometryEntry> GetTrimCandidates(
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            _disposed = true;
+            foreach (PreviewAssetState.GeometryEntry entry in _entries.Values)
+            {
+                lock (entry.SyncRoot)
+                {
+                    PreviewMaterialResolver.ReleaseTextures(entry.Geometry);
+                    entry.MissingMaterials.Clear();
+                    entry.NextMaterialRetryAtMs = 0;
+                    entry.NextTextureRetryAtMs = 0;
+                }
+            }
+
+            _entries.Clear();
+        }
+    }
+
+    private static void TrimMaterialTextures(PreviewAssetState.GeometryEntry entry, long now)
+    {
+        lock (entry.SyncRoot)
+        {
+            if (entry.ActiveUseCount == 0
+             && PreviewCachePolicy.IsExpired(entry.LastThumbnailAccessAtMs, now, PreviewCachePolicy.ThumbnailTextureRetention)
+             && PreviewCachePolicy.IsExpired(entry.LastDetailAccessAtMs, now, PreviewCachePolicy.DetailGeometryRetention)
+             && PreviewMaterialResolver.ReleaseTextures(entry.Geometry))
+            {
+                entry.NextTextureRetryAtMs = now;
+            }
+        }
+    }
+
+    private static List<TrimCandidate> GetTrimCandidates(
         IReadOnlyList<PreviewAssetState.GeometryEntry> entries,
         long now)
     {
@@ -387,13 +339,7 @@ internal sealed class PreviewGeometryCache(PreviewMaterialResolver materialResol
         }
 
         candidates.Sort(static (left, right) => left.LastAccessAtMs.CompareTo(right.LastAccessAtMs));
-        List<PreviewAssetState.GeometryEntry> entriesToTrim = [];
-        foreach (TrimCandidate candidate in candidates)
-        {
-            entriesToTrim.Add(candidate.Entry);
-        }
-
-        return entriesToTrim;
+        return candidates;
     }
 
     private static bool CanTrim(PreviewAssetState.GeometryEntry entry, long now)

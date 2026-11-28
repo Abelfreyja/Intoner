@@ -26,6 +26,9 @@ namespace Intoner.Services.Interop
 
         /// <summary> starts once, construction alone does not install hooks! </summary>
         public Task StartAsync()
+            => StartAsync(CancellationToken.None);
+
+        internal Task StartAsync(CancellationToken cancellationToken)
         {
             lock (_lifecycleLock)
             {
@@ -34,7 +37,13 @@ namespace Intoner.Services.Interop
                     return _startupTask ?? Task.CompletedTask;
                 }
 
-                return _startupTask ??= RunOnFrameworkThread(InitializeService);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_startupTask is null or { IsCompleted: true, IsCompletedSuccessfully: false })
+                {
+                    _startupTask = RunOnFrameworkThread(() => InitializeService(cancellationToken));
+                }
+
+                return _startupTask;
             }
         }
 
@@ -92,7 +101,7 @@ namespace Intoner.Services.Interop
         protected virtual void DisposeCore()
             => Hooks.Dispose();
 
-        private void InitializeService()
+        private void InitializeService(CancellationToken cancellationToken)
         {
             lock (_lifecycleLock)
             {
@@ -101,6 +110,7 @@ namespace Intoner.Services.Interop
                     return;
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     InitializeCore();

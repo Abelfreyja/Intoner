@@ -1,4 +1,5 @@
 using Intoner.Objects.Api;
+using Intoner.Objects.Library;
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
 using Intoner.Objects.UI.Services;
@@ -13,6 +14,7 @@ internal sealed partial class SceneEditorCommands
 {
     private readonly IObjectSceneView             _sceneView;
     private readonly IObjectFolderService         _objectFolderService;
+    private readonly IObjectLibrary               _objectLibrary;
     private readonly IObjectClipboardService      _objectClipboard;
     private readonly IHistoryCoordinator          _historyCoordinator;
     private readonly IScenePlacementService       _scenePlacementService;
@@ -28,10 +30,12 @@ internal sealed partial class SceneEditorCommands
         IScenePlacementService scenePlacementService,
         ISceneLocationService sceneLocationService,
         EditorInteraction interaction,
-        ILogger<SceneEditorCommands> logger)
+        ILogger<SceneEditorCommands> logger,
+        IObjectLibrary objectLibrary)
     {
         _sceneView                 = sceneView;
         _objectFolderService       = objectFolderService;
+        _objectLibrary             = objectLibrary;
         _objectClipboard           = objectClipboard;
         _historyCoordinator        = historyCoordinator;
         _scenePlacementService     = scenePlacementService;

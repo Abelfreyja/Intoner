@@ -47,6 +47,8 @@ internal static class IntonerTooltipContent
     private const float KeyHintHorizontalPadding = 5f;
     private const float KeyHintSegmentSpacing = 5f;
 
+    internal const ImGuiTableFlags TableFlags = ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.NoPadOuterX;
+
     internal static Vector2 TableCellPadding
     {
         get
@@ -196,7 +198,7 @@ internal static class IntonerTooltipContent
         using var table = ImRaii.Table(
             $"##tooltipProperty:{label}",
             2,
-            ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoPadOuterX);
+            TableFlags);
         if (!table)
         {
             return;

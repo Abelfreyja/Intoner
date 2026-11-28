@@ -1,22 +1,26 @@
 using Intoner.Objects.Resources;
+using Intoner.Objects.Utils;
 using Penumbra.GameData.Files;
 using System.Runtime.InteropServices;
+using static Intoner.Objects.Assets.AvfxChunkReader;
 
 namespace Intoner.Objects.Assets;
 
 internal static class VfxAssetAnalyzer
 {
-    private const BinderBindPoint DefaultBinderBindPoint = BinderBindPoint.Caster;
-    private static readonly string[] StrongContextTokens =
-    [
-        "reac",
-        "reaction",
-        "swim",
-        "foot",
-        "splash",
-        "dcomm",
-        "frmreac",
-    ];
+    private static readonly VfxAnalysis EmptyAnalysis = new(
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        VfxDrawLayer.Unknown,
+        default,
+        VfxParticleTypes.None,
+        VfxAnalysisFeatures.None,
+        VfxLoopFacts.Unknown);
 
     private enum VfxParticleType
     {
@@ -47,57 +51,43 @@ internal static class VfxAssetAnalyzer
         LinearAdjust = 4,
     }
 
-    private enum BinderBindPoint
-    {
-        Caster = 0,
-        Target = 1,
-    }
+    public static bool TryAnalyzeAvfx(
+        IObjectAssetFiles gameData,
+        string vfxPath,
+        out VfxAnalysis analysis,
+        CancellationToken cancellationToken = default)
+        => TryAnalyzeAvfx(gameData, ObjectResolvedPath.FromGamePath(vfxPath), out analysis, cancellationToken);
 
-    private enum BinderBindTargetPoint
+    public static bool TryAnalyzeAvfx(
+        IObjectAssetFiles gameData,
+        ObjectResolvedPath vfxPath,
+        out VfxAnalysis analysis,
+        CancellationToken cancellationToken = default)
     {
-        Origin = 0,
-        FitGround = 1,
-        DamageCircle = 2,
-        ByName = 3,
-    }
+        analysis = EmptyAnalysis;
+        cancellationToken.ThrowIfCancellationRequested();
 
-    public static bool TryAnalyzeAvfx(IObjectAssetGameData gameData, string vfxPath, out VfxAnalysis analysis)
-    {
-        var normalizedPath = ObjectResolvedPath.FromGamePath(vfxPath).Path;
-        if (!GameAssetPathRules.IsFileKind(normalizedPath, GameAssetFileKind.Avfx))
+        if (vfxPath.Kind != ObjectResolvedPathKind.GamePath || !GameAssetPathRules.IsFileKind(vfxPath.Path, GameAssetFileKind.Avfx))
         {
-            analysis = CreateEmptyAnalysis();
             return false;
         }
 
-        Lumina.Data.FileResource? gameFile;
         try
         {
-            gameFile = gameData.GetFile(normalizedPath);
+            using ObjectAssetFileData file = gameData.ReadFile(vfxPath.Path, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            return file.IsComplete && file.Data is { } data && TryAnalyzeAvfx(data.Span, out analysis);
         }
         catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
         {
-            gameFile = null;
-        }
-
-        if (gameFile is null)
-        {
-            analysis = CreateEmptyAnalysis();
+            cancellationToken.ThrowIfCancellationRequested();
             return false;
         }
-
-        return TryAnalyzeAvfx(normalizedPath, gameFile.Data, out analysis);
     }
 
-    public static bool TryAnalyzeAvfx(string vfxPath, byte[] data, out VfxAnalysis analysis)
+    public static bool TryAnalyzeAvfx(ReadOnlySpan<byte> data, out VfxAnalysis analysis, bool requireAttachments = false)
     {
-        var normalizedPath = ObjectResolvedPath.FromGamePath(vfxPath).Path;
-        analysis = CreateEmptyAnalysis();
-
-        if (!GameAssetPathRules.IsFileKind(normalizedPath, GameAssetFileKind.Avfx))
-        {
-            return false;
-        }
+        analysis = EmptyAnalysis;
 
         if (!AvfxChunkReader.TryReadRoot(data, out AvfxChunkReader.Chunk avfx))
         {
@@ -125,7 +115,7 @@ internal static class VfxAssetAnalyzer
         AvfxChunkReader.ChunkCursor cursor = AvfxChunkReader.EnumerateChildren(data, avfx);
         while (cursor.TryReadNext(out AvfxChunkReader.Chunk chunk))
         {
-            ReadOnlySpan<byte> payload = data.AsSpan(chunk.PayloadStart, chunk.PayloadLength);
+            ReadOnlySpan<byte> payload = data.Slice(chunk.PayloadStart, chunk.PayloadLength);
             switch (chunk.Tag)
             {
                 case AvfxMagic.Scheduler:
@@ -196,32 +186,33 @@ internal static class VfxAssetAnalyzer
                     binderProperties |= binderState.PropertyFlags;
                     break;
                 case AvfxMagic.DrawLayerType:
-                    if (!AvfxChunkReader.TryReadSignedPayload(data, chunk, out int rawDrawLayer))
+                    if (!AvfxChunkReader.TryReadBytePayload(data, chunk, out byte rawDrawLayer))
                     {
                         return false;
                     }
 
-                    drawLayer = ReadDrawLayer(unchecked((uint)rawDrawLayer));
+                    drawLayer = ReadDrawLayer((uint)(rawDrawLayer & 0x1F));
                     break;
                 case AvfxMagic.IsFitGround:
                 case AvfxMagic.IsCameraSpace:
                 case AvfxMagic.IsAllStopOnHide:
-                    if (payload.IsEmpty)
+                    if (chunk.Tag == AvfxMagic.IsCameraSpace && payload.Length < sizeof(int)
+                     || !AvfxChunkReader.TryReadSignedPayload(data, chunk, out int flag))
                     {
                         return false;
                     }
 
                     if (chunk.Tag == AvfxMagic.IsFitGround)
                     {
-                        isFitGround = payload[0] != 0;
+                        isFitGround = (flag & 1) != 0;
                     }
                     else if (chunk.Tag == AvfxMagic.IsCameraSpace)
                     {
-                        isCameraSpace = payload[0] != 0;
+                        isCameraSpace = flag != 0;
                     }
                     else
                     {
-                        isAllStopOnHide = payload[0] != 0;
+                        isAllStopOnHide = (flag & 1) != 0;
                     }
 
                     break;
@@ -233,16 +224,19 @@ internal static class VfxAssetAnalyzer
             return false;
         }
 
+        if (requireAttachments && !hasBoundTimelineItems && timelineBinderCount == 0)
+        {
+            return false;
+        }
+
         bool usesWaterLayer = drawLayer is VfxDrawLayer.InWater or VfxDrawLayer.FitWater;
         bool usesScreenLayer = drawLayer is VfxDrawLayer.Screen or VfxDrawLayer.PostUi or VfxDrawLayer.PrevUi;
-        bool hasStrongContextPath = HasStrongContextPathHints(normalizedPath);
         VfxAnalysisFeatures featureFlags =
             (isFitGround ? VfxAnalysisFeatures.FitGround : VfxAnalysisFeatures.None)
           | (isCameraSpace ? VfxAnalysisFeatures.CameraSpace : VfxAnalysisFeatures.None)
           | (isAllStopOnHide ? VfxAnalysisFeatures.AllStopOnHide : VfxAnalysisFeatures.None)
           | (usesWaterLayer ? VfxAnalysisFeatures.UsesWaterLayer : VfxAnalysisFeatures.None)
           | (usesScreenLayer ? VfxAnalysisFeatures.UsesScreenLayer : VfxAnalysisFeatures.None)
-          | (hasStrongContextPath ? VfxAnalysisFeatures.StrongContextPath : VfxAnalysisFeatures.None)
           | (hasBoundTimelineItems ? VfxAnalysisFeatures.BoundTimelineItem : VfxAnalysisFeatures.None);
         VfxLoopFacts loopFacts = loopSources == VfxLoopSource.None
             ? VfxLoopFacts.Unknown
@@ -264,44 +258,75 @@ internal static class VfxAssetAnalyzer
         return true;
     }
 
-    private static VfxAnalysis CreateEmptyAnalysis()
-        => new(
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            VfxDrawLayer.Unknown,
-            new VfxBinderFacts(0, 0, VfxBinderTypes.None, VfxBinderProperties.None),
-            VfxParticleTypes.None,
-            VfxAnalysisFeatures.None,
-            VfxLoopFacts.Unknown);
-
     public static AssetDependencyPaths CollectAvfxDependencyPaths(
-        IObjectAssetGameData gameData,
-        string vfxPath,
+        IObjectAssetFiles gameData,
+        ObjectResolvedPath vfxPath,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string normalizedPath = ObjectResolvedPath.FromGamePath(vfxPath).Path;
 
-        if (!GameAssetPathRules.IsFileKind(normalizedPath, GameAssetFileKind.Avfx))
+        if (vfxPath.Kind == ObjectResolvedPathKind.GamePath
+         && !GameAssetPathRules.IsFileKind(vfxPath.Path, GameAssetFileKind.Avfx))
         {
             return AssetDependencyPaths.Empty;
         }
 
-        ObjectAssetFileData file = ObjectAssetFileUtility.ReadGameFile(gameData, normalizedPath, cancellationToken);
-        return file.Data is null ? new([], file.IsComplete) : CollectAvfxDependencyPaths(file.Data, cancellationToken);
+        using ObjectAssetFileData file = ObjectAssetFileUtility.ReadResolvedFile(gameData, vfxPath, cancellationToken);
+        return CollectAvfxDependencyPaths(file, cancellationToken);
     }
 
-    public static AssetDependencyPaths CollectLocalAvfxDependencyPaths(
-        string localFilePath,
-        CancellationToken cancellationToken = default)
+    internal static AssetDependencyPaths CollectAvfxDependencyPaths(ObjectAssetFileData file, CancellationToken cancellationToken)
     {
-        byte[]? data = ObjectAssetFileUtility.TryReadLocalFileBytes(localFilePath, cancellationToken);
-        return data is null ? AssetDependencyPaths.Incomplete : CollectAvfxDependencyPaths(data, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        return file.Data is { } data
+            ? CollectAvfxDependencyPaths(data.Span, cancellationToken).WithReadStatus(file.IsComplete)
+            : new([], file.IsComplete);
+    }
+
+    internal static AssetDependencyPaths CollectAvfxDependencyPaths(
+        ReadOnlySpan<byte> data,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!AvfxChunkReader.TryReadRoot(data, out AvfxChunkReader.Chunk avfx))
+        {
+            return AssetDependencyPaths.Incomplete;
+        }
+
+        DistinctStringSet dependencyPaths = new();
+        AvfxChunkReader.ChunkCursor cursor = AvfxChunkReader.EnumerateChildren(data, avfx);
+        while (cursor.TryReadNext(out AvfxChunkReader.Chunk chunk))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string path;
+            bool valid;
+            switch (chunk.Tag)
+            {
+                case AvfxMagic.Texture:
+                    valid = TryReadAvfxDependencyPath(data, chunk, GameAssetFileKind.Atex, out path);
+                    break;
+                case AvfxMagic.Emitter:
+                    valid = TryReadAvfxSoundPath(data, chunk, out path, cancellationToken);
+                    break;
+                default:
+                    continue;
+            }
+
+            if (!valid)
+            {
+                return AssetDependencyPaths.Incomplete;
+            }
+
+            dependencyPaths.Add(path);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!cursor.IsComplete)
+        {
+            return AssetDependencyPaths.Incomplete;
+        }
+
+        return new(dependencyPaths.ToSortedArray());
     }
 
     private static bool TryReadSchedulerCounts(ReadOnlySpan<byte> data, out int itemCount, out int triggerCount)
@@ -317,28 +342,20 @@ internal static class VfxAssetAnalyzer
                 continue;
             }
 
-            if (!AvfxChunkReader.TryReadSignedPayload(data, chunk, out int value) || value <= 0)
+            if (!AvfxChunkReader.TryReadBytePayload(data, chunk, out byte value))
             {
-                continue;
+                return false;
             }
+
+            int count = Math.Max(0, (int)unchecked((sbyte)value));
 
             if (chunk.Tag == AvfxChunkReader.Tags.SchedulerItemCount)
             {
-                if (value > int.MaxValue - itemCount)
-                {
-                    return false;
-                }
-
-                itemCount += value;
+                itemCount = count;
             }
-            else if (chunk.Tag == AvfxChunkReader.Tags.SchedulerTriggerCount)
+            else
             {
-                if (value > int.MaxValue - triggerCount)
-                {
-                    return false;
-                }
-
-                triggerCount += value;
+                triggerCount = count;
             }
         }
 
@@ -353,87 +370,93 @@ internal static class VfxAssetAnalyzer
     {
         hasTimelineBinder = false;
         hasBoundTimelineItems = false;
-        LoopChunks loop = default;
+        LoopFrames loop = default;
         AvfxChunkReader.ChunkCursor cursor = AvfxChunkReader.EnumerateChunks(data);
         while (cursor.TryReadNext(out AvfxChunkReader.Chunk chunk))
         {
             if (chunk.Tag == AvfxChunkReader.Tags.TimelineBinderNumber)
             {
-                if (!AvfxChunkReader.TryReadSignedPayload(data, chunk, out int binderNumber))
+                if (!AvfxChunkReader.TryReadBytePayload(data, chunk, out byte binderNumber))
                 {
                     hasPermanentLoop = false;
                     return false;
                 }
 
-                hasTimelineBinder |= binderNumber >= 0;
+                hasTimelineBinder = binderNumber != DetachedTimelineBinder;
             }
 
             if (chunk.Tag == AvfxChunkReader.Tags.TimelineItem)
             {
-                if (!AvfxChunkReader.TryReadTimelineItemBindPoints(data, chunk, out int boundItemCount))
+                if (!AvfxChunkReader.TryReadTimelineItemBinding(data, chunk, out bool isBound))
                 {
                     hasPermanentLoop = false;
                     return false;
                 }
 
-                hasBoundTimelineItems = boundItemCount > 0;
+                hasBoundTimelineItems |= isBound;
             }
 
-            loop.Observe(chunk);
+            if (!loop.TryObserve(data, chunk))
+            {
+                hasPermanentLoop = false;
+                return false;
+            }
         }
 
-        hasPermanentLoop = loop.IsPermanent(data);
+        hasPermanentLoop = loop.IsTimelinePermanent;
         return cursor.IsComplete;
     }
 
     private static bool TryReadBlockLoop(ReadOnlySpan<byte> data, out bool hasPermanentLoop)
     {
-        LoopChunks loop = default;
+        LoopFrames loop = default;
         AvfxChunkReader.ChunkCursor cursor = AvfxChunkReader.EnumerateChunks(data);
         while (cursor.TryReadNext(out AvfxChunkReader.Chunk chunk))
         {
-            loop.Observe(chunk);
+            if (!loop.TryObserve(data, chunk))
+            {
+                hasPermanentLoop = false;
+                return false;
+            }
         }
 
-        hasPermanentLoop = loop.IsPermanent(data);
+        hasPermanentLoop = loop.IsPermanent;
         return cursor.IsComplete;
     }
 
     [StructLayout(LayoutKind.Auto)]
-    private struct LoopChunks
+    private struct LoopFrames
     {
-        private AvfxChunkReader.Chunk? _start;
-        private AvfxChunkReader.Chunk? _end;
+        private int? _start;
+        private int? _end;
 
-        public void Observe(AvfxChunkReader.Chunk chunk)
+        public readonly bool IsPermanent
+            => _end > _start;
+
+        public readonly bool IsTimelinePermanent
+            => (_end & 0x00FFFFFF) > (_start & 0x00FFFFFF);
+
+        public bool TryObserve(ReadOnlySpan<byte> data, AvfxChunkReader.Chunk chunk)
         {
-            if (chunk.Tag == AvfxChunkReader.Tags.LoopStart)
+            if (chunk.Tag is not (AvfxChunkReader.Tags.LoopStart or AvfxChunkReader.Tags.LoopEnd))
             {
-                _start ??= chunk;
+                return true;
             }
-            else if (chunk.Tag == AvfxChunkReader.Tags.LoopEnd)
-            {
-                _end ??= chunk;
-            }
-        }
 
-        public readonly bool IsPermanent(ReadOnlySpan<byte> data)
-            => _start is AvfxChunkReader.Chunk start
-            && _end is AvfxChunkReader.Chunk end
-            && TryReadNativeTimelineFrame(data, start, out int startFrame)
-            && TryReadNativeTimelineFrame(data, end, out int endFrame)
-            && endFrame > startFrame;
-
-        private static bool TryReadNativeTimelineFrame(ReadOnlySpan<byte> data, AvfxChunkReader.Chunk chunk, out int value)
-        {
-            value = 0;
-
-            if (chunk.PayloadLength < sizeof(short) || !AvfxChunkReader.TryReadSignedPayload(data, chunk, out int rawValue))
+            if (chunk.PayloadLength < sizeof(short) || !AvfxChunkReader.TryReadSignedPayload(data, chunk, out int value))
             {
                 return false;
             }
 
-            value = rawValue & 0x00FFFFFF;
+            if (chunk.Tag == AvfxChunkReader.Tags.LoopStart)
+            {
+                _start = unchecked((short)value);
+            }
+            else
+            {
+                _end = unchecked((short)value);
+            }
+
             return true;
         }
     }
@@ -441,17 +464,20 @@ internal static class VfxAssetAnalyzer
     private static bool TryParseBinder(ReadOnlySpan<byte> data, out BinderParseState state)
     {
         state = new();
+        Span<VfxBinderProperties> properties = stackalloc VfxBinderProperties[4];
+        properties.Clear();
         AvfxChunkReader.ChunkCursor cursor = AvfxChunkReader.EnumerateChunks(data);
         while (cursor.TryReadNext(out AvfxChunkReader.Chunk chunk))
         {
             switch (chunk.Tag)
             {
                 case AvfxChunkReader.Tags.BinderType:
-                    if (AvfxChunkReader.TryReadSignedPayload(data, chunk, out int binderType))
+                    if (!AvfxChunkReader.TryReadBytePayload(data, chunk, out byte binderType))
                     {
-                        state.TypeFlags = GetBinderTypeFlags((BinderType)binderType);
+                        return false;
                     }
 
+                    state.TypeFlags = GetBinderTypeFlags((BinderType)binderType);
                     break;
                 case uint tag when AvfxChunkReader.IsBinderPropertyTag(tag):
                     if (!AvfxChunkReader.TryReadBinderProperty(data, chunk, out AvfxChunkReader.BinderProperty property))
@@ -459,16 +485,28 @@ internal static class VfxAssetAnalyzer
                         return false;
                     }
 
-                    MergeBinderProperty(property, ref state);
+                    int index = tag switch
+                    {
+                        AvfxChunkReader.Tags.BinderStartProperty => 0,
+                        AvfxChunkReader.Tags.BinderPrimaryProperty => 1,
+                        AvfxChunkReader.Tags.BinderSecondaryProperty => 2,
+                        _ => 3,
+                    };
+                    properties[index] = GetBinderPropertyFlags(property);
                     break;
             }
+        }
+
+        foreach (VfxBinderProperties propertiesForRole in properties)
+        {
+            state.PropertyFlags |= propertiesForRole;
         }
 
         return cursor.IsComplete;
     }
 
     private static VfxDrawLayer ReadDrawLayer(uint rawValue)
-        => Enum.IsDefined(typeof(VfxDrawLayer), (int)rawValue)
+        => Enum.IsDefined((VfxDrawLayer)rawValue)
             ? (VfxDrawLayer)(int)rawValue
             : VfxDrawLayer.Unknown;
 
@@ -478,101 +516,29 @@ internal static class VfxAssetAnalyzer
         AvfxChunkReader.ChunkCursor cursor = AvfxChunkReader.EnumerateChunks(data);
         while (cursor.TryReadNext(out AvfxChunkReader.Chunk chunk))
         {
-            if (chunk.Tag != AvfxChunkReader.Tags.ParticleType
-             || !AvfxChunkReader.TryReadSignedPayload(data, chunk, out int particleType))
+            if (chunk.Tag != AvfxChunkReader.Tags.ParticleType)
             {
                 continue;
             }
 
-            particleTypes |= GetParticleTypeFlag((VfxParticleType)particleType);
+            if (!AvfxChunkReader.TryReadBytePayload(data, chunk, out byte particleType))
+            {
+                return false;
+            }
+
+            particleTypes = GetParticleTypeFlag((VfxParticleType)particleType);
         }
 
         return cursor.IsComplete;
     }
 
-    private static bool HasStrongContextPathHints(string normalizedPath)
-    {
-        if (string.IsNullOrWhiteSpace(normalizedPath))
-        {
-            return false;
-        }
-
-        var fileName = Path.GetFileNameWithoutExtension(normalizedPath);
-        if (!string.IsNullOrWhiteSpace(fileName))
-        {
-            foreach (var token in StrongContextTokens)
-            {
-                if (fileName.Contains(token, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
-
-        if (normalizedPath.StartsWith("bgcommon/hou/", StringComparison.OrdinalIgnoreCase)
-         && (normalizedPath.Contains("/vfx_hou_dyna", StringComparison.OrdinalIgnoreCase)
-          || normalizedPath.Contains("reac", StringComparison.OrdinalIgnoreCase)
-          || normalizedPath.Contains("dcomm", StringComparison.OrdinalIgnoreCase)))
-        {
-            return true;
-        }
-
-        if (normalizedPath.StartsWith("bgcommon/hou/common/vfx_hou_ind", StringComparison.OrdinalIgnoreCase)
-         && fileName.StartsWith("igene", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        return normalizedPath.Contains("/foot_", StringComparison.OrdinalIgnoreCase)
-            || normalizedPath.Contains("swim", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static AssetDependencyPaths CollectAvfxDependencyPaths(
-        ReadOnlySpan<byte> data,
-        CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!AvfxChunkReader.TryReadRoot(data, out AvfxChunkReader.Chunk avfx))
-        {
-            return AssetDependencyPaths.Incomplete;
-        }
-
-        HashSet<string> dependencyPaths = new(StringComparer.OrdinalIgnoreCase);
-        AvfxChunkReader.ChunkCursor cursor = AvfxChunkReader.EnumerateChildren(data, avfx);
-        while (cursor.TryReadNext(out AvfxChunkReader.Chunk chunk))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            switch (chunk.Tag)
-            {
-                case AvfxMagic.Texture:
-                    if (!TryAddAvfxDependencyPath(data, chunk, GameAssetFileKind.Atex, dependencyPaths))
-                    {
-                        return AssetDependencyPaths.Incomplete;
-                    }
-
-                    break;
-                case AvfxMagic.Emitter:
-                    if (!CollectAvfxSoundDependencyPaths(data, chunk, dependencyPaths, cancellationToken))
-                    {
-                        return AssetDependencyPaths.Incomplete;
-                    }
-
-                    break;
-            }
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        return cursor.IsComplete
-            ? new(dependencyPaths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase).ToArray())
-            : AssetDependencyPaths.Incomplete;
-    }
-
-    private static bool CollectAvfxSoundDependencyPaths(
+    private static bool TryReadAvfxSoundPath(
         ReadOnlySpan<byte> data,
         in AvfxChunkReader.Chunk emitter,
-        ISet<string> dependencyPaths,
+        out string soundPath,
         CancellationToken cancellationToken)
     {
+        soundPath = string.Empty;
         AvfxChunkReader.ChunkCursor cursor = AvfxChunkReader.EnumerateChildren(data, emitter);
 
         while (cursor.TryReadNext(out AvfxChunkReader.Chunk chunk))
@@ -580,7 +546,7 @@ internal static class VfxAssetAnalyzer
             cancellationToken.ThrowIfCancellationRequested();
 
             if (chunk.Tag == AvfxChunkReader.Tags.EmitterSound
-             && !TryAddAvfxDependencyPath(data, chunk, GameAssetFileKind.Scd, dependencyPaths))
+             && !TryReadAvfxDependencyPath(data, chunk, GameAssetFileKind.Scd, out soundPath))
             {
                 return false;
             }
@@ -589,12 +555,13 @@ internal static class VfxAssetAnalyzer
         return cursor.IsComplete;
     }
 
-    private static bool TryAddAvfxDependencyPath(
+    private static bool TryReadAvfxDependencyPath(
         ReadOnlySpan<byte> data,
         in AvfxChunkReader.Chunk chunk,
         GameAssetFileKind kind,
-        ISet<string> dependencyPaths)
+        out string dependencyPath)
     {
+        dependencyPath = string.Empty;
         if (!AvfxChunkReader.TryReadPathPayload(data, chunk, out string path))
         {
             return false;
@@ -604,24 +571,10 @@ internal static class VfxAssetAnalyzer
 
         if (GameAssetPathRules.ClassifyNormalizedFilePath(normalizedPath) == kind)
         {
-            dependencyPaths.Add(normalizedPath);
+            dependencyPath = normalizedPath;
         }
 
         return true;
-    }
-
-    private static void MergeBinderProperty(AvfxChunkReader.BinderProperty property, ref BinderParseState state)
-    {
-        if (property.BindPointId is { Value: not 0 })
-        {
-            state.PropertyFlags |= VfxBinderProperties.ExplicitBindPointId;
-        }
-
-        if (property.BindTargetPoint is { } target)
-        {
-            BinderBindPoint point = (BinderBindPoint)(property.BindPoint?.Value ?? (int)DefaultBinderBindPoint);
-            state.PropertyFlags |= GetBinderPropertyFlags(point, (BinderBindTargetPoint)target.Value);
-        }
     }
 
     private static VfxBinderTypes GetBinderTypeFlags(BinderType binderType)
@@ -634,6 +587,12 @@ internal static class VfxAssetAnalyzer
             BinderType.LinearAdjust => VfxBinderTypes.LinearAdjust,
             _ => VfxBinderTypes.None,
         };
+
+    private static VfxBinderProperties GetBinderPropertyFlags(AvfxChunkReader.BinderProperty property)
+        => (property.BindPointId is { Value: not 0 } ? VfxBinderProperties.ExplicitBindPointId : VfxBinderProperties.None)
+         | GetBinderPropertyFlags(
+             (BinderBindPoint)(property.BindPoint?.Value ?? (byte)BinderBindPoint.Caster),
+             (BinderBindTargetPoint)(property.BindTargetPoint?.Value ?? (byte)BinderBindTargetPoint.Origin));
 
     private static VfxBinderProperties GetBinderPropertyFlags(BinderBindPoint bindPoint, BinderBindTargetPoint bindTargetPoint)
         => (bindPoint, bindTargetPoint) switch

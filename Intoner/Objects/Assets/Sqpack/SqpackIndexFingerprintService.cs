@@ -28,29 +28,24 @@ internal sealed class SqpackIndexFingerprintService : ISqpackIndexFingerprintSer
     {
         lock (_lock)
         {
-            if (_sqpackIndexFingerprint is not null)
-            {
-                return _sqpackIndexFingerprint;
-            }
-
-            _sqpackIndexFingerprint = BuildSqpackIndexFingerprint();
-            return _sqpackIndexFingerprint;
+            _sqpackIndexFingerprint ??= BuildSqpackIndexFingerprint();
+            return _sqpackIndexFingerprint ?? string.Empty;
         }
     }
 
-    private string BuildSqpackIndexFingerprint()
+    private string? BuildSqpackIndexFingerprint()
     {
         try
         {
             if (!SqpackIndexFileSystem.TryResolveSqpackRoot(out string sqpackRoot))
             {
-                return string.Empty;
+                return null;
             }
 
             string[] indexFilePaths = SqpackIndexFileSystem.EnumerateIndexFiles(sqpackRoot).ToArray();
             if (indexFilePaths.Length == 0)
             {
-                return string.Empty;
+                return null;
             }
 
             using MemoryStream stream = new();
@@ -60,17 +55,17 @@ internal sealed class SqpackIndexFingerprintService : ISqpackIndexFingerprintSer
             {
                 if (!TryWriteIndexFileFingerprint(writer, sqpackRoot, indexFilePath))
                 {
-                    return string.Empty;
+                    return null;
                 }
             }
 
             writer.Flush();
-            return ObjectAssetHashUtility.ComputeSha256Hex(stream.ToArray());
+            return ObjectAssetHashUtility.ComputeSha256Hex(stream.GetBuffer().AsSpan(0, (int)stream.Length));
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "failed to build sqpack index fingerprint for object assets");
-            return string.Empty;
+            return null;
         }
     }
 
@@ -105,10 +100,10 @@ internal sealed class SqpackIndexFingerprintService : ISqpackIndexFingerprintSer
             return ObjectAssetHashUtility.ComputeSha256Hex(ReadOnlySpan<byte>.Empty);
         }
 
-        byte[] header = new byte[headerLength];
+        Span<byte> header = stackalloc byte[headerLength];
         using FileStream stream = ObjectAssetFileUtility.OpenSharedRead(indexFilePath);
-        int bytesRead = stream.Read(header, 0, header.Length);
-        return ObjectAssetHashUtility.ComputeSha256Hex(header.AsSpan(0, bytesRead));
+        stream.ReadExactly(header);
+        return ObjectAssetHashUtility.ComputeSha256Hex(header);
     }
 }
 

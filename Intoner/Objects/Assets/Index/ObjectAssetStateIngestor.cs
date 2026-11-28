@@ -1,132 +1,94 @@
-using Dalamud.Plugin.Services;
 using Intoner.Objects.Assets.Cache;
 using Intoner.Objects.Resources;
 using Intoner.Objects.Utils;
-using Intoner.Scene;
 using Intoner.Services.Loading;
 using Microsoft.Extensions.Logging;
-using static Intoner.Objects.Assets.ObjectAssetStateChange;
 
 namespace Intoner.Objects.Assets;
 
 internal sealed class ObjectAssetStateIngestor(
     ILogger<ObjectAssetStateIngestor> logger,
-    IDataManager dataManager,
-    IObjectAssetGameData gameData,
-    ISceneLocationService locationService,
-    ObjectAssetSharedGroupCache sharedGroupCache,
-    ObjectAssetStandaloneVfxCatalog standaloneVfxCatalog)
+    IObjectAssetFiles gameData,
+    IObjectAssetSharedGroupCache sharedGroupCache)
 {
     private readonly ILogger<ObjectAssetStateIngestor> _logger = logger;
-    private readonly IDataManager _dataManager = dataManager;
-    private readonly IObjectAssetGameData _gameData = gameData;
-    private readonly ISceneLocationService _locationService = locationService;
-    private readonly ObjectAssetSharedGroupCache _sharedGroupCache = sharedGroupCache;
-    private readonly ObjectAssetStandaloneVfxCatalog _standaloneVfxCatalog = standaloneVfxCatalog;
+    private readonly IObjectAssetSharedGroupCache _sharedGroupCache = sharedGroupCache;
+    private readonly ObjectAssetStandaloneVfxCatalog _runtimeVfx = new(gameData);
+    private readonly TmbVfxReferenceReader _timelineReader = new(gameData);
 
-    public void LoadCachedRuntimeState(CatalogAssetState state, ObjectAssetCacheSnapshot snapshot)
+    public static ObjectAssetCacheSectionSet LoadCachedRuntimeState(
+        CatalogAssetState state, ObjectAssetCacheSnapshot snapshot, ObjectAssetStandaloneVfxCatalog vfx, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         foreach (ObjectAssetCacheBgModel bgModel in snapshot.BgModels)
         {
-            if (!ObjectAssetPathRules.IsCatalogModelPath(ObjectResolvedPath.FromGamePath(bgModel.Path).Path))
-            {
-                continue;
-            }
+            cancellationToken.ThrowIfCancellationRequested();
 
-            ObservedBgModelState asset = ObservedBgModelState.FromCache(bgModel);
-            state.BgModels[asset.Path] = asset;
+            if (ObservedBgModelState.FromCache(bgModel) is { } asset)
+            {
+                state.BgModels[asset.Path] = asset;
+            }
         }
 
         foreach (ObjectAssetCacheTimelineReferencedVfxEntry timelineReferencedVfx in snapshot.TimelineReferencedVfxEntries)
         {
-            string normalizedPath = ObjectResolvedPath.FromGamePath(timelineReferencedVfx.Path).Path;
-            if (!GameAssetPathRules.IsFileKind(normalizedPath, GameAssetFileKind.Avfx))
-            {
-                continue;
-            }
-
-            _ = _standaloneVfxCatalog.MergeTimelineReference(
+            cancellationToken.ThrowIfCancellationRequested();
+            _ = vfx.MergeTimelineReference(
                 state,
-                normalizedPath,
+                timelineReferencedVfx.Path,
                 new VfxTimelineReferenceInfo(timelineReferencedVfx.Evidence, timelineReferencedVfx.Context),
                 AssetPathSource.Persisted,
-                AssetPathContract.PersistedCache,
-                ["persisted"],
-                runtimeObserved: true);
+                cancellationToken);
         }
 
+        bool refreshedAnalysis = false;
         foreach (ObjectAssetCacheRuntimeVfx vfxAsset in snapshot.RuntimeVfxAssets)
         {
-            string normalizedPath = ObjectResolvedPath.FromGamePath(vfxAsset.Path).Path;
-            if (!GameAssetPathRules.IsFileKind(normalizedPath, GameAssetFileKind.Avfx))
-            {
-                continue;
-            }
-
-            _ = _standaloneVfxCatalog.ObserveStandalonePath(
-                state,
-                normalizedPath,
-                AssetPathSource.Persisted,
-                AssetPathContract.PersistedCache,
-                ["persisted"],
-                vfxAsset.Evidence,
-                runtimeObserved: true,
-                analysis: vfxAsset.Analysis);
-        }
-    }
-
-    public ObjectTerritoryMetadata CaptureObservationTerritory(IReadOnlyList<ObjectAssetObservation> observations)
-    {
-        foreach (ObjectAssetObservation observation in observations)
-        {
-            if (observation.Kind != ObjectAssetObservationKind.ResourceLoad)
-            {
-                continue;
-            }
-
-            string path = ObjectResolvedPath.FromGamePath(observation.Path).Path;
-
-            if (ObjectAssetPathRules.IsCatalogSharedGroupPath(path) || ObjectAssetPathRules.IsCatalogModelPath(path))
-            {
-                return ObjectTerritoryMetadataUtility.BuildForTerritoryId(_locationService.GetCurrentLocationScope().TerritoryId, _dataManager);
-            }
+            refreshedAnalysis |= vfx.RestoreCachedAsset(state, vfxAsset, cancellationToken);
         }
 
-        return ObjectTerritoryMetadata.Empty;
+        return refreshedAnalysis ? ObjectAssetCacheSectionSet.RuntimeVfx : ObjectAssetCacheSectionSet.None;
     }
-
-    public ObservationApplyResult ApplyObservation(CatalogAssetState state, ObjectAssetObservation observation, ObjectTerritoryMetadata territoryMetadata)
-        => observation.Kind switch
-        {
-            ObjectAssetObservationKind.ResourceLoad => ApplyResourceLoad(state, observation.Path, territoryMetadata),
-            ObjectAssetObservationKind.StaticVfxCreate => _standaloneVfxCatalog.ObserveStaticCreate(state, observation.Path),
-            ObjectAssetObservationKind.ActorVfxCreate => _standaloneVfxCatalog.ObserveActorCreate(state, observation.Path),
-            _ => ObservationApplyResult.None,
-        };
 
     public ObjectAssetCacheSectionSet ApplyStaticDiscovery(
         CatalogAssetState state,
         StaticAssetDiscoverySnapshot snapshot,
-        string fallbackGameVersion,
-        LoadProgress progress)
+        LoadProgress progress,
+        ObjectAssetCacheSnapshot? runtimeCache = null)
     {
+        var definitions = ObjectAssetStandaloneVfxCatalog.IndexStaticPaths(
+            snapshot.StaticResolvedVfxPaths, progress.CancellationToken);
+        foreach (RuntimeVfxAssetState asset in state.VfxAssets.Values)
+        {
+            asset.StaticDefinition = null;
+        }
+
+        ObjectAssetStandaloneVfxCatalog vfx = new(gameData, definitions, snapshot.UnreadableVfxPaths);
         CancellationToken cancellationToken = progress.CancellationToken;
-        state.GameVersion = string.IsNullOrWhiteSpace(snapshot.GameVersion)
-            ? fallbackGameVersion
-            : snapshot.GameVersion;
+        ObjectAssetCacheSectionSet refreshed = ObjectAssetCacheSectionSet.None;
+        if (runtimeCache is not null)
+        {
+            refreshed = LoadCachedRuntimeState(state, runtimeCache, vfx, cancellationToken);
+            state.DirtyCacheSections = ObjectAssetCacheSectionSet.None;
+            state.CacheRevision = 0;
+            progress = progress.Slice(0.04d, 1d);
+        }
+
+        state.GameVersion = snapshot.GameVersion;
+        state.StaticVfxCacheable = snapshot.CacheableSections.HasAny(ObjectAssetCacheSectionSet.StaticResolvedVfx);
+        state.AwaitingNativePaths = snapshot.AwaitingNativePaths;
         state.StaticCollisionPaths.Clear();
         state.StaticTimelineReferencedVfx.Clear();
         bool hadGameDataBgObjects = state.GameDataBgObjects.Count > 0;
         state.GameDataBgObjects.Clear();
-        state.StaticResolvedVfxPaths.Clear();
-        int seededCollisionPathCount = 0;
-        int resolvedVfxCount = 0;
+        state.GameDataBgObjects.EnsureCapacity(snapshot.StaticGameDataBgObjects.Count);
+        state.VfxAssets.EnsureCapacity(definitions.Count);
         int analyzedVfxCount = 0;
         int promotedStandaloneVfxCount = 0;
         int completedAssetCount = 0;
         int totalAssetCount = snapshot.StaticCollisionPaths.Count
             + snapshot.StaticGameDataBgObjects.Count
-            + snapshot.StaticResolvedVfxPaths.Count;
+            + definitions.Count;
 
         progress.ReportItems(completedAssetCount, totalAssetCount);
 
@@ -134,301 +96,159 @@ internal sealed class ObjectAssetStateIngestor(
         {
             cancellationToken.ThrowIfCancellationRequested();
             _ = state.StaticCollisionPaths.Add(collisionPath);
-            _ = ApplySqpackSeedPath(state, collisionPath, cancellationToken);
-            seededCollisionPathCount++;
+            _ = ObserveResource(state, vfx, collisionPath, AssetPathSource.SqpackCollision, ObjectTerritoryMetadata.Empty, cancellationToken);
             progress.ReportItems(++completedAssetCount, totalAssetCount);
         }
 
-        foreach (BgObjectAsset gameDataBgObjectAsset in snapshot.StaticGameDataBgObjects.Values)
+        foreach (BgObjectAsset gameDataBgObjectAsset in snapshot.StaticGameDataBgObjects)
         {
             cancellationToken.ThrowIfCancellationRequested();
             state.GameDataBgObjects[gameDataBgObjectAsset.ModelPath] = gameDataBgObjectAsset;
             progress.ReportItems(++completedAssetCount, totalAssetCount);
         }
+
         if (hadGameDataBgObjects || snapshot.StaticGameDataBgObjects.Count > 0)
         {
-            MarkGameDataBgChanged(state);
+            state.InvalidateBgObjects();
+            state.MarkCacheSectionsDirty(ObjectAssetCacheSectionSet.StaticBgObjects);
         }
 
-        ObjectAssetCacheSectionSet overlayDirtySections = ObjectAssetCacheSectionSet.None;
-
-        foreach (ResolvedVfxPath resolvedVfxPath in snapshot.StaticResolvedVfxPaths.Values)
+        foreach (var indexed in definitions.Values)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            _ = AddKnowledgePath(
-                state,
-                resolvedVfxPath.Path,
-                resolvedVfxPath.Sources,
-                resolvedVfxPath.Contracts,
-                resolvedVfxPath.SearchTerms,
-                resolvedVfxPath.Family);
-            bool hadRuntimeObservedStandalone = state.VfxAssets.TryGetValue(resolvedVfxPath.Path, out RuntimeVfxAssetState? existingStandalone)
-                && existingStandalone.SeenFromRuntime;
-            state.StaticResolvedVfxPaths[resolvedVfxPath.Path] = resolvedVfxPath;
-            VfxTimelineReferenceInfo timelineReference = new(resolvedVfxPath.Evidence, resolvedVfxPath.TimelineContext);
+            ObservationApplyResult result = vfx.ApplyStaticPath(state, indexed, cancellationToken);
 
-            if (timelineReference.HasEvidence)
-            {
-                _ = _standaloneVfxCatalog.MergeTimelineReference(
-                    state,
-                    resolvedVfxPath.Path,
-                    timelineReference,
-                    resolvedVfxPath.Sources,
-                    resolvedVfxPath.Contracts,
-                    resolvedVfxPath.SearchTerms,
-                    runtimeObserved: false);
-            }
-
-            resolvedVfxCount++;
-            if (resolvedVfxPath.Analysis is not null)
+            if (indexed.Definition.Analysis is not null)
             {
                 analyzedVfxCount++;
             }
 
-            ObservationApplyResult promotionResult = _standaloneVfxCatalog.TryPromote(state, resolvedVfxPath.Path, resolvedVfxPath.Evidence, resolvedVfxPath.Analysis);
-            if (promotionResult == ObservationApplyResult.ProjectionChanged)
+            if (result == ObservationApplyResult.ProjectionChanged)
             {
                 promotedStandaloneVfxCount++;
-            }
-
-            bool hasRuntimeObservedStandalone = state.VfxAssets.TryGetValue(resolvedVfxPath.Path, out RuntimeVfxAssetState? promotedStandalone)
-                && promotedStandalone.SeenFromRuntime;
-            if (promotionResult != ObservationApplyResult.None
-             && (hadRuntimeObservedStandalone || hasRuntimeObservedStandalone))
-            {
-                overlayDirtySections |= ObjectAssetCacheSectionSet.RuntimeVfx;
             }
 
             progress.ReportItems(++completedAssetCount, totalAssetCount);
         }
 
         _logger.LogInformation(
-            "applied static asset discovery with {SeededCollisionPathCount} collision seed paths, {ResolvedVfxCount} resolved vfx paths, {AnalyzedVfxCount} analyzed standalone vfx paths, and {PromotedStandaloneVfxCount} promoted standalone vfx assets",
-            seededCollisionPathCount,
-            resolvedVfxCount,
+            "applied static asset discovery with {SeededCollisionPathCount} collision seed paths, {ResolvedVfxCount} resolved vfx paths, {AnalyzedVfxCount} analyzed vfx paths, and {PromotedStandaloneVfxCount} promoted standalone vfx assets",
+            snapshot.StaticCollisionPaths.Count,
+            definitions.Count,
             analyzedVfxCount,
             promotedStandaloneVfxCount);
 
-        if (RemoveStaticTimelineReferencedDuplicates(state))
-        {
-            overlayDirtySections |= ObjectAssetCacheSectionSet.TimelineReferencedVfx;
-        }
-
-        return overlayDirtySections;
+        return refreshed | (state.DirtyCacheSections & (ObjectAssetCacheSectionSet.RuntimeOverlay | ObjectAssetCacheSectionSet.StaticResolvedVfx));
     }
 
-    private ObservationApplyResult ApplyResourceLoad(CatalogAssetState state, string path, ObjectTerritoryMetadata territoryMetadata)
+    public ObservationApplyResult ApplyObservation(CatalogAssetState state, ObjectAssetObservation observation,
+        in ObjectTerritoryMetadata territory, CancellationToken cancellationToken)
+        => observation.Kind switch
+        {
+            ObjectAssetObservationKind.ResourceLoad => ObserveResource(state, _runtimeVfx, observation.Path, AssetPathSource.RuntimeObserved, territory, cancellationToken),
+            ObjectAssetObservationKind.StaticVfxCreate => _runtimeVfx.ObservePath(state, observation.Path, RuntimeVfxEvidence.StaticCreate, cancellationToken),
+            ObjectAssetObservationKind.ActorVfxCreate => _runtimeVfx.ObservePath(state, observation.Path, RuntimeVfxEvidence.ActorCreate, cancellationToken),
+            _ => ObservationApplyResult.None,
+        };
+
+    private ObservationApplyResult ObserveResource(CatalogAssetState state, ObjectAssetStandaloneVfxCatalog vfx, string gamePath, AssetPathSource source,
+        in ObjectTerritoryMetadata territory, CancellationToken cancellationToken)
     {
-        path = ObjectResolvedPath.FromGamePath(path).Path;
-        if (ObjectAssetPathRules.IsCatalogSharedGroupPath(path))
+        cancellationToken.ThrowIfCancellationRequested();
+        ObjectResolvedPath path = ObjectResolvedPath.FromGamePath(gamePath);
+        bool observed = source == AssetPathSource.RuntimeObserved;
+        switch (ObjectAssetPathRules.ClassifyKnownAssetPathNormalized(path.Path))
         {
-            _ = AddKnowledgePath(state, path, AssetPathSource.RuntimeObserved, AssetPathContract.RuntimeObservation, [ObjectAssetCaptureSources.ObservedSharedGroup]);
-            return ObserveSharedGroup(state, path, ObjectAssetCaptureSources.ObservedSharedGroup, territoryMetadata);
-        }
-
-        if (ObjectAssetPathRules.IsCatalogModelPath(path))
-        {
-            return ObjectAssetBgModelCatalog.ObservePath(
-                state,
-                path,
-                [ObjectAssetCaptureSources.ObservedResource],
-                ObjectAssetCaptureSources.ObservedResource,
-                territoryMetadata);
-        }
-
-        if (GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Avfx))
-        {
-            return _standaloneVfxCatalog.ObserveStandalonePath(
-                state,
-                path,
-                AssetPathSource.RuntimeObserved,
-                AssetPathContract.RuntimeObservation,
-                ["resource load"],
-                RuntimeVfxEvidence.ResourceLoad,
-                runtimeObserved: true);
-        }
-
-        if (GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Tmb))
-        {
-            _ = AddKnowledgePath(state, path, AssetPathSource.RuntimeObserved, AssetPathContract.RuntimeObservation, ["timeline"]);
-            return ApplyTimelineVfxReferences(
-                state,
-                path,
-                AssetPathSource.RuntimeObserved,
-                ["timeline referenced"],
-                runtimeObserved: true);
+            case AssetPathKind.SharedGroup:
+                return ObserveSharedGroup(state, vfx, path, source, territory, cancellationToken);
+            case AssetPathKind.Timeline:
+                return ObserveTimeline(state, vfx, path, source, cancellationToken);
+            case AssetPathKind.Model:
+                lock (state.SyncRoot)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return ObjectAssetBgModelCatalog.ObservePath(state, path.Path,
+                        observed ? ObjectAssetCaptureSources.ObservedResource : ObjectAssetCaptureSources.SqpackCollision, territory);
+                }
+            case AssetPathKind.Vfx when observed:
+                return vfx.ObservePath(state, path.Path, RuntimeVfxEvidence.ResourceLoad, cancellationToken);
+            case AssetPathKind.Vfx:
+            case AssetPathKind.Eid when !observed:
+                _ = state.KnowledgeBase.AddPath(path, source, AssetPathContract.SqpackNamedLeak, [ObjectAssetCaptureSources.SqpackCollision]);
+                break;
         }
 
         return ObservationApplyResult.None;
     }
 
-    private bool ApplySqpackSeedPath(CatalogAssetState state, string path, CancellationToken cancellationToken)
+    private ObservationApplyResult ObserveSharedGroup(CatalogAssetState state, ObjectAssetStandaloneVfxCatalog vfx, ObjectResolvedPath groupPath, AssetPathSource origin,
+        in ObjectTerritoryMetadata territoryMetadata, CancellationToken cancellationToken)
     {
-        if (ObjectAssetPathRules.IsCatalogSharedGroupPath(path))
-        {
-            _ = AddKnowledgePath(
-                state,
-                path,
-                AssetPathSource.SqpackCollision,
-                AssetPathContract.SqpackNamedLeak,
-                [ObjectAssetCaptureSources.SqpackSharedGroup, ObjectAssetCaptureSources.SqpackCollision]);
-            return ObserveSharedGroup(state, path, ObjectAssetCaptureSources.SqpackSharedGroup, ObjectTerritoryMetadata.Empty, cancellationToken) != ObservationApplyResult.None;
-        }
+        SharedGroupAssetInfo? group = _sharedGroupCache.GetOrAnalyze(groupPath.Path, cancellationToken);
+        var analyses = group is { Exists: true } ? vfx.ReadEffectAnalyses(state, group.AutoplayVfxPaths, cancellationToken) : null;
+        using var scope = state.SyncRoot.EnterScope();
+        cancellationToken.ThrowIfCancellationRequested();
+        bool runtimeObserved = origin == AssetPathSource.RuntimeObserved;
+        string source = runtimeObserved ? ObjectAssetCaptureSources.ObservedSharedGroup : ObjectAssetCaptureSources.SqpackSharedGroup;
+        _ = state.KnowledgeBase.AddPath(groupPath, origin,
+            runtimeObserved ? AssetPathContract.RuntimeObservation : AssetPathContract.SqpackNamedLeak,
+            runtimeObserved ? [source] : [source, ObjectAssetCaptureSources.SqpackCollision]);
 
-        if (ObjectAssetPathRules.IsCatalogModelPath(path))
-        {
-            return ObjectAssetBgModelCatalog.ObservePath(
-                state,
-                path,
-                [ObjectAssetCaptureSources.SqpackCollision],
-                ObjectAssetCaptureSources.SqpackCollision,
-                ObjectTerritoryMetadata.Empty) != ObservationApplyResult.None;
-        }
-
-        if (GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Tmb))
-        {
-            _ = AddKnowledgePath(state, path, AssetPathSource.SqpackCollision, AssetPathContract.SqpackNamedLeak, ["sqpack collision", "timeline"]);
-            return ApplyTimelineVfxReferences(
-                state,
-                path,
-                AssetPathSource.SqpackCollision,
-                ["sqpack collision", "timeline referenced"],
-                runtimeObserved: false, cancellationToken) != ObservationApplyResult.None;
-        }
-
-        if (GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Avfx) || GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Eid))
-        {
-            return AddKnowledgePath(state, path, AssetPathSource.SqpackCollision, AssetPathContract.SqpackNamedLeak, ["sqpack collision"]);
-        }
-
-        return false;
-    }
-
-    private ObservationApplyResult ObserveSharedGroup(
-        CatalogAssetState state,
-        string sharedGroupPath,
-        string source,
-        in ObjectTerritoryMetadata territoryMetadata,
-        CancellationToken cancellationToken = default)
-    {
-        if (_sharedGroupCache.GetOrAnalyze(state.SharedGroups, sharedGroupPath, cancellationToken) is not { Exists: true } sharedGroupAssets)
+        if (group is not { Exists: true })
         {
             return ObservationApplyResult.None;
         }
 
         ObservationApplyResult result = ObservationApplyResult.None;
-        foreach (string modelPath in sharedGroupAssets.BgObjectModelPaths)
+        foreach (string modelPath in group.BgObjectModelPaths)
         {
-            result = Combine(
-                result,
-                ObjectAssetBgModelCatalog.ObservePath(
-                    state,
-                    modelPath,
-                    [source, "shared group"],
-                    source,
-                    territoryMetadata));
+            result = result.Combine(ObjectAssetBgModelCatalog.ObservePath(state, modelPath, source, territoryMetadata));
         }
 
-        bool runtimeObserved = string.Equals(source, ObjectAssetCaptureSources.ObservedSharedGroup, StringComparison.OrdinalIgnoreCase);
-        bool addedReferencedVfx = false;
-        foreach (string vfxPath in sharedGroupAssets.ReferencedVfxPaths)
+        foreach (string vfxPath in group.AutoplayVfxPaths)
         {
-            addedReferencedVfx |= AddKnowledgePath(
-                state,
-                vfxPath,
-                AssetPathSource.SharedGroup,
-                AssetPathContract.ParsedFileReference,
-                ["shared group vfx", "shared group"]);
+            ObjectResolvedPath path = ObjectResolvedPath.FromGamePath(vfxPath);
+            VfxObservation effect = new(RuntimeVfxEvidence.LayoutAutoplay, runtimeObserved, analyses?.GetValueOrDefault(path.Path));
+            result = result.Combine(vfx.ApplyEffect(state, path, effect, cancellationToken));
         }
 
-        if (addedReferencedVfx)
+        foreach (string vfxPath in group.ReferencedVfxPaths)
         {
-            result = Combine(result, ObservationApplyResult.MetadataChanged);
-        }
-
-        foreach (string vfxPath in sharedGroupAssets.AutoplayVfxPaths)
-        {
-            result = Combine(
-                result,
-                _standaloneVfxCatalog.ObserveStandalonePath(
-                    state,
-                    vfxPath,
-                    AssetPathSource.SharedGroup,
-                    AssetPathContract.ParsedFileReference,
-                    ["shared group autoplay", "shared group"],
-                    RuntimeVfxEvidence.LayoutAutoplay,
-                    runtimeObserved));
+            result = result.Combine(vfx.ObserveSharedGroupReference(state, vfxPath, cancellationToken));
         }
 
         return result;
     }
 
-    private ObservationApplyResult ApplyTimelineVfxReferences(
-        CatalogAssetState state,
-        string tmbPath,
-        AssetPathSource source,
-        IReadOnlyList<string> searchTerms,
-        bool runtimeObserved,
-        CancellationToken cancellationToken = default)
+    private ObservationApplyResult ObserveTimeline(CatalogAssetState state, ObjectAssetStandaloneVfxCatalog vfx, ObjectResolvedPath timelinePath, AssetPathSource source,
+        CancellationToken cancellationToken)
     {
-        string normalizedPath = ObjectResolvedPath.FromGamePath(tmbPath).Path;
-        if (!GameAssetPathRules.IsFileKind(normalizedPath, GameAssetFileKind.Tmb))
+        AssetPathSource processed = state.ProcessedTimelinePaths.GetValueOrDefault(timelinePath.Path);
+        if ((processed & source) == source)
         {
             return ObservationApplyResult.None;
         }
 
-        state.ProcessedTimelinePaths.TryGetValue(normalizedPath, out AssetPathSource processedSources);
-        if ((processedSources & source) == source)
-        {
-            return ObservationApplyResult.None;
-        }
-
-        TmbVfxReferenceCollection collection = state.TimelineReferences.Get(_gameData, normalizedPath, cancellationToken);
+        TmbVfxReferenceCollection collection = state.TimelineReferences.Get(_timelineReader, timelinePath.Path, cancellationToken);
+        var analyses = vfx.ReadEffectAnalyses(state, collection.References.Select(static r => r.Path), cancellationToken, trackedOnly: true);
+        using var scope = state.SyncRoot.EnterScope();
+        cancellationToken.ThrowIfCancellationRequested();
+        bool observed = source == AssetPathSource.RuntimeObserved;
+        _ = state.KnowledgeBase.AddPath(timelinePath, source, observed ? AssetPathContract.RuntimeObservation : AssetPathContract.SqpackNamedLeak,
+            observed ? ["timeline"] : [ObjectAssetCaptureSources.SqpackCollision, "timeline"]);
         ObservationApplyResult result = ObservationApplyResult.None;
         foreach (TmbVfxReference reference in collection.References)
         {
-            result = Combine(
-                result,
-                _standaloneVfxCatalog.MergeTimelineReference(
-                    state,
-                    reference.Path,
-                    new VfxTimelineReferenceInfo(reference.Evidence, reference.ContextFlags),
-                    source,
-                    AssetPathContract.ParsedFileReference,
-                    SearchTermUtility.MergeTerms(searchTerms, reference.SearchTerms),
-                    runtimeObserved));
+            cancellationToken.ThrowIfCancellationRequested();
+            ObjectResolvedPath path = ObjectResolvedPath.FromGamePath(reference.Path);
+            result = result.Combine(vfx.ApplyTimelineReference(state, path,
+                new(reference.Evidence, reference.ContextFlags), source, analyses?.GetValueOrDefault(path.Path), cancellationToken));
         }
 
         if (collection.IsComplete)
         {
-            state.ProcessedTimelinePaths[normalizedPath] = processedSources | source;
+            state.ProcessedTimelinePaths[timelinePath.Path] = processed | source;
         }
 
         return result;
-    }
-
-    private static bool RemoveStaticTimelineReferencedDuplicates(CatalogAssetState state)
-    {
-        if (state.StaticTimelineReferencedVfx.Count == 0 || state.RuntimeTimelineReferencedVfx.Count == 0)
-        {
-            return false;
-        }
-
-        bool removedAny = false;
-        foreach (string path in state.StaticTimelineReferencedVfx.Keys)
-        {
-            if (state.RuntimeTimelineReferencedVfx.TryGetValue(path, out VfxTimelineReferenceInfo runtimeReference)
-             && runtimeReference.IsCoveredBy(state.StaticTimelineReferencedVfx[path]))
-            {
-                removedAny |= state.RuntimeTimelineReferencedVfx.Remove(path);
-            }
-        }
-
-        if (removedAny)
-        {
-            MarkCacheSectionsDirty(state, ObjectAssetCacheSectionSet.TimelineReferencedVfx);
-        }
-
-        return removedAny;
     }
 }

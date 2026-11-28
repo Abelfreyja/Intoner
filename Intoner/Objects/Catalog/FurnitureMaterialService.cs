@@ -1,6 +1,8 @@
 using Intoner.Objects.Assets;
 using Intoner.Objects.Models;
+using Intoner.Services.Configuration;
 using Lumina.Excel.Sheets;
+using System.Diagnostics.CodeAnalysis;
 
 namespace Intoner.Objects.Catalog;
 
@@ -11,7 +13,7 @@ internal sealed record FurnitureMaterialOption(uint ItemId, string Name, ushort 
 }
 
 /// <summary> resolves wallpaper items to the game's furniture material variants </summary>
-internal sealed class FurnitureMaterialService(IObjectAssetGameData gameData)
+internal sealed class FurnitureMaterialService(IObjectAssetSheets gameData)
 {
     private readonly Lazy<IReadOnlyList<FurnitureMaterialOption>> _wallpapers = new(() => BuildWallpapers(gameData));
 
@@ -22,12 +24,12 @@ internal sealed class FurnitureMaterialService(IObjectAssetGameData gameData)
     public bool IsWallpaperFurniture(FurnitureModel model)
         => _wallpaperGroups.Value.Contains(model.SharedGroupPath);
 
-    private static HashSet<string> BuildWallpaperGroups(IObjectAssetGameData gameData)
+    private static HashSet<string> BuildWallpaperGroups(IObjectAssetSheets gameData)
     {
         var sheet = gameData.GetExcelSheet<HousingFurniture>()
             ?? throw new InvalidOperationException("Furniture material data is unavailable.");
         return sheet.Where(static row => row.UsageType == 12 && row.UsageParameter == 3)
-            .Select(static row => GameDataAssetPathUtility.BuildIndoorHousingSharedGroupPath(row.ModelKey))
+            .Select(static row => GameDataAssetPathUtility.BuildHousingSharedGroupPath(ObjectHousingArea.Indoor, row.ModelKey))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
@@ -39,15 +41,16 @@ internal sealed class FurnitureMaterialService(IObjectAssetGameData gameData)
             return true;
         }
 
-        bool resolved = TryResolve(selection.ItemId, out FurnitureMaterialOption option);
-        material = resolved ? option : null;
-        return resolved;
+        return TryResolve(selection.ItemId, out material);
     }
 
-    public bool TryResolve(uint itemId, out FurnitureMaterialOption material)
+    public bool TryResolve(uint itemId, [NotNullWhen(true)] out FurnitureMaterialOption? material)
     {
-        foreach (FurnitureMaterialOption candidate in Wallpapers)
+        IReadOnlyList<FurnitureMaterialOption> wallpapers = Wallpapers;
+        for (int i = 0; i < wallpapers.Count; ++i)
         {
+            FurnitureMaterialOption candidate = wallpapers[i];
+
             if (candidate.ItemId == itemId)
             {
                 material = candidate;
@@ -55,11 +58,11 @@ internal sealed class FurnitureMaterialService(IObjectAssetGameData gameData)
             }
         }
 
-        material = null!;
+        material = null;
         return false;
     }
 
-    private static IReadOnlyList<FurnitureMaterialOption> BuildWallpapers(IObjectAssetGameData gameData)
+    private static IReadOnlyList<FurnitureMaterialOption> BuildWallpapers(IObjectAssetSheets gameData)
     {
         var sheet = gameData.GetCurrentLanguageExcelSheet<VaseFlower>()
             ?? throw new InvalidOperationException("Wallpaper material data is unavailable.");

@@ -48,118 +48,97 @@ internal sealed record ResolvedVfxPath(
     AssetPathContract Contracts,
     IReadOnlyList<string> SearchTerms,
     VfxAnalysis? Analysis = null,
-    VfxTimelineContext TimelineContext = VfxTimelineContext.None);
-
-internal sealed class ResolvedVfxPathAccumulator
+    VfxTimelineContext TimelineContext = VfxTimelineContext.None)
 {
-    public ResolvedVfxPathAccumulator(
-        string path,
-        KnownVfxFamily family,
-        AssetPathSource sources,
-        AssetPathContract contracts)
+    public IReadOnlyList<string> ActionNames { get; init; } = [];
+
+    public ResolvedVfxPath WithSearchName(string? name)
+        => string.IsNullOrWhiteSpace(name) || SearchTerms.Contains(name, StringComparer.OrdinalIgnoreCase)
+            ? this : this with { SearchTerms = SearchTermUtility.MergeTerms(SearchTerms, [name]) };
+}
+
+internal sealed class ResolvedVfxPathAccumulator(string path, int capacity)
+{
+    private readonly HashSet<string> _searchTerms = new(capacity, StringComparer.OrdinalIgnoreCase);
+    private DistinctStringSet _actionNames = new();
+    private KnownVfxFamily _family;
+    private RuntimeVfxEvidence _evidence;
+    private AssetPathSource _sources;
+    private AssetPathContract _contracts;
+    private VfxTimelineContext _timelineContext;
+    private bool _hasClassifiedPath;
+
+    public string Path { get; } = path;
+    public AssetPathSource Sources => _sources;
+    public VfxAnalysis? Analysis { get; set; }
+
+    public void AddFamilyFromPath()
     {
-        Path = path;
-        Family = family;
-        Sources = sources;
-        Contracts = contracts;
-        SearchTerms = SearchTermUtility.CreateSet(path);
+        if (!_hasClassifiedPath)
+        {
+            _family |= VfxPathClassifier.GetFamily(Path);
+            _hasClassifiedPath = true;
+        }
     }
 
-    public string Path { get; }
-    public KnownVfxFamily Family { get; private set; }
-    public RuntimeVfxEvidence Evidence { get; private set; }
-    public AssetPathSource Sources { get; private set; }
-    public AssetPathContract Contracts { get; private set; }
-    public HashSet<string> SearchTerms { get; }
-    public VfxAnalysis? Analysis { get; private set; }
-    public VfxTimelineContext TimelineContext { get; private set; }
+    public void AddSearchTerm(string term)
+        => _ = SearchTermUtility.AddTerm(_searchTerms, term);
 
-    public void Merge(
-        KnownVfxFamily family,
-        RuntimeVfxEvidence evidence,
-        AssetPathSource sources,
-        AssetPathContract contracts,
-        IEnumerable<string> searchTerms,
-        VfxAnalysis? analysis,
-        VfxTimelineContext timelineContext = VfxTimelineContext.None)
+    public void AddSearchTerms(IEnumerable<string> searchTerms)
+        => _ = SearchTermUtility.AddTerms(_searchTerms, searchTerms);
+
+    public void AddSharedGroupAutoplay()
     {
-        Family |= family;
-        Evidence |= evidence;
-        Sources |= sources;
-        Contracts |= contracts;
-        _ = SearchTermUtility.AddTerms(SearchTerms, searchTerms);
-        Analysis ??= analysis;
-        TimelineContext |= timelineContext;
+        _evidence |= RuntimeVfxEvidence.LayoutAutoplay;
+        _ = SearchTermUtility.AddTerm(_searchTerms, "shared group autoplay");
     }
+
+    public void AddTimelineMetadata(VfxTimelineContext context, string? actionName)
+    {
+        _timelineContext |= context;
+        AddActionName(actionName);
+    }
+
+    public void AddActionName(string? name)
+        => _actionNames.Add(name?.Trim());
 
     public ResolvedVfxPath ToResolvedVfxPath()
-        => new(
-            Path,
-            Family,
-            Evidence,
-            Sources,
-            Contracts,
-            SearchTermUtility.BuildStableTerms(SearchTerms),
-            Analysis,
-            TimelineContext);
-
-    public static void MergeInto(
-        IDictionary<string, ResolvedVfxPathAccumulator> resolvedPaths,
-        string normalizedPath,
-        KnownVfxFamily family,
-        RuntimeVfxEvidence evidence,
-        AssetPathSource sources,
-        AssetPathContract contracts,
-        IEnumerable<string> searchTerms,
-        VfxAnalysis? analysis = null,
-        VfxTimelineContext timelineContext = VfxTimelineContext.None)
     {
-        if (!resolvedPaths.TryGetValue(normalizedPath, out ResolvedVfxPathAccumulator? state))
-        {
-            state = new ResolvedVfxPathAccumulator(normalizedPath, family, sources, contracts);
-            resolvedPaths.Add(normalizedPath, state);
-        }
-
-        state.Merge(family, evidence, sources, contracts, searchTerms, analysis, timelineContext);
+        string[] actionNames = _actionNames.ToSortedArray();
+        return new(Path, _family, _evidence, _sources, _contracts,
+            DistinctStringSet.ToSortedArray(_searchTerms, actionNames), Analysis, _timelineContext)
+        { ActionNames = actionNames };
     }
 
-    public static IReadOnlyList<ResolvedVfxPath> BuildSnapshot(IEnumerable<ResolvedVfxPathAccumulator> resolvedPaths)
-        => resolvedPaths
-            .Select(static state => state.ToResolvedVfxPath())
-            .OrderBy(static resolvedPath => resolvedPath.Path, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+    public void Merge(KnownVfxFamily family, RuntimeVfxEvidence evidence, AssetPathSource sources, AssetPathContract contracts,
+        IEnumerable<string> searchTerms)
+    {
+        _family |= family;
+        _evidence |= evidence;
+        _sources |= sources;
+        _contracts |= contracts;
+        AddSearchTerms(searchTerms);
+    }
+
+    public void Merge(ResolvedVfxPath path, IReadOnlyList<string>? extraSearchTerms)
+    {
+        Merge(path.Family, path.Evidence, path.Sources, path.Contracts, path.SearchTerms);
+        Analysis ??= path.Analysis;
+        _timelineContext |= path.TimelineContext;
+        for (int index = 0; index < path.ActionNames.Count; ++index)
+        {
+            AddActionName(path.ActionNames[index]);
+        }
+
+        if (extraSearchTerms is not null)
+        {
+            AddSearchTerms(extraSearchTerms);
+        }
+    }
 }
 
 internal static class RuntimeVfxEvidenceExtensions
 {
-    private readonly record struct RuntimeVfxCatalogSourceRule(RuntimeVfxEvidence Evidence, string Label);
-
-    private static readonly RuntimeVfxCatalogSourceRule[] CatalogSourceRules =
-    [
-        new(RuntimeVfxEvidence.LayoutInstance, "layout vfx"),
-        new(RuntimeVfxEvidence.LayoutAutoplay, "layout autoplay"),
-        new(RuntimeVfxEvidence.LayoutTimeline, "layout timeline"),
-        new(RuntimeVfxEvidence.GimmickTimeline, "gimmick timeline"),
-        new(RuntimeVfxEvidence.EmoteTimeline, "emote timeline"),
-        new(RuntimeVfxEvidence.ActionTimeline, "action timeline"),
-        new(RuntimeVfxEvidence.Status, "status effect"),
-        new(RuntimeVfxEvidence.Action, "action effect"),
-        new(RuntimeVfxEvidence.Omen, "omen"),
-        new(RuntimeVfxEvidence.Channeling, "channeling"),
-        new(RuntimeVfxEvidence.Lockon, "lockon"),
-        new(RuntimeVfxEvidence.Event, "event vfx"),
-        new(RuntimeVfxEvidence.Weapon, "weapon effect"),
-        new(RuntimeVfxEvidence.Equipment, "equipment effect"),
-        new(RuntimeVfxEvidence.Glasses, "glasses effect"),
-        new(RuntimeVfxEvidence.Accessory, "accessory effect"),
-        new(RuntimeVfxEvidence.Monster, "monster effect"),
-        new(RuntimeVfxEvidence.DemiHuman, "demihuman effect"),
-        new(RuntimeVfxEvidence.LoVM, "lovm effect"),
-        new(RuntimeVfxEvidence.Common, "common effect"),
-        new(RuntimeVfxEvidence.StaticCreate, "observed static"),
-        new(RuntimeVfxEvidence.TimelineReferenced, "timeline vfx"),
-    ];
-
     public static RuntimeVfxEvidence WithoutAnalysisFlags(this RuntimeVfxEvidence evidence)
         => evidence & ~(
             RuntimeVfxEvidence.Binder
@@ -173,17 +152,4 @@ internal static class RuntimeVfxEvidenceExtensions
 
     public static bool HasAll(this RuntimeVfxEvidence value, RuntimeVfxEvidence flags)
         => (value & flags) == flags;
-
-    public static string ResolveCatalogSourceLabel(this RuntimeVfxEvidence evidence)
-    {
-        foreach (RuntimeVfxCatalogSourceRule rule in CatalogSourceRules)
-        {
-            if (evidence.HasAny(rule.Evidence))
-            {
-                return rule.Label;
-            }
-        }
-
-        return "vfx";
-    }
 }

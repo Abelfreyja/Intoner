@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.Preview;
 
-internal sealed class PreviewService : IDisposable
+internal sealed class PreviewService : IDisposable, IAsyncDisposable
 {
     private const int LoadWorkerCount = 1;
     private const int RenderWorkerCount = 2;
@@ -34,11 +34,12 @@ internal sealed class PreviewService : IDisposable
     private readonly ILogger<PreviewService>  _logger;
     private readonly PreviewAssetService      _assetService;
     private readonly PreviewCacheStateStore   _stateStore;
-    private readonly PreviewCacheManager      _cacheManager;
     private readonly ThumbnailTextureUploader _textureUploader;
     private readonly PreviewWorkScheduler     _scheduler;
 
-    private bool _disposed;
+    private readonly Lock _lifecycleLock = new();
+    private Task? _disposalTask;
+    private volatile bool _disposed;
 
     public PreviewService(
         ILogger<PreviewService> logger,
@@ -48,10 +49,10 @@ internal sealed class PreviewService : IDisposable
         _logger          = logger;
         _assetService    = assetService;
         _stateStore      = new PreviewCacheStateStore(
+            _assetService,
             PreviewCachePolicy.ThumbnailMode,
             PreviewCachePolicy.DetailAssetRetention);
-        _cacheManager    = new PreviewCacheManager(_assetService, _stateStore);
-        _textureUploader = new ThumbnailTextureUploader(_logger, textureProvider);
+        _textureUploader = new ThumbnailTextureUploader(_logger, textureProvider, _assetService);
         _scheduler       = new PreviewWorkScheduler(
             LoadWorkerCount,
             RenderWorkerCount,
@@ -61,6 +62,11 @@ internal sealed class PreviewService : IDisposable
 
     public PreviewRender.Result GetPreview(PreviewAsset? asset, PreviewRender.Request request)
     {
+        if (request.Mode == PreviewRender.Mode.Detail)
+        {
+            return GetPreviewGeometry(asset, out _);
+        }
+
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         if (!TryValidateAsset(asset, out string? error))
@@ -69,13 +75,7 @@ internal sealed class PreviewService : IDisposable
         }
 
         var normalizedRequest = NormalizeRequest(request);
-        if (normalizedRequest.Mode == PreviewRender.Mode.Detail)
-        {
-            return GetPreviewGeometry(asset, out _);
-        }
-
         var now = Environment.TickCount64;
-        string assetKey = asset.CacheKey;
         var state = _stateStore.GetOrCreate(asset);
         PreviewRender.Result result;
         PreviewAssetState.GeometryEntry? geometryEntry = null;
@@ -83,7 +83,7 @@ internal sealed class PreviewService : IDisposable
         lock (state.SyncRoot)
         {
             PreviewCacheState.Render renderState = state.ThumbnailRenderState;
-            MarkThumbnailAccess(state, renderState, now);
+            renderState.LastAccessAtMs = now;
             geometryEntry = state.GeometryEntry;
 
             if (!state.HasLoadedGeometry && state.Error is not null)
@@ -91,19 +91,14 @@ internal sealed class PreviewService : IDisposable
                 renderState.ReleaseRetainedTextures();
             }
 
-            _textureUploader.ApplyPendingTexture(renderState, normalizedRequest, now);
-            EnsureThumbnailWork(assetKey, state, renderState, normalizedRequest, now);
+            _textureUploader.ApplyPendingTexture(state, normalizedRequest, now);
+            EnsureThumbnailWork(state, normalizedRequest, now);
 
             var isLoading = state.LoadQueued
                 || state.LoadRunning
                 || renderState.RenderQueued
-                || renderState.RenderRunning
+                || renderState.ActiveRequest.HasValue
                 || renderState.PendingTexture is not null;
-            if (!isLoading
-             && PreviewCachePolicy.CanProcessRequestedRender(state, renderState, now))
-            {
-                isLoading = true;
-            }
 
             result = new PreviewRender.Result(
                 renderState.Texture,
@@ -111,12 +106,9 @@ internal sealed class PreviewService : IDisposable
                 renderState.Error ?? state.Error);
         }
 
-        if (geometryEntry is not null)
-        {
-            PreviewAssetService.MarkGeometryAccess(geometryEntry, PreviewRender.Mode.Thumbnail, now);
-        }
+        geometryEntry?.RecordAccess(thumbnailAtMs: now);
 
-        _cacheManager.Trim(now);
+        _stateStore.TrimIfDue(now);
         return result;
     }
 
@@ -133,28 +125,32 @@ internal sealed class PreviewService : IDisposable
         }
 
         var now = Environment.TickCount64;
-        string assetKey = asset.CacheKey;
         var state = _stateStore.GetOrCreate(asset);
 
         PreviewRender.Result result;
         lock (state.SyncRoot)
         {
             state.LastDetailAccessAtMs = now;
-            geometryEntry = state.HasLoadedGeometry ? state.GeometryEntry : null;
-            QueueLoad(assetKey, state, now);
+
+            PreviewAssetState.GeometryEntry? entry = state.GeometryEntry;
+            bool superseded = entry is not null && !_assetService.IsCurrentGeometry(entry);
+
+            if (!superseded && entry is { Models.Error: null })
+            {
+                geometryEntry = entry;
+            }
+
+            QueueLoad(state, now);
 
             result = new PreviewRender.Result(
                 null,
                 state.LoadQueued || state.LoadRunning,
-                state.Error);
+                superseded ? null : state.Error);
         }
 
-        if (geometryEntry is not null)
-        {
-            PreviewAssetService.MarkGeometryAccess(geometryEntry, PreviewRender.Mode.Detail, now);
-        }
+        geometryEntry?.RecordAccess(detailAtMs: now);
 
-        _cacheManager.Trim(now);
+        _stateStore.TrimIfDue(now);
         return result;
     }
 
@@ -172,8 +168,7 @@ internal sealed class PreviewService : IDisposable
 
     public PreviewRender.Result AcquirePreviewGeometry(
         PreviewAsset? asset,
-        PreviewRender.Mode mode,
-        out PreviewAssetState.GeometryLease lease)
+        out PreviewAssetState.GeometryEntry.Lease lease)
     {
         PreviewRender.Result result = GetPreviewGeometry(asset, out PreviewAssetState.GeometryEntry? geometryEntry);
         if (geometryEntry is null)
@@ -182,8 +177,21 @@ internal sealed class PreviewService : IDisposable
             return result;
         }
 
-        _assetService.BeginGeometryUse(geometryEntry, mode, Environment.TickCount64);
-        lease = new PreviewAssetState.GeometryLease(geometryEntry);
+        lease = _assetService.AcquireGeometry(geometryEntry, PreviewRender.Mode.Detail, Environment.TickCount64);
+        string? error = geometryEntry.Models.Error;
+
+        if (!_assetService.IsCurrentGeometry(geometryEntry))
+        {
+            lease.Dispose();
+            return new PreviewRender.Result(null, true, null);
+        }
+
+        if (error is not null)
+        {
+            lease.Dispose();
+            return result with { Error = error };
+        }
+
         return new PreviewRender.Result(null, false, null);
     }
 
@@ -210,15 +218,27 @@ internal sealed class PreviewService : IDisposable
     }
 
     public void Dispose()
-    {
-        if (_disposed)
-        {
-            return;
-        }
+        => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
-        _disposed = true;
-        _scheduler.Dispose();
-        _stateStore.Clear();
+    public ValueTask DisposeAsync()
+    {
+        lock (_lifecycleLock)
+        {
+            _disposed = true;
+            return new ValueTask(_disposalTask ??= DisposeCoreAsync());
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        try
+        {
+            await _scheduler.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _stateStore.Dispose();
+        }
     }
 
     private static PreviewRender.Request NormalizeRequest(PreviewRender.Request request)
@@ -233,39 +253,30 @@ internal sealed class PreviewService : IDisposable
             request.Mode);
     }
 
-    private static void MarkThumbnailAccess(PreviewCacheState.Asset assetState, PreviewCacheState.Render renderState, long now)
-    {
-        renderState.LastAccessAtMs = now;
-        assetState.LastThumbnailAccessAtMs = now;
-    }
-
     private void EnsureThumbnailWork(
-        string assetKey,
         PreviewCacheState.Asset assetState,
-        PreviewCacheState.Render renderState,
         PreviewRender.Request request,
         long now)
     {
-        if (!renderState.HasRequestedRequest || renderState.RequestedRequest != request)
+        PreviewCacheState.Render renderState = assetState.ThumbnailRenderState;
+
+        if (renderState.Requested != request)
         {
-            renderState.Error = null;
-            renderState.RenderFailureCount = 0;
-            renderState.NextRenderRetryAtMs = 0;
+            renderState.ClearFailure();
         }
 
-        renderState.RequestedRequest = request;
-        renderState.HasRequestedRequest = true;
+        renderState.Requested = request;
 
-        QueueLoad(assetKey, assetState, now);
+        QueueLoad(assetState, now);
 
         if (!assetState.HasLoadedGeometry)
         {
             return;
         }
 
-        if (renderState.RenderRunning)
+        if (renderState.ActiveRequest is { } active)
         {
-            if (!renderState.HasActiveRenderRequest || renderState.ActiveRenderRequest != request)
+            if (active != request)
             {
                 renderState.RenderCancellation?.Cancel();
             }
@@ -273,15 +284,10 @@ internal sealed class PreviewService : IDisposable
             return;
         }
 
-        if (!PreviewCachePolicy.CanProcessRequestedRender(assetState, renderState, now))
-        {
-            return;
-        }
-
-        QueueRender(assetKey, renderState);
+        QueueRender(assetState, now);
     }
 
-    private void QueueLoad(string assetKey, PreviewCacheState.Asset assetState, long now)
+    private void QueueLoad(PreviewCacheState.Asset assetState, long now)
     {
         if (assetState.LoadQueued || assetState.LoadRunning || assetState.NextLoadRetryAtMs > now
          || (assetState.GeometryEntry is { } entry && !_assetService.NeedsAssetRetry(entry, now)))
@@ -290,28 +296,19 @@ internal sealed class PreviewService : IDisposable
         }
 
         assetState.LoadQueued = true;
-        _scheduler.EnqueueLoad(assetKey);
+        _scheduler.EnqueueLoad(assetState.PreviewAsset.CacheKey);
     }
 
-    private static bool TryMarkRenderQueued(PreviewCacheState.Render renderState)
+    private void QueueRender(PreviewCacheState.Asset state, long now)
     {
-        if (renderState.RenderQueued || renderState.RenderRunning || !renderState.HasRequestedRequest)
-        {
-            return false;
-        }
-
-        renderState.RenderQueued = true;
-        return true;
-    }
-
-    private void QueueRender(string assetKey, PreviewCacheState.Render renderState)
-    {
-        if (!TryMarkRenderQueued(renderState))
+        PreviewCacheState.Render renderState = state.ThumbnailRenderState;
+        if (renderState.RenderQueued || PreviewCachePolicy.GetRequestedRender(state, now) is null)
         {
             return;
         }
 
-        _scheduler.EnqueueRender(assetKey);
+        renderState.RenderQueued = true;
+        _scheduler.EnqueueRender(state.PreviewAsset.CacheKey);
     }
 
     private void ProcessLoadWork(string assetKey)
@@ -338,7 +335,7 @@ internal sealed class PreviewService : IDisposable
             state.ThumbnailRenderState.RenderCancellation?.Cancel();
         }
 
-        LoadGeometry(assetKey, state);
+        LoadGeometry(state);
     }
 
     private void ProcessRenderWork(string assetKey)
@@ -355,40 +352,45 @@ internal sealed class PreviewService : IDisposable
         {
             PreviewCacheState.Render renderState = state.ThumbnailRenderState;
             renderState.RenderQueued = false;
-            if (!PreviewCachePolicy.CanProcessRequestedRender(state, renderState, Environment.TickCount64))
+            long now = Environment.TickCount64;
+            if (PreviewCachePolicy.GetRequestedRender(state, now) is not { } requested)
             {
                 return;
             }
 
             geometryEntry = state.GeometryEntry;
-            if (geometryEntry is null)
+            if (geometryEntry is null || !_assetService.IsCurrentGeometry(geometryEntry))
             {
+                QueueLoad(state, now);
                 return;
             }
 
             cancellation = new CancellationTokenSource();
             renderState.RenderCancellation?.Dispose();
             renderState.RenderCancellation = cancellation;
-            renderState.ActiveRenderRequest = renderState.RequestedRequest;
-            renderState.HasActiveRenderRequest = true;
-            renderState.RenderRunning = true;
-            request = renderState.ActiveRenderRequest;
+            renderState.ActiveRequest = requested;
+            request = requested;
         }
 
         using CancellationTokenSource linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
             _scheduler.CancellationToken,
             cancellation.Token);
-        RenderThumbnailPreview(assetKey, state, geometryEntry, request, linkedCancellation.Token);
+        RenderThumbnailPreview(state, geometryEntry, request, linkedCancellation.Token);
     }
 
-    private void LoadGeometry(string assetKey, PreviewCacheState.Asset state)
+    private void LoadGeometry(PreviewCacheState.Asset state)
     {
+        CancellationToken cancellationToken = _scheduler.CancellationToken;
         string? error = null;
         PreviewAssetState.GeometryEntry? geometryEntry = null;
 
         try
         {
-            _assetService.TryGetOrBuildGeometry(state.PreviewAsset, out geometryEntry, out error);
+            _assetService.TryGetOrBuildGeometry(state.PreviewAsset, out geometryEntry, out error, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // shutdown clears the running state below
         }
         catch (Exception ex)
         {
@@ -401,30 +403,37 @@ internal sealed class PreviewService : IDisposable
         }
 
         long now = Environment.TickCount64;
-        var shouldQueueThumbnailRender = false;
-        PreviewAssetState.GeometryEntry? attachedGeometryEntry = geometryEntry;
-        long lastThumbnailAccessAtMs = 0;
-        long lastDetailAccessAtMs = 0;
         bool loadSucceeded = geometryEntry is not null;
         lock (state.SyncRoot)
         {
             state.LoadRunning = false;
 
-            if (_disposed)
+            if (_disposed || cancellationToken.IsCancellationRequested)
             {
                 return;
             }
 
-            if (!loadSucceeded && state.GeometryEntry is { Models.Error: null } retainedGeometry)
+            if (geometryEntry is not null && !_assetService.IsCurrentGeometry(geometryEntry))
+            {
+                state.NextLoadRetryAtMs = 0;
+                return;
+            }
+
+            if (!loadSucceeded && state.GeometryEntry is { Models.Error: null } retainedGeometry
+             && _assetService.IsCurrentGeometry(retainedGeometry))
             {
                 geometryEntry = retainedGeometry;
-                attachedGeometryEntry = retainedGeometry;
             }
 
             PreviewCacheState.Render renderState = state.ThumbnailRenderState;
             renderState.PendingTexture = null;
             renderState.NextAssetRetryAtMs = now;
             renderState.RenderCancellation?.Cancel();
+
+            if (!ReferenceEquals(state.GeometryEntry, geometryEntry))
+            {
+                renderState.ClearFailure();
+            }
 
             state.GeometryEntry = geometryEntry;
             state.Error = error;
@@ -439,26 +448,13 @@ internal sealed class PreviewService : IDisposable
                 state.NextLoadRetryAtMs = now + PreviewCachePolicy.GetLoadRetryDelayMilliseconds(state.LoadFailureCount);
             }
 
-            lastThumbnailAccessAtMs = state.LastThumbnailAccessAtMs;
-            lastDetailAccessAtMs = state.LastDetailAccessAtMs;
+            geometryEntry?.RecordAccess(renderState.LastAccessAtMs, state.LastDetailAccessAtMs);
 
-            shouldQueueThumbnailRender = PreviewCachePolicy.CanProcessRequestedRender(state, renderState, now)
-                && TryMarkRenderQueued(renderState);
-        }
-
-        if (attachedGeometryEntry is not null)
-        {
-            PreviewAssetService.SyncGeometryAccess(attachedGeometryEntry, lastThumbnailAccessAtMs, lastDetailAccessAtMs);
-        }
-
-        if (shouldQueueThumbnailRender)
-        {
-            _scheduler.EnqueueRender(assetKey);
+            QueueRender(state, now);
         }
     }
 
     private void RenderThumbnailPreview(
-        string assetKey,
         PreviewCacheState.Asset state,
         PreviewAssetState.GeometryEntry geometryEntry,
         PreviewRender.Request request,
@@ -467,14 +463,13 @@ internal sealed class PreviewService : IDisposable
         PreviewCacheState.PendingThumbnailTexture? pendingTexture = null;
         string? error = null;
         var wasCanceled = false;
-        PreviewAssetState.GeometryLease lease = default;
 
         try
         {
-            long startedAt = Environment.TickCount64;
-            _assetService.BeginGeometryUse(geometryEntry, PreviewRender.Mode.Thumbnail, startedAt);
-            lease = new PreviewAssetState.GeometryLease(geometryEntry);
-            ModelPreviewGeometryReader.PreviewGeometry geometry = _assetService.CaptureRenderGeometry(geometryEntry, out long nextAssetRetryAtMs);
+            cancellationToken.ThrowIfCancellationRequested();
+            using var lease = _assetService.AcquireGeometry(geometryEntry, PreviewRender.Mode.Thumbnail, Environment.TickCount64);
+            ModelPreviewGeometryReader.PreviewGeometry geometry = _assetService.CaptureRenderGeometry(
+                geometryEntry, out long nextAssetRetryAtMs, cancellationToken);
             byte[] pixels = ThumbnailRenderer.Render(
                 geometry,
                 state.PreviewAsset.UntexturedDiffuseColor,
@@ -501,18 +496,12 @@ internal sealed class PreviewService : IDisposable
                 state.PreviewAsset.DisplayPath);
             error = "Failed to render preview.";
         }
-        finally
-        {
-            lease.Dispose();
-        }
 
         var now = Environment.TickCount64;
-        bool shouldRequeue = false;
         lock (state.SyncRoot)
         {
             PreviewCacheState.Render renderState = state.ThumbnailRenderState;
-            renderState.RenderRunning = false;
-            renderState.HasActiveRenderRequest = false;
+            renderState.ActiveRequest = null;
             renderState.RenderCancellation?.Dispose();
             renderState.RenderCancellation = null;
 
@@ -521,9 +510,15 @@ internal sealed class PreviewService : IDisposable
                 return;
             }
 
+            if (ReferenceEquals(state.GeometryEntry, geometryEntry) && !_assetService.IsCurrentGeometry(geometryEntry))
+            {
+                QueueLoad(state, now);
+                return;
+            }
+
             if (!wasCanceled && !cancellationToken.IsCancellationRequested && state.HasLoadedGeometry
              && ReferenceEquals(state.GeometryEntry, geometryEntry)
-             && renderState.HasRequestedRequest && renderState.RequestedRequest == request)
+             && renderState.Requested == request)
             {
                 if (pendingTexture is not null
                  && !PreviewCachePolicy.IsThumbnailWorkExpired(renderState.LastAccessAtMs, now))
@@ -537,16 +532,7 @@ internal sealed class PreviewService : IDisposable
                 }
             }
 
-            if (PreviewCachePolicy.CanProcessRequestedRender(state, renderState, now)
-             && TryMarkRenderQueued(renderState))
-            {
-                shouldRequeue = true;
-            }
-        }
-
-        if (shouldRequeue)
-        {
-            _scheduler.EnqueueRender(assetKey);
+            QueueRender(state, now);
         }
     }
 }

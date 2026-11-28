@@ -14,7 +14,7 @@ namespace Intoner.Objects.UI.Components
         private readonly ObjectEditorCatalog  _catalogInfo;
         private readonly ObjectCreationDraft  _draft;
         private readonly ObjectCatalogBrowser _catalog;
-        private readonly ObjectLibraryBrowser _library;
+        private readonly LibraryPresetMenu    _library;
         private readonly ObjectCreateActions  _createActions;
         private readonly EditorWorldPicker    _picker;
         private long _placementInstanceId;
@@ -27,7 +27,7 @@ namespace Intoner.Objects.UI.Components
         private Choice[] _choices = [];
 
         public WorldAssetActions(ObjectEditorCatalog catalogInfo, ObjectCreationDraft draft,
-            ObjectCatalogBrowser catalog, ObjectLibraryBrowser library, ObjectCreateActions createActions, EditorWorldPicker picker)
+            ObjectCatalogBrowser catalog, LibraryPresetMenu library, ObjectCreateActions createActions, EditorWorldPicker picker)
         {
             _catalogInfo   = catalogInfo;
             _draft         = draft;
@@ -41,18 +41,14 @@ namespace Intoner.Objects.UI.Components
         {
             WorldAssetPickState state = _picker.State;
             WorldAsset? asset = state.IsPicking ? null : state.SelectedAsset;
-            bool ready = _catalogInfo.IsReady;
+            bool ready = asset is not null ? RefreshChoices(asset) : _catalogInfo.ReadyCatalog is not null;
             bool enabled = ready && workspaceAvailable && asset is not null;
-
-            if (asset is not null)
-            {
-                RefreshChoices(asset);
-            }
 
             DrawPlacement(state, edge, workspaceAvailable);
             ImGui.SameLine();
 
-            bool canOpenCatalog = enabled && (_draft.CanSelectKind(asset!.Kind) || _choices.Length > 1);
+            bool canSelectAsset = enabled && _draft.CanSelectKind(asset!.Kind);
+            bool canOpenCatalog = enabled && (canSelectAsset || _choices.Length > 1);
             string tooltip = "Open in Catalog";
 
             if (!ready)
@@ -63,7 +59,7 @@ namespace Intoner.Objects.UI.Components
             {
                 tooltip = "Close the current dialog first";
             }
-            else if (asset is not null && !_draft.CanSelectKind(asset.Kind) && _choices.Length < 2)
+            else if (asset is not null && !canSelectAsset && _choices.Length < 2)
             {
                 tooltip = asset.Kind == ObjectKind.Vfx ? "VFX are unavailable in Housing Mode" : "BgObjects are unavailable in Housing Mode";
             }
@@ -90,7 +86,7 @@ namespace Intoner.Objects.UI.Components
             else
             {
                 Choice? choice = enabled ? _choices[0] : null;
-                opened |= _library.DrawPresetLibraryButton(choice?.Name ?? string.Empty, choice?.Preset, edge, "Add to Library");
+                opened |= _library.DrawPresetButton(choice?.Name ?? string.Empty, choice?.Preset, edge, "Add to Library");
             }
 
             return opened;
@@ -136,26 +132,29 @@ namespace Intoner.Objects.UI.Components
             }
         }
 
-        private void RefreshChoices(WorldAsset asset)
+        private bool RefreshChoices(WorldAsset asset)
         {
             string assetPath = asset.Path;
-            bool ready = _catalogInfo.IsReady;
-            IReadOnlyList<ObjectCatalogFurnitureResult> furniture = ready && asset.Model is BgObjectModel
-                ? _catalogInfo.FindFurnitureByModel(assetPath) : [];
-            ObjectCatalogBgObjectInfo? bgObjectInfo = ready && asset.Model is BgObjectModel
-                ? _catalogInfo.ResolveBgObjectCatalogInfo(assetPath) : null;
+            ObjectCatalogData? catalog = _catalogInfo.ReadyCatalog;
+            IReadOnlyList<ObjectCatalogFurnitureResult> furniture = [];
+            ObjectCatalogBgObjectInfo? bgObjectInfo = null;
+
+            if (catalog is not null && asset.Model is BgObjectModel)
+            {
+                (furniture, bgObjectInfo) = catalog.FindModelReferences(assetPath);
+            }
 
             if (_assetModel == asset.Model && _assetScale == asset.Scale
              && ReferenceEquals(_furniture, furniture) && ReferenceEquals(_bgObjectInfo, bgObjectInfo))
             {
-                return;
+                return catalog is not null;
             }
 
             _placementError = null;
             _choices = new Choice[furniture.Count + 1];
             _choices[0] = new(Path.GetFileNameWithoutExtension(assetPath),
                 ObjectEditorCatalog.CreateLibraryPreset(
-                    ready && asset.Model is BgObjectModel bgObject ? _catalogInfo.ApplyBgObjectDefaults(bgObject) : asset.Model,
+                    asset.Model is BgObjectModel bgObject ? ObjectEditorCatalog.ApplyBgObjectDefaults(bgObject, bgObjectInfo) : asset.Model,
                     scale: asset.Scale));
             for (int index = 0; index < furniture.Count; ++index)
             {
@@ -167,6 +166,7 @@ namespace Intoner.Objects.UI.Components
             _assetScale = asset.Scale;
             _furniture = furniture;
             _bgObjectInfo = bgObjectInfo;
+            return catalog is not null;
         }
 
         private bool DrawChoiceMenu(string id, bool open, Destination destination)
@@ -207,7 +207,7 @@ namespace Intoner.Objects.UI.Components
 
             if (destination == Destination.Library)
             {
-                return _library.DrawPresetLibraryMenuItem(label, choice.Name, choice.Preset);
+                return _library.DrawPresetMenuItem(label, choice.Name, choice.Preset);
             }
 
             bool enabled = _draft.CanSelectKind(choice.Preset.Kind);

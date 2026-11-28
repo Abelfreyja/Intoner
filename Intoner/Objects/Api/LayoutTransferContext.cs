@@ -1,4 +1,3 @@
-using Intoner.Objects.Catalog;
 using Intoner.Objects.Runtime;
 using Intoner.Services.Configuration;
 
@@ -9,11 +8,6 @@ internal sealed record LayoutTransferContext(
     ObjectHousingSize Size,
     ObjectHousingPlotBasis? PlotBasis)
 {
-    public HousingFurnitureArea FurnitureArea
-        => Area == ObjectHousingArea.Outdoor
-            ? HousingFurnitureArea.Outdoor
-            : HousingFurnitureArea.Indoor;
-
     public string AreaLabel
         => HousingFurnitureAreaPolicy.FormatArea(Area);
 

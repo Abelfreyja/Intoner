@@ -15,11 +15,11 @@ internal sealed class PreviewTextureCache(ILogger logger, IDataManager gameData)
 
     private static readonly TimeSpan PreviewTextureCacheRetention = TimeSpan.FromSeconds(45);
 
-    private sealed class Entry(Func<ModelPreviewGeometryReader.PreviewTexture?> load, long now)
+    private sealed class Entry(long now)
     {
-        public Lazy<ModelPreviewGeometryReader.PreviewTexture?> Load { get; } = new(load);
-        public bool IsLoading => !Load.IsValueCreated;
-        public ModelPreviewGeometryReader.PreviewTexture? Texture => Load.IsValueCreated ? Load.Value : null;
+        public TaskCompletionSource<ModelPreviewGeometryReader.PreviewTexture?> Load { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool IsLoading => !Load.Task.IsCompleted;
+        public ModelPreviewGeometryReader.PreviewTexture? Texture => Load.Task.IsCompletedSuccessfully ? Load.Task.Result : null;
         public long ByteCount => Texture?.RgbaPixels.LongLength ?? 0;
         public long LastLoadAttemptAtMs { get; } = now;
         public long LastAccessAtMs { get; set; } = now;
@@ -32,56 +32,100 @@ internal sealed class PreviewTextureCache(ILogger logger, IDataManager gameData)
     [StructLayout(LayoutKind.Auto)]
     internal readonly record struct Snapshot(int Count, long ByteCount);
 
-    public ModelPreviewGeometryReader.PreviewTexture? GetOrLoad(string texturePath)
-        => GetOrLoad(texturePath, GetNowMilliseconds());
+    public ModelPreviewGeometryReader.PreviewTexture? GetOrLoad(string texturePath, CancellationToken cancellationToken = default)
+        => GetOrLoad(texturePath, Environment.TickCount64, cancellationToken);
 
-    internal ModelPreviewGeometryReader.PreviewTexture? GetOrLoad(string texturePath, long now)
+    internal ModelPreviewGeometryReader.PreviewTexture? GetOrLoad(string texturePath, long now, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         string normalizedTexturePath = ObjectResolvedPath.FromGamePath(texturePath).Path;
+
         if (string.IsNullOrWhiteSpace(normalizedTexturePath))
         {
             return null;
         }
 
-        Entry entry;
-        lock (_lock)
+        while (true)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
-            if (!_entries.TryGetValue(normalizedTexturePath, out entry!)
-                || !entry.IsLoading && entry.Texture is null
-                    && PreviewCachePolicy.IsExpired(entry.LastLoadAttemptAtMs, now, ObjectAssetFileUtility.AssetReadRetryDelay))
-            {
-                entry = new Entry(() => LoadTexture(normalizedTexturePath), now);
-                _entries[normalizedTexturePath] = entry;
-            }
-
-            entry.LastAccessAtMs = now;
-
-            if (!entry.IsLoading)
-            {
-                return entry.Texture;
-            }
-        }
-
-        try
-        {
-            ModelPreviewGeometryReader.PreviewTexture? texture = entry.Load.Value;
+            Entry entry;
+            bool startLoad;
             lock (_lock)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
+                cancellationToken.ThrowIfCancellationRequested();
+                startLoad = !_entries.TryGetValue(normalizedTexturePath, out entry!)
+                    || !entry.IsLoading && entry.Texture is null
+                        && PreviewCachePolicy.IsExpired(entry.LastLoadAttemptAtMs, now, ObjectAssetFileUtility.AssetReadRetryDelay);
+
+                if (startLoad)
+                {
+                    entry = new Entry(now);
+                    _entries[normalizedTexturePath] = entry;
+                }
+
+                entry.LastAccessAtMs = Math.Max(entry.LastAccessAtMs, now);
+
+                if (!entry.IsLoading)
+                {
+                    return entry.Texture;
+                }
+            }
+
+            if (startLoad)
+            {
+                return LoadEntry(normalizedTexturePath, entry, cancellationToken);
+            }
+
+            try
+            {
+                ModelPreviewGeometryReader.PreviewTexture? texture = entry.Load.Task.WaitAsync(cancellationToken).GetAwaiter().GetResult();
+                lock (_lock)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                return texture;
+            }
+            catch (OperationCanceledException) when (entry.Load.Task.IsCanceled && !cancellationToken.IsCancellationRequested)
+            {
+                // the caller that owned the cancelled read removed the entry before signalling
+            }
+        }
+    }
+
+    private ModelPreviewGeometryReader.PreviewTexture? LoadEntry(string texturePath, Entry entry, CancellationToken cancellationToken)
+    {
+        try
+        {
+            ModelPreviewGeometryReader.PreviewTexture? texture = LoadTexture(texturePath, cancellationToken);
+            lock (_lock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                cancellationToken.ThrowIfCancellationRequested();
+                entry.Load.SetResult(texture);
             }
 
             return texture;
         }
-        catch
+        catch (Exception exception)
         {
             lock (_lock)
             {
-                if (_entries.TryGetValue(normalizedTexturePath, out Entry? current) && ReferenceEquals(current, entry))
+                if (_entries.TryGetValue(texturePath, out Entry? current) && ReferenceEquals(current, entry))
                 {
-                    _entries.Remove(normalizedTexturePath);
+                    _entries.Remove(texturePath);
                 }
+            }
+
+            if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
+            {
+                entry.Load.SetCanceled(cancellationToken);
+            }
+            else
+            {
+                entry.Load.SetException(exception);
+                _ = entry.Load.Task.Exception;
             }
 
             throw;
@@ -126,38 +170,40 @@ internal sealed class PreviewTextureCache(ILogger logger, IDataManager gameData)
     {
         lock (_lock)
         {
-            if (_entries.Count == 0)
-            {
-                return;
-            }
-
-            List<KeyValuePair<string, Entry>> candidates = new(_entries);
-            candidates.Sort(static (left, right) => left.Value.LastAccessAtMs.CompareTo(right.Value.LastAccessAtMs));
-
             long totalBytes = 0;
-            foreach ((_, Entry entry) in candidates)
-            {
-                totalBytes += entry.ByteCount;
-            }
-
-            foreach ((string key, Entry entry) in candidates)
+            foreach ((string key, Entry entry) in _entries)
             {
                 if (entry.IsLoading)
                 {
                     continue;
                 }
 
-                long retainedAtMs = entry.Texture is null ? entry.LastLoadAttemptAtMs : entry.LastAccessAtMs;
-                TimeSpan retention = entry.Texture is null ? ObjectAssetFileUtility.AssetReadRetryDelay : PreviewTextureCacheRetention;
-                bool shouldRemove = PreviewCachePolicy.IsExpired(retainedAtMs, now, retention)
-                    || totalBytes > MaxPreviewTextureCacheBytes;
-                if (!shouldRemove)
+                bool missing = entry.Texture is null;
+                long retainedAtMs = missing ? entry.LastLoadAttemptAtMs : entry.LastAccessAtMs;
+                TimeSpan retention = missing ? ObjectAssetFileUtility.AssetReadRetryDelay : PreviewTextureCacheRetention;
+                if (PreviewCachePolicy.IsExpired(retainedAtMs, now, retention))
                 {
-                    continue;
+                    _entries.Remove(key);
                 }
+                else
+                {
+                    totalBytes += entry.ByteCount;
+                }
+            }
 
-                totalBytes -= entry.ByteCount;
+            if (totalBytes <= MaxPreviewTextureCacheBytes)
+            {
+                return;
+            }
+
+            foreach ((string key, Entry entry) in _entries.Where(pair => pair.Value.ByteCount > 0).OrderBy(pair => pair.Value.LastAccessAtMs))
+            {
                 _entries.Remove(key);
+                totalBytes -= entry.ByteCount;
+                if (totalBytes <= MaxPreviewTextureCacheBytes)
+                {
+                    break;
+                }
             }
         }
     }
@@ -171,11 +217,14 @@ internal sealed class PreviewTextureCache(ILogger logger, IDataManager gameData)
         }
     }
 
-    private ModelPreviewGeometryReader.PreviewTexture? LoadTexture(string normalizedTexturePath)
+    private ModelPreviewGeometryReader.PreviewTexture? LoadTexture(string normalizedTexturePath, CancellationToken cancellationToken)
     {
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             TexFile? texFile = gameData.GetFile<TexFile>(normalizedTexturePath);
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (texFile is null)
             {
                 return null;
@@ -191,6 +240,7 @@ internal sealed class PreviewTextureCache(ILogger logger, IDataManager gameData)
 
             bool needsDownscale = Math.Max(width, height) > MaxPreviewTextureDimension;
             byte[] pixels = needsDownscale ? texFile.ImageData : texFile.GetRgbaImageData();
+            cancellationToken.ThrowIfCancellationRequested();
 
             if (pixels.LongLength < requiredBytes)
             {
@@ -202,25 +252,33 @@ internal sealed class PreviewTextureCache(ILogger logger, IDataManager gameData)
                 float scale = MaxPreviewTextureDimension / (float)Math.Max(width, height);
                 int targetWidth = Math.Max(1, (int)MathF.Round(width * scale));
                 int targetHeight = Math.Max(1, (int)MathF.Round(height * scale));
-                pixels = DownscaleBgraToRgba(pixels, width, height, targetWidth, targetHeight);
+                pixels = DownscaleBgraToRgba(pixels, width, height, targetWidth, targetHeight, cancellationToken);
                 width = targetWidth;
                 height = targetHeight;
             }
 
             return new ModelPreviewGeometryReader.PreviewTexture(pixels, width, height);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             logger.LogDebug(ex, "Failed to load preview texture {TexturePath}", normalizedTexturePath);
             return null;
         }
     }
 
-    private static byte[] DownscaleBgraToRgba(byte[] sourcePixels, int sourceWidth, int sourceHeight, int targetWidth, int targetHeight)
+    private static byte[] DownscaleBgraToRgba(
+        byte[] sourcePixels,
+        int sourceWidth,
+        int sourceHeight,
+        int targetWidth,
+        int targetHeight,
+        CancellationToken cancellationToken)
     {
         byte[] scaledPixels = new byte[targetWidth * targetHeight * 4];
         for (int y = 0; y < targetHeight; y++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             int sourceY = Math.Min(sourceHeight - 1, (int)MathF.Floor(y * sourceHeight / (float)targetHeight));
             for (int x = 0; x < targetWidth; x++)
             {
@@ -236,7 +294,4 @@ internal sealed class PreviewTextureCache(ILogger logger, IDataManager gameData)
 
         return scaledPixels;
     }
-
-    private static long GetNowMilliseconds()
-        => Environment.TickCount64;
 }

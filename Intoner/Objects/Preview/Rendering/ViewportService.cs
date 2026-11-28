@@ -8,9 +8,9 @@ namespace Intoner.Objects.Preview.Rendering;
 
 internal sealed class ViewportService : IDisposable
 {
-    private readonly PreviewService                    _previewService;
-    private readonly ViewportRenderer                  _renderer;
-    private readonly ImGuiDrawCallbackQueue<RenderJob> _renderJobs;
+    private readonly PreviewService                        _previewService;
+    private readonly ViewportRenderer                      _renderer;
+    private readonly ImGuiDrawCallbackQueue<ViewportFrame> _renderJobs;
 
     private bool _disposed;
 
@@ -21,7 +21,7 @@ internal sealed class ViewportService : IDisposable
     {
         _previewService = previewService;
         _renderer       = renderer;
-        _renderJobs     = new(logger, ProcessRenderJob, static job => job.Dispose());
+        _renderJobs     = new(logger, renderer.RenderFrame, static frame => frame.Dispose());
     }
 
     public bool TryDrawPreview(
@@ -55,11 +55,8 @@ internal sealed class ViewportService : IDisposable
             Mode = PreviewRender.Mode.Detail,
         };
 
-        result = _previewService.AcquirePreviewGeometry(
-            asset,
-            PreviewRender.Mode.Detail,
-            out PreviewAssetState.GeometryLease geometryLease);
-        if (!geometryLease.HasEntry || geometryLease.Entry is not { } geometryEntry)
+        result = _previewService.AcquirePreviewGeometry(asset, out PreviewAssetState.GeometryEntry.Lease geometryLease);
+        if (geometryLease.Entry is not { } geometryEntry)
         {
             return false;
         }
@@ -83,7 +80,7 @@ internal sealed class ViewportService : IDisposable
                 return false;
             }
 
-            QueueRenderImage(drawList, _renderer, frame, imageMin, imageMax, rounding);
+            QueueRenderImage(drawList, frame, imageMin, imageMax, rounding);
             result = new PreviewRender.Result(null, false, null);
             return true;
         }
@@ -102,16 +99,14 @@ internal sealed class ViewportService : IDisposable
 
     private void QueueRenderImage(
         ImDrawListPtr drawList,
-        ViewportRenderer renderer,
         ViewportFrame frame,
         Vector2 imageMin,
         Vector2 imageMax,
         float rounding)
     {
-        RenderJob renderJob = new(renderer, frame);
         _renderJobs.QueueDraw(
             drawList,
-            renderJob,
+            frame,
             () =>
             {
                 drawList.AddImageRounded(
@@ -123,29 +118,5 @@ internal sealed class ViewportService : IDisposable
                     0xFFFFFFFF,
                     rounding);
             });
-    }
-
-    private static void ProcessRenderJob(RenderJob renderJob)
-        => renderJob.Renderer.RenderFrame(renderJob.Frame);
-
-    private sealed class RenderJob(
-        ViewportRenderer renderer,
-        ViewportFrame frame) : IDisposable
-    {
-        private bool _disposed;
-
-        public ViewportRenderer Renderer { get; } = renderer;
-        public ViewportFrame Frame { get; } = frame;
-
-        public void Dispose()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            Frame.Dispose();
-        }
     }
 }

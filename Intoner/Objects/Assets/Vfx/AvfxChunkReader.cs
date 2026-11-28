@@ -1,5 +1,5 @@
-using Penumbra.GameData.Files;
 using Intoner.Objects.Resources;
+using Penumbra.GameData.Files;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
@@ -8,6 +8,22 @@ namespace Intoner.Objects.Assets;
 internal static class AvfxChunkReader
 {
     private const int HeaderSize = 8;
+
+    public const byte DetachedTimelineBinder = byte.MaxValue;
+
+    public enum BinderBindPoint : byte
+    {
+        Caster = 0,
+        Target = 1,
+    }
+
+    public enum BinderBindTargetPoint : byte
+    {
+        Origin = 0,
+        FitGround = 1,
+        DamageCircle = 2,
+        ByName = 3,
+    }
 
     public static class Tags
     {
@@ -52,30 +68,30 @@ internal static class AvfxChunkReader
     public static bool TryReadBinderProperty(ReadOnlySpan<byte> data, in Chunk container, out BinderProperty property)
     {
         property = default;
-        SignedField? bindPoint = null;
-        SignedField? bindTargetPoint = null;
-        SignedField? bindPointId = null;
+        ByteField? bindPoint = null;
+        ByteField? bindTargetPoint = null;
+        ByteField? bindPointId = null;
         ChunkCursor cursor = EnumerateChildren(data, container);
         while (cursor.TryReadNext(out Chunk child))
         {
             switch (child.Tag)
             {
                 case Tags.BinderBindPoint:
-                    if (!TryReadSingleSignedField(data, child, ref bindPoint))
+                    if (!TryReadBinderField(data, child, ref bindPoint))
                     {
                         return false;
                     }
 
                     break;
                 case Tags.BinderBindTargetPoint:
-                    if (!TryReadSingleSignedField(data, child, ref bindTargetPoint))
+                    if (!TryReadBinderField(data, child, ref bindTargetPoint))
                     {
                         return false;
                     }
 
                     break;
                 case Tags.BinderBindPointId:
-                    if (!TryReadSingleSignedField(data, child, ref bindPointId))
+                    if (!TryReadBinderField(data, child, ref bindPointId))
                     {
                         return false;
                     }
@@ -88,50 +104,64 @@ internal static class AvfxChunkReader
         return cursor.IsComplete;
     }
 
-    private static bool TryReadSingleSignedField(ReadOnlySpan<byte> data, in Chunk chunk, ref SignedField? field)
+    private static bool TryReadBinderField(ReadOnlySpan<byte> data, in Chunk chunk, ref ByteField? field)
     {
-        if (field.HasValue || !TryReadSignedPayload(data, chunk, out int value))
+        if (!TryReadBytePayload(data, chunk, out byte value))
         {
             return false;
         }
 
-        field = new(chunk, value);
+        int mask = chunk.Tag switch
+        {
+            Tags.BinderBindPoint => 0x03,
+            Tags.BinderBindTargetPoint => 0x07,
+            _ => 0xFF,
+        };
+        field = new(chunk, (byte)(value & mask));
         return true;
     }
 
-    public static bool TryReadTimelineItemBindPoints(ReadOnlySpan<byte> data, in Chunk container, out int boundItemCount)
+    public static bool IsTimelineBindPointBound(byte bindPoint)
+        => bindPoint < 0x80;
+
+    public static bool TryReadTimelineItemBinding(ReadOnlySpan<byte> data, in Chunk container, out bool isBound)
     {
-        boundItemCount = 0;
-        bool hasBindPoint = false;
+        isBound = false;
         ChunkCursor cursor = EnumerateChildren(data, container);
         while (cursor.TryReadNext(out Chunk child))
         {
             if (child.Tag == Tags.TimelineItemEnabled)
             {
-                if (!TryReadSignedPayload(data, child, out _))
+                if (child.PayloadLength < sizeof(int) || !TryReadSignedPayload(data, child, out _))
                 {
                     return false;
                 }
-
-                hasBindPoint = false;
             }
             else if (child.Tag == Tags.TimelineBindPoint)
             {
-                if (hasBindPoint || !TryReadSignedPayload(data, child, out int bindPoint))
+                if (!TryReadBytePayload(data, child, out byte bindPoint))
                 {
                     return false;
                 }
 
-                hasBindPoint = true;
-
-                if (bindPoint != -1)
-                {
-                    boundItemCount++;
-                }
+                isBound = IsTimelineBindPointBound(bindPoint);
             }
         }
 
         return cursor.IsComplete;
+    }
+
+    public static bool TryReadBytePayload(ReadOnlySpan<byte> data, in Chunk chunk, out byte value)
+    {
+        value = 0;
+
+        if (chunk.PayloadLength <= 0 || (uint)chunk.PayloadStart >= (uint)data.Length)
+        {
+            return false;
+        }
+
+        value = data[chunk.PayloadStart];
+        return true;
     }
 
     public static bool TryReadSignedPayload(ReadOnlySpan<byte> data, in Chunk chunk, out int value)
@@ -206,10 +236,10 @@ internal static class AvfxChunkReader
     }
 
     [StructLayout(LayoutKind.Auto)]
-    public readonly record struct SignedField(Chunk Chunk, int Value);
+    public readonly record struct ByteField(Chunk Chunk, byte Value);
 
     [StructLayout(LayoutKind.Auto)]
-    public readonly record struct BinderProperty(SignedField? BindPoint, SignedField? BindTargetPoint, SignedField? BindPointId);
+    public readonly record struct BinderProperty(ByteField? BindPoint, ByteField? BindTargetPoint, ByteField? BindPointId);
 
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct Chunk(

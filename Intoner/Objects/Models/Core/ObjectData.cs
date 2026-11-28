@@ -12,6 +12,19 @@ internal enum ObjectKind
     Vfx = 8,
 }
 
+internal static class ObjectKindExtensions
+{
+    public static string GetDisplayName(this ObjectKind kind)
+        => kind switch
+        {
+            ObjectKind.BgObject  => "BgObject",
+            ObjectKind.Furniture => "Furniture",
+            ObjectKind.Vfx       => "VFX",
+            ObjectKind.Light     => "Light",
+            _                    => kind.ToString(),
+        };
+}
+
 [
     JsonPolymorphic(TypeDiscriminatorPropertyName = "$type"),
     JsonDerivedType(typeof(LightModel), typeDiscriminator: "light"),

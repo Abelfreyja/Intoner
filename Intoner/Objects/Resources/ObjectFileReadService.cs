@@ -736,8 +736,8 @@ internal sealed unsafe class ObjectFileReadService : IDisposable
     private bool CanRouteMemoryResourceKind(string gamePath)
         => ObjectAssetPathRules.ClassifyResourcePath(gamePath) switch
         {
-            ObjectResourcePathKind.Texture => _textureOnLoadHook != null,
-            ObjectResourcePathKind.Sound => _soundOnLoadHook != null,
+            GameAssetFileKind.Tex => _textureOnLoadHook != null,
+            GameAssetFileKind.Scd => _soundOnLoadHook != null,
             _ => true,
         };
 

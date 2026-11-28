@@ -22,11 +22,8 @@ namespace Intoner.Objects.Interop
         internal BgColliderDefinition? Definition { get; set; }
         internal SceneTransform? Transform { get; set; }
 
-        public void Apply(BgColliderDefinition? definition, SceneTransform transform, bool visible, bool cameraCollision)
-            => Collision.ApplyBg(this, definition, transform, visible, cameraCollision);
-
-        public void Replace(BgColliderDefinition? definition, SceneTransform transform, bool visible, bool cameraCollision)
-            => Collision.ApplyBg(this, definition, transform, visible, cameraCollision, replace: true);
+        public bool TryApply(BgObjectModel model, BgColliderDefinition? resolvedDefinition, SceneTransform transform, bool visible, bool replace = false)
+            => Collision.TryApplyBg(this, model, resolvedDefinition, transform, visible, replace);
 
         protected override void Dispose(bool disposing)
         {

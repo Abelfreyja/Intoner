@@ -1,5 +1,4 @@
 using Dalamud.Game;
-using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Serialization;
 
 namespace Intoner.Objects.Assets.Cache;
@@ -78,146 +77,6 @@ internal static class ObjectAssetCacheSectionSetExtensions
         => DescriptorByKind.TryGetValue(kind, out ObjectAssetCacheSectionDescriptor descriptor)
             ? descriptor.ManifestName
             : throw new ArgumentOutOfRangeException(nameof(kind), kind, null);
-
-    public static bool TryBuildSectionMap(
-        this ObjectAssetCacheManifest manifest,
-        [NotNullWhen(true)] out IReadOnlyDictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheManifestSection>? sectionMap,
-        [NotNullWhen(false)] out string? error)
-    {
-        if (!Enum.IsDefined(manifest.Language))
-        {
-            error = "invalid cache client language";
-            sectionMap = null;
-            return false;
-        }
-
-        if (manifest.PayloadLength < 0 || manifest.Sections is null)
-        {
-            error = "invalid cache payload metadata";
-            sectionMap = null;
-            return false;
-        }
-
-        if ((manifest.Sections.Count == 0) != (manifest.PayloadLength == 0))
-        {
-            error = "cache sections do not match the payload length";
-            sectionMap = null;
-            return false;
-        }
-
-        Dictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheManifestSection> map = [];
-        foreach (ObjectAssetCacheManifestSection section in manifest.Sections)
-        {
-            if (section is null || string.IsNullOrWhiteSpace(section.Kind))
-            {
-                error = "missing cache section kind";
-                sectionMap = null;
-                return false;
-            }
-
-            if (!TryParseSectionKind(section.Kind, out ObjectAssetCacheSectionKind kind))
-            {
-                error = $"unknown cache section kind '{section.Kind}'";
-                sectionMap = null;
-                return false;
-            }
-
-            long sectionEnd = section.Offset + section.Length;
-            if (section.Count < 0
-             || section.Offset < 0
-             || section.Length <= 0
-             || sectionEnd < section.Offset
-             || sectionEnd > manifest.PayloadLength
-             || !IsSha256Hash(section.Hash))
-            {
-                error = $"invalid payload metadata for cache section '{section.Kind}'";
-                sectionMap = null;
-                return false;
-            }
-
-            if (!map.TryAdd(kind, section))
-            {
-                error = $"duplicate cache section kind '{section.Kind}'";
-                sectionMap = null;
-                return false;
-            }
-        }
-
-        long previousEnd = 0;
-        foreach (ObjectAssetCacheManifestSection section in map.Values.OrderBy(static section => section.Offset))
-        {
-            if (section.Offset != previousEnd)
-            {
-                error = $"non-contiguous payload range for cache section '{section.Kind}'";
-                sectionMap = null;
-                return false;
-            }
-
-            previousEnd = section.Offset + section.Length;
-        }
-
-        if (previousEnd != manifest.PayloadLength)
-        {
-            error = "cache section ranges do not cover the payload";
-            sectionMap = null;
-            return false;
-        }
-
-        error = null;
-        sectionMap = map;
-        return true;
-    }
-
-    public static bool MatchesBuildIdentity(
-        this ObjectAssetCacheManifest manifest,
-        string? gameVersion,
-        string? sqpackIndexFingerprint,
-        ClientLanguage language)
-        => Enum.IsDefined(language)
-        && manifest.Language == language
-        && !string.IsNullOrWhiteSpace(gameVersion)
-        && !string.IsNullOrWhiteSpace(sqpackIndexFingerprint)
-        && string.Equals(manifest.GameVersion, gameVersion, StringComparison.OrdinalIgnoreCase)
-        && string.Equals(manifest.SqpackIndexFingerprint, sqpackIndexFingerprint, StringComparison.Ordinal);
-
-    public static bool MatchesSaveIdentity(
-        this ObjectAssetCacheManifest manifest,
-        string? gameVersion,
-        string? sqpackIndexFingerprint,
-        ClientLanguage language)
-        => Enum.IsDefined(language)
-        && manifest.Language == language
-        && string.Equals(NormalizeIdentityValue(manifest.GameVersion), NormalizeIdentityValue(gameVersion), StringComparison.OrdinalIgnoreCase)
-        && string.Equals(NormalizeIdentityValue(manifest.SqpackIndexFingerprint), NormalizeIdentityValue(sqpackIndexFingerprint), StringComparison.Ordinal);
-
-    private static string? NormalizeIdentityValue(string? value)
-        => string.IsNullOrWhiteSpace(value) ? null : value;
-
-    public static ObjectAssetCacheSectionSet GetReusableSections(
-        this ObjectAssetCacheManifest manifest,
-        ObjectAssetCacheSectionSet requestedSections)
-    {
-        if (requestedSections == ObjectAssetCacheSectionSet.None
-         || !manifest.TryBuildSectionMap(out IReadOnlyDictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheManifestSection>? sectionMap, out _))
-        {
-            return ObjectAssetCacheSectionSet.None;
-        }
-
-        ObjectAssetCacheSectionSet reusableSections = ObjectAssetCacheSectionSet.None;
-        foreach (ObjectAssetCacheSectionDescriptor descriptor in requestedSections.EnumerateDescriptors())
-        {
-            if (!sectionMap.ContainsKey(descriptor.Kind))
-            {
-                continue;
-            }
-
-            reusableSections |= descriptor.SectionSet;
-        }
-
-        return reusableSections;
-    }
-    private static bool IsSha256Hash(string? hash)
-        => hash is { Length: 64 } && hash.All(Uri.IsHexDigit);
 }
 
 internal readonly record struct ObjectAssetCacheSectionDescriptor(
@@ -225,57 +84,17 @@ internal readonly record struct ObjectAssetCacheSectionDescriptor(
     string ManifestName,
     ObjectAssetCacheSectionSet SectionSet);
 
-internal sealed record ObjectAssetCacheSnapshot(
-    string? GameVersion,
-    IReadOnlyList<string> StaticCollisionPaths,
-    IReadOnlyList<BgObjectAsset> StaticGameDataBgObjects,
-    IReadOnlyList<ResolvedVfxPath> StaticResolvedVfxEntries,
-    IReadOnlyList<ObjectAssetCacheBgModel> BgModels,
-    IReadOnlyList<ObjectAssetCacheRuntimeVfx> RuntimeVfxAssets,
-    IReadOnlyList<ObjectAssetCacheTimelineReferencedVfxEntry> TimelineReferencedVfxEntries)
-{
-    public static ObjectAssetCacheSnapshot Empty { get; } = new(
-        null,
-        [],
-        [],
-        [],
-        [],
-        [],
-        []);
-}
-
-internal sealed record ObjectAssetCacheLoadResult(
-    ObjectAssetCacheSnapshot Snapshot,
-    ObjectAssetCacheSectionSet LoadedSections)
-{
-    public static ObjectAssetCacheLoadResult Empty { get; } = new(
-        ObjectAssetCacheSnapshot.Empty,
-        ObjectAssetCacheSectionSet.None);
-}
-
 internal readonly record struct ObjectAssetCacheLoadRequest(
     string? GameVersion,
     string? SqpackIndexFingerprint,
     ClientLanguage Language,
     ObjectAssetCacheSectionSet Sections)
 {
-    public ObjectAssetCacheSectionSet GetReusableSections(ObjectAssetCacheManifest? manifest)
-        => manifest is not null && manifest.MatchesBuildIdentity(GameVersion, SqpackIndexFingerprint, Language)
-            ? manifest.GetReusableSections(Sections)
+    public ObjectAssetCacheSectionSet GetReusableSections(ObjectAssetCacheDirectory? directory)
+        => directory is not null && directory.Manifest.MatchesBuildIdentity(this)
+            ? directory.GetReusableSections(Sections)
             : ObjectAssetCacheSectionSet.None;
 }
-
-internal sealed record ObjectAssetCacheSaveRequest(
-    string? GameVersion,
-    string? SqpackIndexFingerprint,
-    ClientLanguage Language,
-    ObjectAssetCacheSectionSet Sections,
-    IReadOnlyList<string> StaticCollisionPaths,
-    IReadOnlyList<BgObjectAsset> StaticGameDataBgObjects,
-    IReadOnlyList<ResolvedVfxPath> StaticResolvedVfxEntries,
-    IReadOnlyList<ObjectAssetCacheBgModel> BgModels,
-    IReadOnlyList<ObjectAssetCacheRuntimeVfx> RuntimeVfxAssets,
-    IReadOnlyList<ObjectAssetCacheTimelineReferencedVfxEntry> TimelineReferencedVfxEntries);
 
 internal sealed record ObjectAssetCacheBgModel(
     string Path,
@@ -297,20 +116,141 @@ internal sealed record ObjectAssetCacheTimelineReferencedVfxEntry(
 internal sealed record ObjectAssetCacheManifest(
     int SchemaVersion,
     int FormatVersion,
-    string CacheFileName,
     string? GameVersion,
     string? SqpackIndexFingerprint,
     [property: JsonRequired] ClientLanguage Language,
     DateTime CreatedUtc,
-    long PayloadLength,
-    IReadOnlyList<ObjectAssetCacheManifestSection> Sections);
+    IReadOnlyList<ObjectAssetCacheFile> Files)
+{
+    public static ObjectAssetCacheManifest Create(ObjectAssetCacheSnapshot snapshot, IReadOnlyList<ObjectAssetCacheFile> files)
+        => new(ObjectAssetCacheService.SchemaVersion, ObjectAssetCacheSerializer.FormatVersion,
+            snapshot.GameVersion, snapshot.SqpackIndexFingerprint, snapshot.Language, DateTime.UtcNow, files);
+
+    public bool MatchesBuildIdentity(ObjectAssetCacheLoadRequest request)
+        => !string.IsNullOrWhiteSpace(request.GameVersion)
+        && !string.IsNullOrWhiteSpace(request.SqpackIndexFingerprint)
+        && MatchesIdentity(request.GameVersion, request.SqpackIndexFingerprint, request.Language);
+
+    public bool MatchesSaveIdentity(ObjectAssetCacheSnapshot snapshot)
+        => MatchesIdentity(snapshot.GameVersion, snapshot.SqpackIndexFingerprint, snapshot.Language);
+
+    private bool MatchesIdentity(string? gameVersion, string? fingerprint, ClientLanguage language)
+        => Enum.IsDefined(language) && Language == language
+        && string.Equals(NormalizeIdentityValue(GameVersion), NormalizeIdentityValue(gameVersion), StringComparison.OrdinalIgnoreCase)
+        && string.Equals(NormalizeIdentityValue(SqpackIndexFingerprint), NormalizeIdentityValue(fingerprint), StringComparison.Ordinal);
+
+    private static string? NormalizeIdentityValue(string? value)
+        => string.IsNullOrWhiteSpace(value) ? null : value;
+}
+
+internal sealed record ObjectAssetCacheFile(string CacheFileName, long PayloadLength, IReadOnlyList<ObjectAssetCacheManifestSection> Sections)
+{
+    [JsonIgnore]
+    public ObjectAssetCacheSectionSet SectionSet => Sections.Aggregate(ObjectAssetCacheSectionSet.None,
+        static (set, section) => set | section.SectionKind.ToSectionSet());
+}
+
+internal sealed class ObjectAssetCacheDirectory
+{
+    public ObjectAssetCacheManifest Manifest { get; }
+    public IReadOnlyDictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheManifestSection> Sections { get; }
+    private readonly ObjectAssetCacheSectionSet _reusableSections;
+    public ObjectAssetCacheSectionSet CompleteSections { get; }
+
+    public ObjectAssetCacheDirectory(ObjectAssetCacheManifest manifest)
+    {
+        if (!Enum.IsDefined(manifest.Language))
+        {
+            throw new InvalidDataException("invalid cache client language");
+        }
+
+        if (manifest.Files is null || manifest.Files.Count > 2)
+            throw new InvalidDataException("invalid cache payload list");
+
+        Dictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheManifestSection> map = [];
+        HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
+        ObjectAssetCacheSectionSet available = ObjectAssetCacheSectionSet.None;
+        foreach (ObjectAssetCacheFile file in manifest.Files)
+        {
+            if (file is null || !IsPayloadFileName(file.CacheFileName) || !names.Add(file.CacheFileName)
+                || file.PayloadLength < 0 || file.Sections is null)
+                throw new InvalidDataException("invalid cache payload metadata");
+
+            long offset = 0;
+            foreach (ObjectAssetCacheManifestSection section in file.Sections.OrderBy(static section => section?.Offset))
+            {
+                ObjectAssetCacheSectionKind kind = section?.SectionKind ?? ObjectAssetCacheSectionKind.Unknown;
+                if (section is null || kind == ObjectAssetCacheSectionKind.Unknown
+                    || section.AwaitingNativePaths && kind is not (ObjectAssetCacheSectionKind.StaticBgObjects or ObjectAssetCacheSectionKind.StaticResolvedVfx)
+                    || section.Count < 0 || section.Offset != offset || section.Length <= 0
+                    || section.Length > file.PayloadLength - offset || !IsSha256Hash(section.Hash)
+                    || !map.TryAdd(kind, section))
+                    throw new InvalidDataException("invalid cache section metadata");
+
+                offset += section.Length;
+                ObjectAssetCacheSectionSet flag = kind.ToSectionSet();
+                available |= flag;
+
+                if (!section.AwaitingNativePaths)
+                    CompleteSections |= flag;
+            }
+
+            if (offset != file.PayloadLength)
+                throw new InvalidDataException("cache sections do not cover the payload");
+        }
+
+        Manifest = manifest;
+        Sections = map;
+        _reusableSections = available;
+    }
+
+    public ObjectAssetCacheSectionSet GetReusableSections(ObjectAssetCacheSectionSet requested)
+        => requested & _reusableSections;
+
+    public ObjectAssetCacheSectionSet GetConflictingObservations(ObjectAssetCacheSnapshot snapshot)
+    {
+        ObjectAssetCacheSectionSet changed = ObjectAssetCacheSectionSet.None;
+        var mergeable = (ObjectAssetCacheSectionSet.RuntimeOverlay | ObjectAssetCacheSectionSet.StaticResolvedVfx)
+            & ~(snapshot.AwaitingNativePaths & CompleteSections);
+        foreach (var descriptor in GetReusableSections(snapshot.Sections & mergeable).EnumerateDescriptors())
+        {
+            var section = Sections[descriptor.Kind];
+            string? baseline = snapshot.SectionHashes.GetValueOrDefault(descriptor.Kind);
+            if (string.Equals(baseline, section.Hash, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (descriptor.Kind == ObjectAssetCacheSectionKind.StaticResolvedVfx
+                && (baseline is null || !snapshot.StaticResolvedVfxEntries.Any(static row => row.Analysis is null)))
+                continue;
+
+            changed |= descriptor.SectionSet;
+        }
+        return changed;
+    }
+
+    public static bool IsPayloadFileName(string? name)
+        => name is { Length: 45 } && name.StartsWith("assets.", StringComparison.Ordinal)
+        && name.EndsWith(".cache", StringComparison.Ordinal) && Guid.TryParseExact(name.AsSpan(7, 32), "N", out _);
+
+    private static bool IsSha256Hash(string? hash)
+        => hash is { Length: 64 } && hash.All(Uri.IsHexDigit);
+}
 
 internal sealed record ObjectAssetCacheManifestSection(
     string Kind,
     int Count,
     long Offset,
     int Length,
-    string Hash);
+    string Hash)
+{
+    [JsonIgnore]
+    public ObjectAssetCacheSectionKind SectionKind
+        => !string.IsNullOrEmpty(Kind) && ObjectAssetCacheSectionSetExtensions.TryParseSectionKind(Kind, out var kind)
+            ? kind : ObjectAssetCacheSectionKind.Unknown;
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AwaitingNativePaths { get; init; }
+}
 
 internal enum ObjectAssetCacheSectionKind : byte
 {
@@ -321,4 +261,16 @@ internal enum ObjectAssetCacheSectionKind : byte
     BgModels               = 4,
     RuntimeVfx             = 5,
     TimelineReferencedVfx  = 6,
+}
+
+internal sealed record ObjectAssetCacheSerializedData(
+    IReadOnlyList<ReadOnlyMemory<byte>> Chunks,
+    IReadOnlyList<ObjectAssetCacheManifestSection> Sections,
+    long PayloadLength);
+
+internal sealed record ObjectAssetCacheSectionPayload(
+    int Count,
+    ReadOnlyMemory<byte> Payload)
+{
+    public bool AwaitingNativePaths { get; init; }
 }

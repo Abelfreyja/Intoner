@@ -61,14 +61,15 @@ internal sealed partial class ObjectLibraryBrowser
         float rightInset = 0f)
     {
         bool available = _createActions.CanUseLibraryPreset(entry.Preset);
+        (EditorBadge? badge, uint? itemIconId) = ResolveLibraryRowMetadata(entry.Preset);
         ObjectBrowserRowRenderer.ObjectBrowserRow row = new()
         {
             Id = $"library:{entry.Id}",
             Title = entry.Name,
             Detail = ObjectEditorCatalog.BuildLibraryEntryDetail(entry),
-            TrailingBadge = ResolveLibraryBadge(entry.Preset),
-            ItemIconId = ResolveLibraryItemIconId(entry),
-            Selected = _browserSelection.LibrarySelection.Contains(entry.Id),
+            TrailingBadge = badge,
+            ItemIconId = itemIconId,
+            Selected = _browserSelection.Library.Selection.Contains(entry.Id),
             Disabled = !available,
         };
         EditorListCard.Interaction interaction = _browserRows.DrawObjectBrowserRow(
@@ -79,7 +80,7 @@ internal sealed partial class ObjectLibraryBrowser
             rightInset);
         if (interaction.RightClicked)
         {
-            _ = _browserSelection.LibrarySelection.TrySelectForContextMenu(entry.Id);
+            _ = _browserSelection.Library.Selection.TrySelectForContextMenu(entry.Id);
         }
 
         using (EditorContextMenu.PopupScope contextMenu = EditorContextMenu.BeginForLastItem($"##objectLibraryEntry:{entry.Id}:context"))
@@ -117,12 +118,12 @@ internal sealed partial class ObjectLibraryBrowser
             metrics,
             (Browser: this, Group: group),
             static context => context.Browser.DrawLibraryGroupContextMenu(context.Group),
-            allowCollapse: string.IsNullOrWhiteSpace(_libraryFilter),
+            allowCollapse: string.IsNullOrWhiteSpace(_browserSelection.Library.Filter),
             leftInset: depth == 0 ? 0f : metrics.ChildInset * depth,
             rightInset: depth == 0 ? 0f : metrics.ChildRightInset);
         if (result.Collapsed != collapsed)
         {
-            SetLibraryGroupExpanded(group.Source.Id, !result.Collapsed);
+            _browserSelection.Library.SetExpanded(group.Source.Id, !result.Collapsed);
         }
 
         return result;
@@ -162,14 +163,14 @@ internal sealed partial class ObjectLibraryBrowser
     {
         ImGuiIOPtr io = ImGui.GetIO();
         bool changed = io.KeyShift
-            ? _browserSelection.LibrarySelection.TrySelectRange(entry.Id, selectableOrder, preserveSelection: io.KeyCtrl)
-            : _browserSelection.LibrarySelection.TrySelect(entry.Id, toggleSelection: io.KeyCtrl);
-        if (!changed || !_browserSelection.LibrarySelection.PrimaryItemId.HasValue)
+            ? _browserSelection.Library.Selection.TrySelectRange(entry.Id, selectableOrder, preserveSelection: io.KeyCtrl)
+            : _browserSelection.Library.Selection.TrySelect(entry.Id, toggleSelection: io.KeyCtrl);
+        if (!changed || !_browserSelection.Library.Selection.PrimaryItemId.HasValue)
         {
             return;
         }
 
-        Guid primaryId = _browserSelection.LibrarySelection.PrimaryItemId.Value;
+        Guid primaryId = _browserSelection.Library.Selection.PrimaryItemId.Value;
         ObjectLibraryEntry? primary = ObjectLibraryQuery.FindEntry(_objectLibrary.Current, primaryId);
         if (primary is not null && _createActions.CanUseLibraryPreset(primary.Preset))
         {

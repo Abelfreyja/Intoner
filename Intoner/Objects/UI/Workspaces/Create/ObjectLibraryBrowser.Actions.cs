@@ -2,7 +2,6 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Intoner.Objects.Library;
 using Intoner.Objects.UI.Components;
-using Intoner.Objects.Utils;
 
 namespace Intoner.Objects.UI;
 
@@ -10,8 +9,8 @@ internal sealed partial class ObjectLibraryBrowser
 {
     private void DrawLibraryEntryContextMenu(ObjectLibraryEntry entry)
     {
-        IReadOnlyList<Guid> targetIds = _browserSelection.LibrarySelection.Contains(entry.Id)
-            ? _browserSelection.LibrarySelection.SelectedItemIds
+        IReadOnlyList<Guid> targetIds = _browserSelection.Library.Selection.Contains(entry.Id)
+            ? _browserSelection.Library.Selection.SelectedItemIds
             : [entry.Id];
         bool singleEntry = targetIds.Count == 1;
         bool containsPrefabMember = ObjectLibraryQuery.ContainsPrefabEntries(
@@ -20,18 +19,9 @@ internal sealed partial class ObjectLibraryBrowser
         EditorContextMenu.DrawFirstSectionLabel(
             singleEntry ? entry.Name : $"{targetIds.Count} presets selected");
 
-        if (singleEntry
-         && EditorContextMenu.DrawItem(
-                FontAwesomeIcon.Play,
-                ObjectEditorCatalog.ResolvePlacementActionLabel(entry.Preset.Kind),
-                enabled: _createActions.CanPlaceObjectPreset(entry.Preset)))
-        {
-            _ = _createActions.TryPlaceObjectPreset(entry.Preset);
-        }
-
         if (singleEntry)
         {
-            DrawCopyAssetPathAction(entry.Preset);
+            _presetMenu.DrawPlaceAndCopy(entry.Preset);
         }
 
         EditorContextMenu.DrawSeparator();
@@ -39,7 +29,7 @@ internal sealed partial class ObjectLibraryBrowser
 
         if (singleEntry && EditorContextMenu.DrawItem(FontAwesomeIcon.Edit, "Rename Preset"))
         {
-            OpenRenameLibraryEntryDialog(entry);
+            _dialogs.RenameEntry(entry);
         }
 
         EditorContextMenu.DrawSeparator();
@@ -51,7 +41,7 @@ internal sealed partial class ObjectLibraryBrowser
                 tooltip: containsPrefabMember ? "Dissolve the prefab before removing its members." : null)
          && _objectLibrary.TryRemoveEntries(targetIds))
         {
-            _ = _browserSelection.LibrarySelection.TryClear();
+            _ = _browserSelection.Library.Selection.TryClear();
         }
     }
 
@@ -63,7 +53,7 @@ internal sealed partial class ObjectLibraryBrowser
         EditorContextMenu.DrawFirstSectionLabel(libraryGroup.Name);
         if (prefab is not null)
         {
-            bool canPlacePrefab = CanPlaceLibraryPrefab(group);
+            bool canPlacePrefab = _createActions.CanPlaceLibraryPrefab(group.AllEntries);
             using EditorContextMenu.SubMenuScope placeMenu = EditorContextMenu.BeginSubMenu(
                 $"objectLibraryPlacePrefab:{libraryGroup.Id}",
                 FontAwesomeIcon.Play,
@@ -71,8 +61,8 @@ internal sealed partial class ObjectLibraryBrowser
                 enabled: canPlacePrefab);
             if (placeMenu)
             {
-                DrawPrefabPlacementMenu(group, atPlayer: true);
-                DrawPrefabPlacementMenu(group, atPlayer: false);
+                DrawPrefabPlacementMenu(prefab, group.AllEntries, atPlayer: true);
+                DrawPrefabPlacementMenu(prefab, group.AllEntries, atPlayer: false);
             }
         }
         else
@@ -95,7 +85,7 @@ internal sealed partial class ObjectLibraryBrowser
         if (prefab is null
          && EditorContextMenu.DrawItem(FontAwesomeIcon.FolderPlus, "New Folder Here..."))
         {
-            OpenCreateLibraryFolderDialog(parentFolderId: libraryGroup.Id);
+            _dialogs.CreateFolder(parentFolderId: libraryGroup.Id);
         }
 
         EditorContextMenu.DrawSeparator();
@@ -105,12 +95,12 @@ internal sealed partial class ObjectLibraryBrowser
                 "Select All Children",
                 enabled: group.AllEntries.Count > 0))
         {
-            _ = _browserSelection.LibrarySelection.TryReplaceSelection(group.AllEntries.Select(static entry => entry.Id));
+            _ = _browserSelection.Library.Selection.TryReplaceSelection(group.AllEntries.Select(static entry => entry.Id));
         }
 
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.Edit, $"Rename {groupType}"))
         {
-            OpenRenameLibraryGroupDialog(libraryGroup);
+            _dialogs.RenameGroup(libraryGroup);
         }
 
         EditorContextMenu.DrawSeparator();
@@ -124,7 +114,7 @@ internal sealed partial class ObjectLibraryBrowser
                 : _objectLibrary.TryDissolvePrefab(libraryGroup.Id);
             if (dissolved)
             {
-                SetLibraryGroupExpanded(libraryGroup.Id, false);
+                _browserSelection.Library.SetExpanded(libraryGroup.Id, false);
             }
         }
 
@@ -135,6 +125,29 @@ internal sealed partial class ObjectLibraryBrowser
              : _objectLibrary.TrySetPrefabColor(libraryGroup.Id, color)))
         {
             ImGui.CloseCurrentPopup();
+        }
+    }
+
+    private void DrawPrefabPlacementMenu(ObjectLibraryPrefab prefab, IReadOnlyList<ObjectLibraryEntry> entries, bool atPlayer)
+    {
+        using EditorContextMenu.SubMenuScope menu = EditorContextMenu.BeginSubMenu(
+            $"objectLibraryPlacePrefab:{prefab.Id}:{atPlayer}",
+            atPlayer ? FontAwesomeIcon.User : FontAwesomeIcon.Globe,
+            atPlayer ? "Place at Your Position" : "Place at World Position");
+
+        if (!menu)
+        {
+            return;
+        }
+
+        if (EditorContextMenu.DrawItem(FontAwesomeIcon.ObjectGroup, "As Group"))
+        {
+            _ = _createActions.TryPlaceLibraryPrefab(prefab, entries, atPlayer, PrefabPlacementContainer.Group);
+        }
+
+        if (EditorContextMenu.DrawItem(FontAwesomeIcon.Folder, "As Folder"))
+        {
+            _ = _createActions.TryPlaceLibraryPrefab(prefab, entries, atPlayer, PrefabPlacementContainer.Folder);
         }
     }
 
@@ -151,31 +164,11 @@ internal sealed partial class ObjectLibraryBrowser
 
         ObjectLibrarySnapshot library = _objectLibrary.Current;
         ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(library);
-        IReadOnlyList<ObjectLibraryFolder> folders = OrderLibraryFolders(library.Folders)
+        IEnumerable<ObjectLibraryFolder> folders = library.Folders
             .Where(folder => folder.Id != group.Id
-                && (group is not ObjectLibraryFolder || !hierarchy.IsDescendantOf(folder.Id, group.Id)))
-            .ToArray();
-        FolderSelectionMenu.Draw(
-            folders,
-            !group.ParentFolderId.HasValue,
-            folder => group.ParentFolderId == folder.Id,
-            static folder => folder.Id.ToString(),
-            static folder => folder.ParentFolderId?.ToString() ?? string.Empty,
-            static folder => folder.Name,
-            () => _ = _objectLibrary.TryMoveGroup(group.Id, null),
-            folder => _ = _objectLibrary.TryMoveGroup(group.Id, folder.Id));
-    }
-
-    private void DrawCopyAssetPathAction(ObjectLibraryPreset preset)
-    {
-        string assetPath = ObjectSnapshotUtility.GetRootResourcePath(preset.Model);
-        if (EditorContextMenu.DrawItem(
-                FontAwesomeIcon.Copy,
-                "Copy Asset Path",
-                enabled: assetPath.Length > 0))
-        {
-            _clipboardText.WriteText(assetPath);
-        }
+                && (group is not ObjectLibraryFolder || !hierarchy.IsDescendantOf(folder.Id, group.Id)));
+        FolderSelectionMenu.DrawLibraryFolders(folders, folderId => _ = _objectLibrary.TryMoveGroup(group.Id, folderId),
+            folderId => group.ParentFolderId == folderId);
     }
 
     private void DrawLibraryFolderAssignmentMenu(IReadOnlyList<Guid> entryIds, bool enabled)
@@ -193,252 +186,15 @@ internal sealed partial class ObjectLibraryBrowser
 
         ObjectLibrarySnapshot library = _objectLibrary.Current;
         bool hasCommonFolder = ObjectLibraryQuery.TryResolveCommonFolder(library, entryIds, out Guid? commonFolderId);
-        IReadOnlyList<ObjectLibraryFolder> folders = OrderLibraryFolders(library.Folders);
-        FolderSelectionMenu.Draw(
-            folders,
-            hasCommonFolder && !commonFolderId.HasValue,
-            folder => hasCommonFolder && commonFolderId == folder.Id,
-            static folder => folder.Id.ToString(),
-            static folder => folder.ParentFolderId?.ToString() ?? string.Empty,
-            static folder => folder.Name,
-            () => _ = _objectLibrary.TryMoveEntries(entryIds, null),
-            folder => _ = _objectLibrary.TryMoveEntries(entryIds, folder.Id));
+        FolderSelectionMenu.DrawLibraryFolders(library.Folders, folderId => _ = _objectLibrary.TryMoveEntries(entryIds, folderId),
+            folderId => hasCommonFolder && commonFolderId == folderId);
 
         EditorContextMenu.DrawSeparator();
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.FolderPlus, "New Folder..."))
         {
             Guid[] pendingIds = entryIds.ToArray();
-            OpenCreateLibraryFolderDialog(folderName =>
+            _dialogs.CreateFolder(folderName =>
                 _objectLibrary.TryMoveEntriesToNewFolder(pendingIds, folderName, null, out _));
         }
-    }
-
-    private void OpenCreateLibraryFolderDialog(
-        Func<string, bool>? create = null,
-        Guid? parentFolderId = null)
-    {
-        _interaction.OpenDialog(EditorDialog.Request.TextInput(
-            "object-library-folder-create",
-            "Create Library Folder",
-            "Create Folder",
-            input => create?.Invoke(input) ?? _objectLibrary.TryCreateFolder(input, parentFolderId, out _)) with
-        {
-            Icon = FontAwesomeIcon.FolderPlus,
-            Accent = ThemeColors.AccentPrimary,
-            Placeholder = "folder name",
-            Validate = input => ValidateLibraryFolderName(input, parentFolderId),
-            FailureMessage = "The Library folder could not be created.",
-        });
-    }
-
-    private void OpenRenameLibraryGroupDialog(ObjectLibraryGroup group)
-    {
-        bool isPrefab = group is ObjectLibraryPrefab;
-        string groupType = isPrefab ? "Prefab" : "Folder";
-        _interaction.OpenDialog(EditorDialog.Request.TextInput(
-            "object-library-group-rename",
-            $"Rename Library {groupType}",
-            $"Rename {groupType}",
-            input => isPrefab
-                ? _objectLibrary.TryRenamePrefab(group.Id, input)
-                : _objectLibrary.TryRenameFolder(group.Id, input)) with
-        {
-            Icon = FontAwesomeIcon.Edit,
-            Accent = ThemeColors.AccentPrimary,
-            InitialValue = group.Name,
-            Placeholder = $"{groupType.ToLowerInvariant()} name",
-            Detail = $"Current: {group.Name}",
-            Validate = input => ValidateLibraryGroupName(input, group.Id, groupType),
-            FailureMessage = $"The Library {groupType.ToLowerInvariant()} could not be renamed.",
-        });
-    }
-
-    private void OpenRenameLibraryEntryDialog(ObjectLibraryEntry entry)
-    {
-        _interaction.OpenDialog(EditorDialog.Request.TextInput(
-            "object-library-entry-rename",
-            "Rename Preset",
-            "Rename",
-            input => _objectLibrary.TryRenameEntry(entry.Id, input)) with
-        {
-            Icon = FontAwesomeIcon.Edit,
-            Accent = ThemeColors.AccentPrimary,
-            InitialValue = entry.Name,
-            Placeholder = "preset name",
-            Detail = $"Current: {entry.Name}",
-            Validate = input => ValidateLibraryEntryName(input, entry.Name),
-            FailureMessage = "The preset could not be renamed.",
-        });
-    }
-
-    private static string? ValidateLibraryEntryName(string input, string currentName)
-    {
-        string name = TextUtility.TrimOrEmpty(input);
-        if (name.Length == 0)
-        {
-            return "Enter a preset name.";
-        }
-
-        if (name.Length > ObjectLibraryRules.MaximumNameLength)
-        {
-            return $"Preset names can be up to {ObjectLibraryRules.MaximumNameLength} characters.";
-        }
-
-        return string.Equals(name, currentName, StringComparison.OrdinalIgnoreCase)
-            ? "Choose a different preset name."
-            : null;
-    }
-
-    private string? ValidateLibraryFolderName(string input, Guid? parentFolderId = null)
-        => ValidateLibraryGroupName(input, null, "Folder", parentFolderId);
-
-    private string? ValidateLibraryGroupName(
-        string input,
-        Guid? currentGroupId,
-        string groupType,
-        Guid? parentFolderId = null)
-    {
-        string name = TextUtility.TrimOrEmpty(input);
-        if (name.Length == 0)
-        {
-            return $"Enter a {groupType.ToLowerInvariant()} name.";
-        }
-
-        if (name.Length > ObjectLibraryRules.MaximumNameLength)
-        {
-            return $"{groupType} names can be up to {ObjectLibraryRules.MaximumNameLength} characters.";
-        }
-
-        ObjectLibrarySnapshot library = _objectLibrary.Current;
-        ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(library);
-        ObjectLibraryGroup? currentGroup = null;
-        if (currentGroupId is { } groupId)
-        {
-            _ = hierarchy.TryGetGroup(groupId, out currentGroup!);
-        }
-
-        if (hierarchy.ContainsSiblingName(
-                currentGroup?.ParentFolderId ?? parentFolderId,
-                name,
-                currentGroupId))
-        {
-            return "A Library folder or prefab already uses this name.";
-        }
-
-        return currentGroup is not null
-            && string.Equals(currentGroup.Name, name, StringComparison.OrdinalIgnoreCase)
-                ? $"Choose a different {groupType.ToLowerInvariant()} name."
-                : null;
-    }
-
-    private static IReadOnlyList<ObjectLibraryFolder> OrderLibraryFolders(IReadOnlyList<ObjectLibraryFolder> folders)
-        => folders.OrderBy(static folder => folder.Name, StringComparer.OrdinalIgnoreCase).ToArray();
-
-    private void DrawOpenLibraryAction(string id, IReadOnlyList<ObjectLibraryEntry> entries)
-    {
-        if (entries.Count == 1)
-        {
-            if (EditorContextMenu.DrawItem(FontAwesomeIcon.LayerGroup, "Open in Library"))
-            {
-                OpenLibraryEntry(entries[0]);
-            }
-
-            return;
-        }
-
-        using EditorContextMenu.SubMenuScope entriesMenu = EditorContextMenu.BeginSubMenu(
-            id,
-            FontAwesomeIcon.LayerGroup,
-            "Open in Library");
-        if (entriesMenu)
-        {
-            DrawLibraryEntryChoices(id, entries);
-        }
-    }
-
-    internal bool DrawLibraryEntryChoices(string idPrefix, IReadOnlyList<ObjectLibraryEntry> entries)
-    {
-        ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(_objectLibrary.Current);
-        bool opened = false;
-        foreach (IGrouping<ObjectLibraryGroup?, ObjectLibraryEntry> location in entries.GroupBy(hierarchy.GetEntryGroup)
-                     .OrderBy(group => group.Key is null ? string.Empty : hierarchy.GetGroupPath(group.Key), StringComparer.OrdinalIgnoreCase))
-        {
-            ObjectLibraryGroup? group = location.Key;
-            FontAwesomeIcon icon = group switch
-            {
-                ObjectLibraryPrefab => FontAwesomeIcon.Cubes,
-                ObjectLibraryFolder => FontAwesomeIcon.Folder,
-                _ => FontAwesomeIcon.TimesCircle,
-            };
-            string id = $"{idPrefix}:location:{group?.Id.ToString() ?? "ungrouped"}";
-            string label = group is null ? "Ungrouped" : hierarchy.GetGroupPath(group);
-            ObjectLibraryEntry[] copies = location.ToArray();
-
-            if (copies.Length == 1)
-            {
-                opened |= EditorContextMenu.DrawItem(icon, label, id: id) && OpenLibraryEntry(copies[0]);
-            }
-            else
-            {
-                using EditorContextMenu.SubMenuScope menu = EditorContextMenu.BeginSubMenu(id, icon, label);
-                opened |= menu && DrawLibraryPresetChoices(id, copies);
-            }
-        }
-
-        return opened;
-    }
-
-    private bool DrawLibraryPresetChoices(string idPrefix, IReadOnlyList<ObjectLibraryEntry> entries)
-    {
-        Dictionary<string, int> totals = new(StringComparer.OrdinalIgnoreCase);
-        foreach (string name in entries.Select(static entry => entry.Name))
-        {
-            totals.TryGetValue(name, out int total);
-            totals[name] = total + 1;
-        }
-
-        Dictionary<string, int> positions = new(StringComparer.OrdinalIgnoreCase);
-        foreach (ObjectLibraryEntry entry in entries)
-        {
-            positions.TryGetValue(entry.Name, out int position);
-            positions[entry.Name] = ++position;
-            string label = totals[entry.Name] > 1
-                ? $"{entry.Name} #{position}"
-                : entry.Name;
-            if (EditorContextMenu.DrawItem(
-                    SceneItemPresentation.ResolveObjectKindIcon(entry.Preset.Kind),
-                    label,
-                    id: $"{idPrefix}:{entry.Id}"))
-            {
-                return OpenLibraryEntry(entry);
-            }
-        }
-
-        return false;
-    }
-
-    internal bool OpenLibraryEntry(ObjectLibraryEntry entry)
-    {
-        ObjectLibrarySnapshot library = _objectLibrary.Current;
-        ObjectLibraryEntry? currentEntry = ObjectLibraryQuery.FindEntry(library, entry.Id);
-        if (currentEntry is null || !_createActions.CanUseLibraryPreset(currentEntry.Preset))
-        {
-            return false;
-        }
-
-        _libraryFilter = string.Empty;
-        _libraryKindFilter = string.Empty;
-        ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(library);
-        Guid? groupId = hierarchy.GetEntryGroup(currentEntry)?.Id;
-        while (groupId is { } currentGroupId && hierarchy.TryGetGroup(currentGroupId, out ObjectLibraryGroup group))
-        {
-            SetLibraryGroupExpanded(currentGroupId, true);
-            groupId = group.ParentFolderId;
-        }
-
-        _draft.ApplyLibraryPreset(currentEntry.Preset);
-        _ = _browserSelection.LibrarySelection.TryReplaceSelection([currentEntry.Id]);
-        _browserSelection.Source = CreateBrowserSelection.CreateBrowserSource.Library;
-        return true;
     }
 }

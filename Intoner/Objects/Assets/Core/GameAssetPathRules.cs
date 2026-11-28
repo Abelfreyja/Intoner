@@ -1,51 +1,51 @@
+using System.Collections.Frozen;
+
 namespace Intoner.Objects.Assets;
 
 internal static class GameAssetPathRules
 {
-    private static readonly FileExtensionRule[] FileExtensionRules =
-    [
-        new(".mdl", GameAssetFileKind.Mdl),
-        new(".pcb", GameAssetFileKind.Pcb),
-        new(".sgb", GameAssetFileKind.Sgb),
-        new(".tmb", GameAssetFileKind.Tmb),
-        new(".sklb", GameAssetFileKind.Sklb),
-        new(".pap", GameAssetFileKind.Pap),
-        new(".mtrl", GameAssetFileKind.Mtrl),
-        new(".tex", GameAssetFileKind.Tex),
-        new(".shpk", GameAssetFileKind.Shpk),
-        new(".avfx", GameAssetFileKind.Avfx),
-        new(".atex", GameAssetFileKind.Atex),
-        new(".scd", GameAssetFileKind.Scd),
-        new(".eid", GameAssetFileKind.Eid),
-    ];
+    public const string IndoorHousingPrefix = "bgcommon/hou/indoor/";
+    public const string OutdoorHousingPrefix = "bgcommon/hou/outdoor/";
 
-    public static GameAssetFileKind ClassifyFilePath(string path)
+    private static readonly FrozenDictionary<string, GameAssetFileKind>.AlternateLookup<ReadOnlySpan<char>> FileKinds
+        = Enum.GetValues<GameAssetFileKind>().Where(static kind => kind != GameAssetFileKind.Unknown)
+            .ToFrozenDictionary(static kind => GetExtension(kind)!, StringComparer.OrdinalIgnoreCase)
+            .GetAlternateLookup<ReadOnlySpan<char>>();
+
+    public static bool IsBackgroundPath(ReadOnlySpan<char> path, StringComparison comparison = StringComparison.OrdinalIgnoreCase)
+        => path.StartsWith("bg/", comparison) || path.StartsWith("bgcommon/", comparison);
+
+    public static bool IsAsciiPathCharacter(char value)
+        => char.IsAsciiLetterOrDigit(value) || value is '_' or '-' or '/' or '\\' or ':' or '.';
+
+    public static GameAssetFileKind ClassifyNormalizedFilePath(ReadOnlySpan<char> path)
     {
-        string normalizedPath = NormalizeGamePath(path);
-        return ClassifyNormalizedFilePath(normalizedPath);
-    }
-
-    public static GameAssetFileKind ClassifyNormalizedFilePath(string normalizedPath)
-    {
-        if (normalizedPath.Length == 0)
-        {
-            return GameAssetFileKind.Unknown;
-        }
-
-        foreach (FileExtensionRule rule in FileExtensionRules)
-        {
-            if (normalizedPath.EndsWith(rule.Extension, StringComparison.OrdinalIgnoreCase))
-            {
-                return rule.Kind;
-            }
-        }
-
-        return GameAssetFileKind.Unknown;
+        int extension = path.LastIndexOf('.');
+        return extension >= 0 && FileKinds.TryGetValue(path[extension..], out GameAssetFileKind kind)
+            ? kind : GameAssetFileKind.Unknown;
     }
 
     public static bool IsFileKind(string path, GameAssetFileKind kind)
-        => kind != GameAssetFileKind.Unknown
-            && ClassifyFilePath(path) == kind;
+        => GetExtension(kind) is { } extension && path.AsSpan().TrimEnd().EndsWith(extension, StringComparison.OrdinalIgnoreCase);
+
+    private static string? GetExtension(GameAssetFileKind kind)
+        => kind switch
+        {
+            GameAssetFileKind.Mdl => ".mdl",
+            GameAssetFileKind.Pcb => ".pcb",
+            GameAssetFileKind.Sgb => ".sgb",
+            GameAssetFileKind.Tmb => ".tmb",
+            GameAssetFileKind.Sklb => ".sklb",
+            GameAssetFileKind.Pap => ".pap",
+            GameAssetFileKind.Mtrl => ".mtrl",
+            GameAssetFileKind.Tex => ".tex",
+            GameAssetFileKind.Shpk => ".shpk",
+            GameAssetFileKind.Avfx => ".avfx",
+            GameAssetFileKind.Atex => ".atex",
+            GameAssetFileKind.Scd => ".scd",
+            GameAssetFileKind.Eid => ".eid",
+            _ => null,
+        };
 
     public static string NormalizeGamePath(string path)
         => string.IsNullOrWhiteSpace(path)
@@ -57,6 +57,4 @@ internal static class GameAssetPathRules
         normalizedPath = NormalizeGamePath(path);
         return normalizedPath.Length > 0;
     }
-
-    private readonly record struct FileExtensionRule(string Extension, GameAssetFileKind Kind);
 }

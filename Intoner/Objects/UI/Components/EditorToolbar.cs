@@ -42,6 +42,13 @@ internal sealed partial class EditorToolbar
     private const int ToolbarBoundsButtonCount = 2;
     private const int ToolbarGizmoButtonCount = 5;
     private const int ToolbarHistoryButtonCount = 2;
+    private static readonly (string Id, ObjectKind Kind)[] ToolbarKindButtons =
+    [
+        ("##objectHeaderFurniture", ObjectKind.Furniture),
+        ("##objectHeaderLight", ObjectKind.Light),
+        ("##objectHeaderVfx", ObjectKind.Vfx),
+        ("##objectHeaderBgObject", ObjectKind.BgObject),
+    ];
     private static readonly IReadOnlyList<IntonerTooltipKeyHint> GizmoModeKeyHints =
     [
         new(KeyboardModifiers.Shift, "and click to toggle independently"),
@@ -181,21 +188,23 @@ internal sealed partial class EditorToolbar
 
     private void DrawToolbarKindGroup(IReadOnlyDictionary<ObjectKind, int> countsByKind, ref ToolbarSurfaceContext surface)
     {
-        DrawHeaderKindButton("##objectHeaderFurniture", FontAwesomeIcon.Home, "Furniture", countsByKind.GetValueOrDefault(ObjectKind.Furniture), DraftKind.Furniture, surface.Mode);
-        if (_housingModePolicy.GetState().IsHousingMode)
+        ObjectHousingModeState housing = _housingModePolicy.GetState();
+        bool first = true;
+        foreach ((string id, ObjectKind kind) in ToolbarKindButtons)
         {
-            return;
+            if (!housing.AllowsKind(kind))
+            {
+                continue;
+            }
+
+            if (!first)
+            {
+                surface.AdvanceItem();
+            }
+
+            DrawHeaderKindButton(id, kind, countsByKind.GetValueOrDefault(kind), surface.Mode);
+            first = false;
         }
-
-        surface.AdvanceItem();
-
-        DrawHeaderKindButton("##objectHeaderLight", FontAwesomeIcon.Sun, "Light", countsByKind.GetValueOrDefault(ObjectKind.Light), DraftKind.Light, surface.Mode);
-        surface.AdvanceItem();
-
-        DrawHeaderKindButton("##objectHeaderVfx", FontAwesomeIcon.Magic, "VFX", countsByKind.GetValueOrDefault(ObjectKind.Vfx), DraftKind.Vfx, surface.Mode);
-        surface.AdvanceItem();
-
-        DrawHeaderKindButton("##objectHeaderBgObject", FontAwesomeIcon.Cube, "BgObject", countsByKind.GetValueOrDefault(ObjectKind.BgObject), DraftKind.BgObject, surface.Mode);
     }
 
     private void DrawToolbarHistoryGroup(ref ToolbarSurfaceContext surface)
@@ -406,9 +415,19 @@ internal sealed partial class EditorToolbar
 
     private int ResolveToolbarRailColumnCount(float availableHeight)
     {
+        ObjectHousingModeState housing = _housingModePolicy.GetState();
+        int kindButtonCount = 0;
+        foreach ((string _, ObjectKind kind) in ToolbarKindButtons)
+        {
+            if (housing.AllowsKind(kind))
+            {
+                ++kindButtonCount;
+            }
+        }
+
         for (int columns = 1; columns < ToolbarRailMaxColumns; ++columns)
         {
-            if (ResolveToolbarRailRequiredHeight(columns) <= availableHeight)
+            if (ResolveToolbarRailRequiredHeight(columns, kindButtonCount) <= availableHeight)
             {
                 return columns;
             }
@@ -417,9 +436,8 @@ internal sealed partial class EditorToolbar
         return ToolbarRailMaxColumns;
     }
 
-    private float ResolveToolbarRailRequiredHeight(int columns)
+    private static float ResolveToolbarRailRequiredHeight(int columns, int kindButtonCount)
     {
-        int kindButtonCount = _housingModePolicy.GetState().IsHousingMode ? 1 : 4;
         int bodyRows = ResolveToolbarRailRowCount(kindButtonCount, columns)
                      + ResolveToolbarRailRowCount(ToolbarBoundsButtonCount, columns)
                      + ResolveToolbarRailRowCount(ToolbarGizmoButtonCount, columns);
@@ -641,8 +659,10 @@ internal sealed partial class EditorToolbar
             ClipPadding = 12f,
         };
 
-    private void DrawHeaderKindButton(string id, FontAwesomeIcon icon, string label, int count, DraftKind kind, ToolbarSurfaceMode mode)
+    private void DrawHeaderKindButton(string id, ObjectKind kind, int count, ToolbarSurfaceMode mode)
     {
+        FontAwesomeIcon icon = SceneItemPresentation.ResolveObjectKindIcon(kind);
+        string label = kind.GetDisplayName();
         var buttonEdge = ResolveToolbarButtonEdge(mode);
         var buttonSize = new Vector2(buttonEdge, buttonEdge);
         var selected = _browserSelection.Kind == kind;

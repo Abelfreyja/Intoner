@@ -14,7 +14,7 @@ internal sealed class PreviewMaterialResolver(
     PreviewTextureCache textureCache) : IDisposable
 {
     private readonly Lock _materialPathCacheLock = new();
-    private readonly Dictionary<string, string> _materialPathCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<GameMaterialRequest, string> _materialPathCache = [];
     private bool _disposed;
 
     [StructLayout(LayoutKind.Auto)]
@@ -27,14 +27,16 @@ internal sealed class PreviewMaterialResolver(
 
     public Resolution Resolve(
         ModelPreviewGeometryReader.PreviewGeometry geometry,
-        PreviewModelInfo model)
+        PreviewModelInfo model,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         IReadOnlyList<ModelPreviewGeometryReader.PreviewMaterial> materials = geometry.Materials;
         string modelPath = model.ModelPath;
         string? selectedMaterial = null;
         if (model.MaterialVariant is { } variant && variant > 0
             && (geometry.BgChangeMaterialIndex >= materials.Count
-                || !GameMaterialPathUtility.TryGetHousingMaterialPath(materials[geometry.BgChangeMaterialIndex].Name, variant, out selectedMaterial)))
+                || !HousingMaterialUtility.TryGetWallpaperMaterialPath(materials[geometry.BgChangeMaterialIndex].Name, variant, out selectedMaterial)))
         {
             return new Resolution([], []) { Error = $"Wallpaper material is unavailable for {modelPath}." };
         }
@@ -45,14 +47,15 @@ internal sealed class PreviewMaterialResolver(
 
         for (int index = 0; index < materials.Count; ++index)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string materialName = index == geometry.BgChangeMaterialIndex && selectedMaterial is not null
                 ? selectedMaterial : materials[index].Name;
 
-            if (GameMaterialPathUtility.TryNormalizeMaterialRequest(modelPath, materialName, out string normalizedModelPath, out string normalizedMaterialName))
+            if (GameMaterialRequest.Create(modelPath, materialName) is { } materialRequest)
             {
-                PreviewAssetState.MaterialRequest request = new(index, normalizedModelPath, normalizedMaterialName);
+                PreviewAssetState.MaterialRequest request = new(index, materialRequest);
 
-                if (TryResolveMaterial(request, parsedMaterials, out ModelPreviewGeometryReader.PreviewMaterial material))
+                if (TryResolveMaterial(request, parsedMaterials, cancellationToken, out ModelPreviewGeometryReader.PreviewMaterial material))
                 {
                     resolvedMaterials[index] = material;
                     continue;
@@ -69,15 +72,18 @@ internal sealed class PreviewMaterialResolver(
 
     public void RefreshMaterials(
         ModelPreviewGeometryReader.PreviewGeometry geometry,
-        List<PreviewAssetState.MaterialRequest> missingMaterials)
+        List<PreviewAssetState.MaterialRequest> missingMaterials,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         Dictionary<string, PenumbraMtrlFile> parsedMaterials = new(StringComparer.OrdinalIgnoreCase);
 
         for (int index = missingMaterials.Count - 1; index >= 0; --index)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             PreviewAssetState.MaterialRequest request = missingMaterials[index];
 
-            if (!TryResolveMaterial(request, parsedMaterials, out ModelPreviewGeometryReader.PreviewMaterial material))
+            if (!TryResolveMaterial(request, parsedMaterials, cancellationToken, out ModelPreviewGeometryReader.PreviewMaterial material))
             {
                 continue;
             }
@@ -90,12 +96,13 @@ internal sealed class PreviewMaterialResolver(
     private bool TryResolveMaterial(
         PreviewAssetState.MaterialRequest request,
         Dictionary<string, PenumbraMtrlFile> parsedMaterials,
+        CancellationToken cancellationToken,
         out ModelPreviewGeometryReader.PreviewMaterial material)
     {
         material = null!;
 
-        if (!TryResolveMaterialPath(request.ModelPath, request.Name, out string materialPath)
-         || !TryLoadMaterial(materialPath, parsedMaterials, out PenumbraMtrlFile parsedMaterial))
+        if (!TryResolveMaterialPath(request.Material, cancellationToken, out string materialPath)
+         || !TryLoadMaterial(materialPath, parsedMaterials, cancellationToken, out PenumbraMtrlFile parsedMaterial))
         {
             return false;
         }
@@ -104,7 +111,7 @@ internal sealed class PreviewMaterialResolver(
             ? texturePath
             : string.Empty;
         ModelPreviewGeometryReader.PreviewTexture? diffuseTexture = normalizedTexturePath.Length > 0
-            ? textureCache.GetOrLoad(normalizedTexturePath)
+            ? textureCache.GetOrLoad(normalizedTexturePath, cancellationToken)
             : null;
         material = new ModelPreviewGeometryReader.PreviewMaterial(
             materialPath,
@@ -116,25 +123,29 @@ internal sealed class PreviewMaterialResolver(
         return true;
     }
 
-    public void EnsureTextures(ModelPreviewGeometryReader.PreviewGeometry geometry)
+    public void EnsureTextures(ModelPreviewGeometryReader.PreviewGeometry geometry, CancellationToken cancellationToken)
     {
         foreach (ModelPreviewGeometryReader.PreviewMaterial material in geometry.Materials)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (material.DiffuseTexture is not null || string.IsNullOrWhiteSpace(material.DiffuseTexturePath))
             {
                 continue;
             }
 
-            material.DiffuseTexture = textureCache.GetOrLoad(material.DiffuseTexturePath);
+            material.DiffuseTexture = textureCache.GetOrLoad(material.DiffuseTexturePath, cancellationToken);
         }
     }
 
-    public long GetNextTextureRetryAtMs(ModelPreviewGeometryReader.PreviewGeometry geometry, long now)
+    public long GetNextTextureRetryAtMs(ModelPreviewGeometryReader.PreviewGeometry geometry, long now, CancellationToken cancellationToken)
     {
         long nextRetryAtMs = 0;
 
         foreach (ModelPreviewGeometryReader.PreviewMaterial material in geometry.Materials)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (material.DiffuseTexture is not null || string.IsNullOrWhiteSpace(material.DiffuseTexturePath))
             {
                 continue;
@@ -238,8 +249,11 @@ internal sealed class PreviewMaterialResolver(
     private bool TryLoadMaterial(
         string materialPath,
         Dictionary<string, PenumbraMtrlFile> parsedMaterials,
+        CancellationToken cancellationToken,
         out PenumbraMtrlFile material)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (parsedMaterials.TryGetValue(materialPath, out material!))
         {
             return true;
@@ -250,12 +264,15 @@ internal sealed class PreviewMaterialResolver(
         try
         {
             var gameFile = gameData.GetFile(materialPath);
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (gameFile is null)
             {
                 return false;
             }
 
             material = new PenumbraMtrlFile(gameFile.Data);
+            cancellationToken.ThrowIfCancellationRequested();
             parsedMaterials.Add(materialPath, material);
             return true;
         }
@@ -269,33 +286,40 @@ internal sealed class PreviewMaterialResolver(
         }
         catch (Exception ex)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             logger.LogDebug(ex, "Failed to load preview material {MaterialPath}", materialPath);
             return false;
         }
     }
 
-    private bool TryResolveMaterialPath(string modelPath, string materialName, out string materialPath)
+    private bool TryResolveMaterialPath(
+        GameMaterialRequest request,
+        CancellationToken cancellationToken,
+        out string materialPath)
     {
         materialPath = string.Empty;
 
-        string cacheKey = $"{modelPath}|{materialName}";
         lock (_materialPathCacheLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_materialPathCache.TryGetValue(cacheKey, out string? cachedPath))
+            if (_materialPathCache.TryGetValue(request, out string? cachedPath))
             {
                 materialPath = cachedPath;
                 return true;
             }
         }
 
-        if (GameMaterialPathUtility.TryResolveMaterialPath(gameData.FileExists, modelPath, materialName, out string resolvedMaterialPath))
+        cancellationToken.ThrowIfCancellationRequested();
+        (string resolvedMaterialPath, bool found) = request.Resolve(gameData.FileExists);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (found)
         {
             materialPath = resolvedMaterialPath;
             lock (_materialPathCacheLock)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                _materialPathCache[cacheKey] = resolvedMaterialPath;
+                _materialPathCache[request] = resolvedMaterialPath;
             }
 
             return true;

@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using System.Diagnostics.CodeAnalysis;
+using System.Collections.Immutable;
 
 namespace Intoner.Objects.Assets.Cache;
 
@@ -8,23 +9,20 @@ internal sealed class ObjectAssetCacheWriter : IDisposable
     private readonly ILogger<ObjectAssetCacheWriter> _logger;
     private readonly IObjectAssetCacheService _cacheService;
     private readonly Lock _stateLock;
-    private readonly Func<bool> _isDisposed;
     private readonly TryGetStateDelegate _tryGetState;
     private Task? _saveTask;
     private bool _saveQueued;
-    private int _disposeRequested;
+    private bool _disposed;
 
     public ObjectAssetCacheWriter(
         ILogger<ObjectAssetCacheWriter> logger,
         IObjectAssetCacheService cacheService,
         Lock stateLock,
-        Func<bool> isDisposed,
         TryGetStateDelegate tryGetState)
     {
         _logger = logger;
         _cacheService = cacheService;
         _stateLock = stateLock;
-        _isDisposed = isDisposed;
         _tryGetState = tryGetState;
     }
 
@@ -37,10 +35,7 @@ internal sealed class ObjectAssetCacheWriter : IDisposable
             return;
         }
 
-        bool writeSucceeded = SaveWork(saveWork, "failed to save rebuilt object asset cache immediately");
-        ApplySaveResult(saveWork, writeSucceeded);
-
-        if (writeSucceeded)
+        if (Publish(saveWork, "failed to save rebuilt object asset cache immediately"))
         {
             _logger.LogInformation(successMessage);
         }
@@ -48,38 +43,26 @@ internal sealed class ObjectAssetCacheWriter : IDisposable
 
     public void Schedule()
     {
-        if (Volatile.Read(ref _disposeRequested) != 0)
-        {
-            return;
-        }
-
         lock (_stateLock)
         {
-            _saveQueued = true;
-            if (_saveTask is { IsCompleted: false })
-            {
+            if (_disposed)
                 return;
-            }
 
-            _saveTask = Task.Run(SaveLoop);
+            _saveQueued = true;
+            if (_saveTask is not { IsCompleted: false })
+                _saveTask = Task.Run(SaveLoop);
         }
     }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposeRequested, 1) != 0)
-        {
-            return;
-        }
-
-        Flush();
-    }
-
-    private void Flush()
-    {
         Task? saveTask;
         lock (_stateLock)
         {
+            if (_disposed)
+                return;
+
+            _disposed = true;
             saveTask = _saveTask;
         }
 
@@ -96,33 +79,24 @@ internal sealed class ObjectAssetCacheWriter : IDisposable
         lock (_stateLock)
         {
             saveWork = TryCaptureSaveWorkLocked();
-            _saveQueued = false;
-            _saveTask = null;
         }
 
-        if (saveWork is null)
+        if (saveWork is not null)
         {
-            return;
-        }
-
-        bool writeSucceeded = SaveWork(saveWork, "failed to flush object asset cache");
-        lock (_stateLock)
-        {
-            ApplySaveResult(saveWork, writeSucceeded);
+            Publish(saveWork, "failed to flush object asset cache");
         }
     }
 
     private void SaveLoop()
     {
-        while (!_isDisposed())
+        while (true)
         {
             ObjectAssetCacheSaveWork? saveWork;
             lock (_stateLock)
             {
-                saveWork = TryCaptureSaveWorkLocked();
+                saveWork = _disposed ? null : TryCaptureSaveWorkLocked();
                 if (saveWork is null)
                 {
-                    _saveQueued = false;
                     _saveTask = null;
                     return;
                 }
@@ -130,46 +104,15 @@ internal sealed class ObjectAssetCacheWriter : IDisposable
                 _saveQueued = false;
             }
 
-            bool writeSucceeded = SaveWork(saveWork, "failed to save object asset cache");
-            bool restartAfterFailedSave;
-
+            bool saved = Publish(saveWork, "failed to save object asset cache");
             lock (_stateLock)
             {
-                ApplySaveResult(saveWork, writeSucceeded);
-                if (!writeSucceeded)
-                {
-                    restartAfterFailedSave = _saveQueued && !_isDisposed();
-                    _saveQueued = false;
-                    _saveTask = null;
-                }
-                else
-                {
-                    restartAfterFailedSave = false;
-                }
-
-                if (writeSucceeded
-                 && !_saveQueued
-                 && saveWork.State.DirtyCacheSections == ObjectAssetCacheSectionSet.None)
+                if (!_saveQueued && (!saved || saveWork.State.DirtyCacheSections == ObjectAssetCacheSectionSet.None))
                 {
                     _saveTask = null;
                     return;
                 }
             }
-
-            if (!writeSucceeded)
-            {
-                if (restartAfterFailedSave)
-                {
-                    Schedule();
-                }
-
-                return;
-            }
-        }
-
-        lock (_stateLock)
-        {
-            _saveTask = null;
         }
     }
 
@@ -185,17 +128,17 @@ internal sealed class ObjectAssetCacheWriter : IDisposable
             return null;
         }
 
-        ObjectAssetCacheSectionSet sectionsToSave = state.DirtyCacheSections;
-        long capturedRevision = state.CacheRevision;
-        ObjectAssetCacheSaveRequest request = ObjectAssetCacheSaveBuilder.Capture(state, sectionsToSave);
-        return new ObjectAssetCacheSaveWork(state, sectionsToSave, capturedRevision, request);
+        ObjectAssetCacheSnapshot snapshot = ObjectAssetCacheSnapshot.Capture(state, state.DirtyCacheSections);
+        state.DirtyCacheSections = ObjectAssetCacheSectionSet.None;
+        return new(state, snapshot);
     }
 
-    private bool SaveWork(ObjectAssetCacheSaveWork saveWork, string failureMessage)
+    private bool Publish(ObjectAssetCacheSaveWork work, string failureMessage)
     {
+        ImmutableDictionary<ObjectAssetCacheSectionKind, string>? hashes = null;
         try
         {
-            _cacheService.Save(saveWork.Request);
+            hashes = _cacheService.Save(work.Snapshot);
             return true;
         }
         catch (Exception ex)
@@ -203,21 +146,23 @@ internal sealed class ObjectAssetCacheWriter : IDisposable
             _logger.LogWarning(ex, failureMessage);
             return false;
         }
-    }
-
-    private static void ApplySaveResult(ObjectAssetCacheSaveWork saveWork, bool writeSucceeded)
-    {
-        if (writeSucceeded && saveWork.State.CacheRevision == saveWork.CapturedRevision)
+        finally
         {
-            saveWork.State.DirtyCacheSections &= ~saveWork.Sections;
+            lock (_stateLock)
+            {
+                if (hashes is null)
+                {
+                    work.State.DirtyCacheSections |= work.Snapshot.Sections;
+                }
+                else
+                {
+                    work.State.CacheSectionHashes = hashes;
+                }
+            }
         }
     }
 
-    private sealed record ObjectAssetCacheSaveWork(
-        CatalogAssetState State,
-        ObjectAssetCacheSectionSet Sections,
-        long CapturedRevision,
-        ObjectAssetCacheSaveRequest Request);
+    private sealed record ObjectAssetCacheSaveWork(CatalogAssetState State, ObjectAssetCacheSnapshot Snapshot);
 
     public delegate bool TryGetStateDelegate([NotNullWhen(true)] out CatalogAssetState? state);
 }

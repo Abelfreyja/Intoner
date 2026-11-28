@@ -31,13 +31,8 @@ internal sealed class ObjectCreationDraft
     }
 
     internal bool CanSelectKind(ObjectKind kind)
-        => kind switch
-        {
-            ObjectKind.BgObject => _browserSelection.IsKindAvailable(DraftKind.BgObject),
-            ObjectKind.Vfx => _browserSelection.IsKindAvailable(DraftKind.Vfx),
-            ObjectKind.Furniture => _browserSelection.IsKindAvailable(DraftKind.Furniture),
-            _ => false,
-        };
+        => (kind is ObjectKind.BgObject or ObjectKind.Vfx or ObjectKind.Furniture)
+            && _browserSelection.IsKindAvailable(kind);
 
     internal bool SelectAssetPath(ObjectKind kind, string path)
     {
@@ -49,11 +44,11 @@ internal sealed class ObjectCreationDraft
         switch (kind)
         {
             case ObjectKind.BgObject when path.Length == 0 || ObjectAssetPathRules.IsCatalogModelPath(path):
-                _browserSelection.SetDraftKind(DraftKind.BgObject);
-                BgObject.Model = _catalogInfo.ApplyBgObjectDefaults(BgObject.Model with { ModelPath = path, ColliderDefinition = null });
+                _browserSelection.SetDraftKind(kind);
+                BgObject.Model = _catalogInfo.ReplaceBgObjectPath(BgObject.Model, path);
                 return true;
             case ObjectKind.Vfx when path.Length == 0 || GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Avfx):
-                _browserSelection.SetDraftKind(DraftKind.Vfx);
+                _browserSelection.SetDraftKind(kind);
                 Vfx.Model = Vfx.Model with { VfxPath = path };
                 return true;
             default:
@@ -84,7 +79,7 @@ internal sealed class ObjectCreationDraft
 
     internal void SelectFurnitureCatalogEntry(ObjectCatalogFurnitureResult entry)
     {
-        _browserSelection.SetDraftKind(DraftKind.Furniture);
+        _browserSelection.SetDraftKind(ObjectKind.Furniture);
         Furniture.Model = Furniture.Model with
         {
             SharedGroupPath = entry.Entry.PlacementPath,
@@ -149,30 +144,37 @@ internal sealed class ObjectCreationDraft
         return true;
     }
 
+    internal void SelectLibraryEntry(ObjectLibrarySnapshot library, ObjectLibraryEntry entry)
+    {
+        ApplyLibraryPreset(entry.Preset);
+        _browserSelection.Library.Reveal(library, entry);
+        _browserSelection.Source = CreateBrowserSelection.CreateBrowserSource.Library;
+    }
+
     internal void ApplyLibraryPreset(ObjectLibraryPreset preset)
     {
         switch (preset.Model)
         {
             case BgObjectModel bgObject:
-                _browserSelection.ApplyPresetKind(DraftKind.BgObject);
+                _browserSelection.ApplyPresetKind(ObjectKind.BgObject);
                 BgObject.Model = _catalogInfo.ApplyBgObjectDefaults(bgObject);
                 BgObject.Visible = preset.Visible;
                 BgObject.Scale = preset.Scale;
                 break;
             case FurnitureModel furniture:
-                _browserSelection.ApplyPresetKind(DraftKind.Furniture);
+                _browserSelection.ApplyPresetKind(ObjectKind.Furniture);
                 Furniture.Model = furniture with { AttachmentParentId = null };
                 Furniture.Visible = preset.Visible;
                 Furniture.Scale = preset.Scale;
                 break;
             case VfxModel vfx:
-                _browserSelection.ApplyPresetKind(DraftKind.Vfx);
+                _browserSelection.ApplyPresetKind(ObjectKind.Vfx);
                 Vfx.Visible = preset.Visible;
                 Vfx.Scale = preset.Scale;
                 Vfx.Model = vfx;
                 break;
             case LightModel light:
-                _browserSelection.ApplyPresetKind(DraftKind.Light);
+                _browserSelection.ApplyPresetKind(ObjectKind.Light);
                 Light.Visible = preset.Visible;
                 Light.Model = light;
                 break;
@@ -211,29 +213,29 @@ internal sealed class ObjectCreationDraft
     internal bool HasCurrentCreateAsset()
         => _browserSelection.Kind switch
         {
-            DraftKind.BgObject => !string.IsNullOrWhiteSpace(BgObject.Model.ModelPath),
-            DraftKind.Furniture => !string.IsNullOrWhiteSpace(Furniture.Model.SharedGroupPath),
-            DraftKind.Vfx => !string.IsNullOrWhiteSpace(Vfx.Model.VfxPath),
-            DraftKind.Light => true,
+            ObjectKind.BgObject => !string.IsNullOrWhiteSpace(BgObject.Model.ModelPath),
+            ObjectKind.Furniture => !string.IsNullOrWhiteSpace(Furniture.Model.SharedGroupPath),
+            ObjectKind.Vfx => !string.IsNullOrWhiteSpace(Vfx.Model.VfxPath),
+            ObjectKind.Light => true,
             _ => false,
         };
 
     internal ObjectLibraryPreset CaptureCreatePreset()
         => _browserSelection.Kind switch
         {
-            DraftKind.BgObject => ObjectEditorCatalog.CreateLibraryPreset(
+            ObjectKind.BgObject => ObjectEditorCatalog.CreateLibraryPreset(
                 BgObject.Model,
                 BgObject.Visible,
                 BgObject.Scale),
-            DraftKind.Furniture => ObjectEditorCatalog.CreateLibraryPreset(
+            ObjectKind.Furniture => ObjectEditorCatalog.CreateLibraryPreset(
                 _catalogInfo.ResolvePlacementModel(Furniture.Model),
                 Furniture.Visible,
                 Furniture.Scale),
-            DraftKind.Vfx => ObjectEditorCatalog.CreateLibraryPreset(
+            ObjectKind.Vfx => ObjectEditorCatalog.CreateLibraryPreset(
                 _catalogInfo.ResolvePlacementModel(Vfx.Model),
                 Vfx.Visible,
                 Vfx.Scale),
-            DraftKind.Light => ObjectEditorCatalog.CreateLibraryPreset(Light.Model, Light.Visible),
+            ObjectKind.Light => ObjectEditorCatalog.CreateLibraryPreset(Light.Model, Light.Visible),
             _ => throw new InvalidOperationException($"unsupported draft kind {_browserSelection.Kind}"),
         };
 }

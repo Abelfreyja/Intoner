@@ -4,12 +4,12 @@ namespace Intoner.Objects.Catalog;
 
 internal static class ObjectCatalogLabelUtility
 {
-    public static string BuildPathLabel(string source, string path)
+    public static string BuildPathLabel(string path, string fallback = "")
     {
         var fileName = Path.GetFileNameWithoutExtension(path);
         var name = NormalizeLabel(fileName);
         return string.IsNullOrWhiteSpace(name)
-            ? source
+            ? fallback
             : name;
     }
 

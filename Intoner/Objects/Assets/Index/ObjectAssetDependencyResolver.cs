@@ -1,5 +1,4 @@
 using Intoner.Objects.Resources;
-using Lumina.Data.Files;
 using System.Collections.Immutable;
 
 namespace Intoner.Objects.Assets;
@@ -8,11 +7,14 @@ internal readonly record struct AssetDependencyPaths(IReadOnlyList<string> Paths
 {
     public static AssetDependencyPaths Empty { get; } = new([]);
     public static AssetDependencyPaths Incomplete { get; } = new([], false);
+
+    public AssetDependencyPaths WithReadStatus(bool complete)
+        => complete ? this : this with { IsComplete = false };
 }
 
-internal sealed class ObjectAssetDependencyResolver(IObjectAssetGameData gameData)
+internal sealed class ObjectAssetDependencyResolver(IObjectAssetFiles gameData)
 {
-    private readonly IObjectAssetGameData _gameData = gameData;
+    private readonly IObjectAssetFiles _gameData = gameData;
 
     public bool? HasSound(string rootPath, ObjectCollectionResolveData? collection, CancellationToken cancellationToken)
     {
@@ -73,18 +75,8 @@ internal sealed class ObjectAssetDependencyResolver(IObjectAssetGameData gameDat
             {
                 GameAssetFileKind.Mdl => CollectModelDependencies(normalizedRequestedPath, effectivePath, cancellationToken, materialVariants),
                 GameAssetFileKind.Sgb => SharedGroupAssetResolver.AnalyzeSharedGroupDependencies(_gameData, normalizedRequestedPath, effectivePath, cancellationToken),
-                GameAssetFileKind.Avfx => effectivePath.Kind switch
-                {
-                    ObjectResolvedPathKind.GamePath => VfxAssetAnalyzer.CollectAvfxDependencyPaths(_gameData, effectivePath.Path, cancellationToken),
-                    ObjectResolvedPathKind.LocalFile => VfxAssetAnalyzer.CollectLocalAvfxDependencyPaths(effectivePath.Path, cancellationToken),
-                    _ => AssetDependencyPaths.Incomplete,
-                },
-                GameAssetFileKind.Mtrl => effectivePath.Kind switch
-                {
-                    ObjectResolvedPathKind.GamePath => ObjectMaterialPathUtility.CollectMaterialDependencyPaths(_gameData, effectivePath.Path, cancellationToken),
-                    ObjectResolvedPathKind.LocalFile => ObjectMaterialPathUtility.CollectLocalMaterialDependencyPaths(effectivePath.Path, cancellationToken),
-                    _ => AssetDependencyPaths.Incomplete,
-                },
+                GameAssetFileKind.Avfx => VfxAssetAnalyzer.CollectAvfxDependencyPaths(_gameData, effectivePath, cancellationToken),
+                GameAssetFileKind.Mtrl => ObjectMaterialPathUtility.CollectMaterialDependencyPaths(_gameData, effectivePath, cancellationToken),
                 _ => AssetDependencyPaths.Empty,
             };
         }
@@ -92,6 +84,33 @@ internal sealed class ObjectAssetDependencyResolver(IObjectAssetGameData gameDat
         {
             cancellationToken.ThrowIfCancellationRequested();
             return AssetDependencyPaths.Incomplete;
+        }
+
+        return NormalizeDependencies(collected, cancellationToken);
+    }
+
+    public (AssetDependencyPaths Dependencies, string WallpaperModelPath) GetWallpaperDependencies(
+        string requestedPath, ObjectResolvedPath effectivePath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            (AssetDependencyPaths dependencies, string wallpaperModelPath) = SharedGroupAssetResolver.AnalyzeSharedGroupDependencies(
+                _gameData, requestedPath, effectivePath, includeWallpaperModel: true, cancellationToken);
+            return (NormalizeDependencies(dependencies, cancellationToken), wallpaperModelPath);
+        }
+        catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return (AssetDependencyPaths.Incomplete, string.Empty);
+        }
+    }
+
+    private static AssetDependencyPaths NormalizeDependencies(AssetDependencyPaths collected, CancellationToken cancellationToken)
+    {
+        if (collected.Paths.Count == 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return collected.IsComplete ? AssetDependencyPaths.Empty : AssetDependencyPaths.Incomplete;
         }
 
         HashSet<string> paths = new(StringComparer.OrdinalIgnoreCase);
@@ -109,29 +128,10 @@ internal sealed class ObjectAssetDependencyResolver(IObjectAssetGameData gameDat
         return new(paths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase).ToImmutableArray(), collected.IsComplete);
     }
 
-    public string GetWallpaperModelPath(string requestedPath, ObjectResolvedPath effectivePath, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        SgbFile? file = effectivePath.Kind switch
-        {
-            ObjectResolvedPathKind.LocalFile => _gameData.GetFileFromDisk<SgbFile>(effectivePath.Path, requestedPath),
-            ObjectResolvedPathKind.GamePath => _gameData.GetFile<SgbFile>(effectivePath.Path),
-            _ => null,
-        };
-        cancellationToken.ThrowIfCancellationRequested();
-        return file is not null ? HousingMaterialUtility.GetWallpaperModelPath(file) : string.Empty;
-    }
-
     private AssetDependencyPaths CollectModelDependencies(string requestedPath, ObjectResolvedPath effectivePath, CancellationToken cancellationToken, IReadOnlySet<ushort>? materialVariants)
     {
-        AssetDependencyPaths materials = effectivePath.Kind switch
-        {
-            ObjectResolvedPathKind.GamePath => ObjectMaterialPathUtility.CollectGameModelMaterialPaths(_gameData, effectivePath.Path, cancellationToken, materialVariants),
-            ObjectResolvedPathKind.LocalFile => ObjectMaterialPathUtility.CollectLocalModelMaterialPaths(_gameData, requestedPath, effectivePath.Path, cancellationToken, materialVariants),
-            _ => AssetDependencyPaths.Incomplete,
-        };
         string modelPath = effectivePath.Kind == ObjectResolvedPathKind.GamePath ? effectivePath.Path : requestedPath;
-        return new(GameAssetPathCollectionUtility.MergeGamePaths(materials.Paths, ObjectAssetPathRules.CollectBgModelAnimationResourcePaths(modelPath)),
-            materials.IsComplete);
+        AssetDependencyPaths materials = ObjectMaterialPathUtility.ReadModelMaterialPaths(_gameData, modelPath, effectivePath, cancellationToken, materialVariants);
+        return new([..materials.Paths, ..ObjectAssetPathRules.CollectBgModelAnimationResourcePaths(modelPath)], materials.IsComplete);
     }
 }

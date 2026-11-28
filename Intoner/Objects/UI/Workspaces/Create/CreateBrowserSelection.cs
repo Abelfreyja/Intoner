@@ -1,6 +1,5 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
-using Intoner.Objects.UI.Services;
 
 namespace Intoner.Objects.UI;
 
@@ -8,11 +7,11 @@ internal sealed class CreateBrowserSelection
 {
     private readonly IObjectHousingModePolicy _housingModePolicy;
 
-    public EditorSelectionService LibrarySelection { get; } = new();
+    public LibraryBrowserState Library { get; } = new();
 
     public CreateBrowserSource Source { get; set; }
 
-    public DraftKind Kind { get; private set; } = DraftKind.Furniture;
+    public ObjectKind Kind { get; private set; } = ObjectKind.Furniture;
 
     public CreateBrowserSelection(IObjectHousingModePolicy housingModePolicy)
     {
@@ -25,10 +24,10 @@ internal sealed class CreateBrowserSelection
         Library,
     }
 
-    public void ApplyPresetKind(DraftKind kind)
+    public void ApplyPresetKind(ObjectKind kind)
         => Kind = kind;
 
-    internal void SetDraftKind(DraftKind kind)
+    internal void SetDraftKind(ObjectKind kind)
     {
         if (Kind == kind)
         {
@@ -36,17 +35,17 @@ internal sealed class CreateBrowserSelection
         }
 
         Kind = kind;
-        _ = LibrarySelection.TryClear();
+        _ = Library.Selection.TryClear();
     }
 
-    internal bool IsKindAvailable(DraftKind kind)
-        => kind == DraftKind.Furniture || !_housingModePolicy.GetState().IsHousingMode;
+    internal bool IsKindAvailable(ObjectKind kind)
+        => _housingModePolicy.GetState().AllowsKind(kind);
 
     internal void NormalizeDraftKindForHousingMode()
     {
         if (!IsKindAvailable(Kind))
         {
-            SetDraftKind(DraftKind.Furniture);
+            SetDraftKind(ObjectKind.Furniture);
         }
     }
 }

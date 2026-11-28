@@ -1,8 +1,5 @@
-using Dalamud.Game;
 using Intoner.Objects.Models;
-using Intoner.Objects.Resources;
 using System.Numerics;
-using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Intoner.Objects.Assets.Cache;
@@ -11,25 +8,27 @@ internal static class ObjectAssetCacheSerializer
 {
     internal const int FormatVersion = 2;
     private static readonly StringComparer PathComparer = StringComparer.OrdinalIgnoreCase;
-    private static readonly Encoding CacheEncoding = new UTF8Encoding(false, true);
 
-    public static IReadOnlyDictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheSectionPayload> SerializeSections(ObjectAssetCacheSaveRequest request)
+    public static Dictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheSectionPayload> SerializeSections(
+        ObjectAssetCacheSnapshot snapshot, Dictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheSectionPayload>? sections = null)
     {
-        Dictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheSectionPayload> sections = [];
-        foreach (ObjectAssetCacheSectionDescriptor descriptor in request.Sections.EnumerateDescriptors())
+        using MemoryStream buffer = new();
+        sections ??= [];
+        foreach (ObjectAssetCacheSectionDescriptor descriptor in snapshot.Sections.EnumerateDescriptors())
         {
-            sections[descriptor.Kind] = descriptor.Kind switch
+            ObjectAssetCacheSectionPayload payload = descriptor.Kind switch
             {
-                ObjectAssetCacheSectionKind.StaticCollisionPaths => BuildStringListSection(
-                    ObjectAssetCacheSectionKind.StaticCollisionPaths,
-                    request.StaticCollisionPaths),
-                ObjectAssetCacheSectionKind.StaticBgObjects => BuildStaticBgObjectSection(request.StaticGameDataBgObjects),
-                ObjectAssetCacheSectionKind.StaticResolvedVfx => BuildStaticResolvedVfxSection(request.StaticResolvedVfxEntries),
-                ObjectAssetCacheSectionKind.BgModels => BuildBgModelSection(request.BgModels),
-                ObjectAssetCacheSectionKind.RuntimeVfx => BuildRuntimeVfxSection(request.RuntimeVfxAssets),
-                ObjectAssetCacheSectionKind.TimelineReferencedVfx => BuildTimelineReferencedVfxSection(request.TimelineReferencedVfxEntries),
+                ObjectAssetCacheSectionKind.StaticCollisionPaths => BuildStringListSection(buffer, snapshot.StaticCollisionPaths),
+                ObjectAssetCacheSectionKind.StaticBgObjects => BuildStaticBgObjectSection(buffer, snapshot.StaticGameDataBgObjects),
+                ObjectAssetCacheSectionKind.StaticResolvedVfx => BuildStaticResolvedVfxSection(buffer, snapshot.StaticResolvedVfxEntries),
+                ObjectAssetCacheSectionKind.BgModels => BuildBgModelSection(buffer, snapshot.BgModels),
+                ObjectAssetCacheSectionKind.RuntimeVfx => BuildRuntimeVfxSection(buffer, snapshot.RuntimeVfxAssets),
+                ObjectAssetCacheSectionKind.TimelineReferencedVfx => BuildTimelineReferencedVfxSection(buffer, snapshot.TimelineReferencedVfxEntries),
                 _ => throw new InvalidOperationException($"unsupported cache section kind {descriptor.Kind}"),
             };
+            sections[descriptor.Kind] = snapshot.AwaitingNativePaths.Contains(descriptor.Kind)
+                ? payload with { AwaitingNativePaths = true }
+                : payload;
         }
 
         return sections;
@@ -38,8 +37,9 @@ internal static class ObjectAssetCacheSerializer
     public static ObjectAssetCacheSerializedData BuildSerializedData(
         IReadOnlyDictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheSectionPayload> sections)
     {
-        using MemoryStream stream = new();
-        List<SerializedSection> serializedSections = new(sections.Count);
+        ReadOnlyMemory<byte>[] chunks = new ReadOnlyMemory<byte>[sections.Count];
+        long payloadOffset = 0;
+        List<ObjectAssetCacheManifestSection> serializedSections = new(sections.Count);
         foreach (ObjectAssetCacheSectionDescriptor descriptor in ObjectAssetCacheSectionSetExtensions.EnumerateDescriptors())
         {
             if (!sections.TryGetValue(descriptor.Kind, out ObjectAssetCacheSectionPayload? section))
@@ -47,147 +47,46 @@ internal static class ObjectAssetCacheSerializer
                 continue;
             }
 
-            long payloadOffset = stream.Position;
-            stream.Write(section.Payload.Span);
+            chunks[serializedSections.Count] = section.Payload;
 
-            serializedSections.Add(new SerializedSection(
-                section.Kind,
+            serializedSections.Add(new ObjectAssetCacheManifestSection(
+                descriptor.ManifestName,
                 section.Count,
                 payloadOffset,
                 section.Payload.Length,
-                ObjectAssetHashUtility.ComputeSha256Hex(section.Payload.Span)));
+                ObjectAssetHashUtility.ComputeSha256Hex(section.Payload.Span)) { AwaitingNativePaths = section.AwaitingNativePaths });
+            payloadOffset += section.Payload.Length;
         }
 
-        byte[] payload = stream.ToArray();
-        return new ObjectAssetCacheSerializedData(
-            payload,
-            payload.LongLength,
-            serializedSections.ToArray());
+        return new ObjectAssetCacheSerializedData(chunks, serializedSections, payloadOffset);
     }
 
-    public static ObjectAssetCacheManifest BuildManifest(
-        string? gameVersion,
-        string? sqpackIndexFingerprint,
-        ClientLanguage language,
-        ObjectAssetCacheSerializedData serializedData,
-        string cacheFileName)
-        => new(
-            ObjectAssetCacheService.SchemaVersion,
-            FormatVersion,
-            cacheFileName,
-            string.IsNullOrWhiteSpace(gameVersion) ? null : gameVersion,
-            string.IsNullOrWhiteSpace(sqpackIndexFingerprint) ? null : sqpackIndexFingerprint,
-            language,
-            DateTime.UtcNow,
-            serializedData.PayloadLength,
-            serializedData.Sections
-                .Select(static section => new ObjectAssetCacheManifestSection(
-                    section.Kind.ToManifestName(),
-                    section.Count,
-                    section.Offset,
-                    section.Length,
-                    section.Hash))
-                .ToArray());
-
-    public static ObjectAssetCacheSnapshot Deserialize(
-        ObjectAssetCacheManifest manifest,
-        IReadOnlyDictionary<ObjectAssetCacheSectionKind, ReadOnlyMemory<byte>> sectionPayloads)
-        => Deserialize(manifest, sectionPayloads, out _);
-
-    public static ObjectAssetCacheSnapshot Deserialize(
-        ObjectAssetCacheManifest manifest,
-        IReadOnlyDictionary<ObjectAssetCacheSectionKind, ReadOnlyMemory<byte>> sectionPayloads,
-        out ObjectAssetCacheSectionSet loadedSections)
+    private static ObjectAssetCacheSectionPayload BuildStringListSection(MemoryStream buffer, IReadOnlyList<string> values)
     {
-        if (!manifest.TryBuildSectionMap(out IReadOnlyDictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheManifestSection>? manifestSections, out string? error))
-        {
-            throw new InvalidDataException(error);
-        }
-
-        ObjectAssetCacheSectionSet loaded = ObjectAssetCacheSectionSet.None;
-        ObjectAssetCacheSnapshot snapshot = new(
-            manifest.GameVersion,
-            Read<string>(ObjectAssetCacheSectionKind.StaticCollisionPaths),
-            Read<BgObjectAsset>(ObjectAssetCacheSectionKind.StaticBgObjects),
-            Read<ResolvedVfxPath>(ObjectAssetCacheSectionKind.StaticResolvedVfx),
-            Read<ObjectAssetCacheBgModel>(ObjectAssetCacheSectionKind.BgModels),
-            Read<ObjectAssetCacheRuntimeVfx>(ObjectAssetCacheSectionKind.RuntimeVfx),
-            Read<ObjectAssetCacheTimelineReferencedVfxEntry>(ObjectAssetCacheSectionKind.TimelineReferencedVfx));
-        loadedSections = loaded;
-        return snapshot;
-
-        T[] Read<T>(ObjectAssetCacheSectionKind kind)
-        {
-            if (!sectionPayloads.TryGetValue(kind, out ReadOnlyMemory<byte> payload)
-             || !manifestSections.TryGetValue(kind, out ObjectAssetCacheManifestSection? section))
-            {
-                return [];
-            }
-
-            try
-            {
-                T[] items = (T[])ReadSectionPayload(kind, section.Count, payload, capture: true);
-                loaded |= kind.ToSectionSet();
-                return items;
-            }
-            catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or FormatException or DecoderFallbackException)
-            {
-                return [];
-            }
-        }
-    }
-
-    public static bool TryValidateSectionPayload(ObjectAssetCacheSectionKind kind, int expectedCount, ReadOnlyMemory<byte> payload)
-    {
-        try
-        {
-            _ = ReadSectionPayload(kind, expectedCount, payload, capture: false);
-            return true;
-        }
-        catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or FormatException or DecoderFallbackException)
-        {
-            return false;
-        }
-    }
-
-    private static object ReadSectionPayload(ObjectAssetCacheSectionKind kind, int expectedCount, ReadOnlyMemory<byte> payload, bool capture)
-        => kind switch
-        {
-            ObjectAssetCacheSectionKind.StaticCollisionPaths => ReadStringListSection(payload, expectedCount, capture),
-            ObjectAssetCacheSectionKind.StaticBgObjects => ReadStaticBgObjectSection(payload, expectedCount, capture),
-            ObjectAssetCacheSectionKind.StaticResolvedVfx => ReadStaticResolvedVfxSection(payload, expectedCount, capture),
-            ObjectAssetCacheSectionKind.BgModels => ReadBgModelSection(payload, expectedCount, capture),
-            ObjectAssetCacheSectionKind.RuntimeVfx => ReadRuntimeVfxSection(payload, expectedCount, capture),
-            ObjectAssetCacheSectionKind.TimelineReferencedVfx => ReadTimelineReferencedVfxSection(payload, expectedCount, capture),
-            _ => throw new InvalidDataException($"unsupported cache section kind {kind}"),
-        };
-
-    private static ObjectAssetCacheSectionPayload BuildStringListSection(ObjectAssetCacheSectionKind kind, IReadOnlyList<string> values)
-    {
-        string[] orderedValues = NormalizeStringList(values);
-        StringTable stringTable = StringTable.Create(orderedValues);
-
-        return WriteSection(kind, orderedValues, stringTable, static (writer, table, value) =>
+        IReadOnlyList<string> orderedValues = NormalizeStringList(values);
+        return WriteSection(buffer, orderedValues, static (table, value) => table.Add(value), static (writer, table, value) =>
         {
             writer.Write7BitEncodedInt(table.GetId(value));
         });
     }
 
-    private static ObjectAssetCacheSectionPayload BuildStaticBgObjectSection(IReadOnlyList<BgObjectAsset> bgObjects)
+    private static ObjectAssetCacheSectionPayload BuildStaticBgObjectSection(MemoryStream buffer, IReadOnlyList<BgObjectAsset> bgObjects)
     {
-        List<BgObjectAsset> orderedObjects = bgObjects
-            .OrderBy(static asset => asset.ModelPath, PathComparer)
-            .ToList();
-        StringTable stringTable = StringTable.Create(
-            orderedObjects.Select(static asset => asset.ModelPath)
-                .Concat(orderedObjects.Select(static asset => asset.Source))
-                .Concat(orderedObjects.Select(static asset => asset.SourcePath))
-                .Concat(orderedObjects.SelectMany(static asset => asset.TerritoryNames))
-                .Concat(orderedObjects.SelectMany(static asset => asset.SearchTerms))
-                .Concat(orderedObjects.SelectMany(static asset => asset.ColliderDefinitions.Select(static p => p.SourcePath)))
-                .Concat(orderedObjects.SelectMany(static asset => asset.ColliderDefinitions.Select(static p => p.PcbPath))));
-
-        return WriteSection(ObjectAssetCacheSectionKind.StaticBgObjects, orderedObjects, stringTable, static (writer, table, bgObject) =>
+        IReadOnlyList<BgObjectAsset> orderedObjects = OrderByPath(bgObjects, static asset => asset.ModelPath);
+        return WriteSection(buffer, orderedObjects, static (table, asset) =>
+        {
+            table.Add(asset.ModelPath);
+            table.Add(asset.Source);
+            table.Add(asset.SourcePath);
+            table.AddRange(asset.TerritoryNames);
+            table.AddRange(asset.SearchTerms);
+            for (int i = 0; i < asset.ColliderDefinitions.Count; ++i)
+            {
+                BgColliderDefinition definition = asset.ColliderDefinitions[i];
+                table.Add(definition.SourcePath);
+                table.Add(definition.PcbPath);
+            }
+        }, static (writer, table, bgObject) =>
         {
             writer.Write7BitEncodedInt(table.GetId(bgObject.ModelPath));
             writer.Write7BitEncodedInt(table.GetId(bgObject.Source));
@@ -198,8 +97,9 @@ internal static class ObjectAssetCacheSerializer
             WriteStringList(writer, table, bgObject.SearchTerms);
             writer.Write(bgObject.ColliderDefinitionsComplete);
             writer.Write7BitEncodedInt(bgObject.ColliderDefinitions.Count);
-            foreach (BgColliderDefinition definition in bgObject.ColliderDefinitions)
+            for (int i = 0; i < bgObject.ColliderDefinitions.Count; ++i)
             {
+                BgColliderDefinition definition = bgObject.ColliderDefinitions[i];
                 writer.Write7BitEncodedInt(table.GetId(definition.SourcePath));
                 writer.Write((byte)definition.Kind);
                 writer.Write7BitEncodedInt(table.GetId(definition.PcbPath));
@@ -220,16 +120,15 @@ internal static class ObjectAssetCacheSerializer
         });
     }
 
-    private static ObjectAssetCacheSectionPayload BuildStaticResolvedVfxSection(IReadOnlyList<ResolvedVfxPath> entries)
+    private static ObjectAssetCacheSectionPayload BuildStaticResolvedVfxSection(MemoryStream buffer, IReadOnlyList<ResolvedVfxPath> entries)
     {
-        List<ResolvedVfxPath> orderedEntries = entries
-            .OrderBy(static asset => asset.Path, PathComparer)
-            .ToList();
-        StringTable stringTable = StringTable.Create(
-            orderedEntries.Select(static asset => asset.Path)
-                .Concat(orderedEntries.SelectMany(static asset => asset.SearchTerms)));
-
-        return WriteSection(ObjectAssetCacheSectionKind.StaticResolvedVfx, orderedEntries, stringTable, static (writer, table, entry) =>
+        IReadOnlyList<ResolvedVfxPath> orderedEntries = OrderByPath(entries, static asset => asset.Path);
+        return WriteSection(buffer, orderedEntries, static (table, asset) =>
+        {
+            table.Add(asset.Path);
+            table.AddRange(asset.SearchTerms);
+            table.AddRange(asset.ActionNames);
+        }, static (writer, table, entry) =>
         {
             writer.Write7BitEncodedInt(table.GetId(entry.Path));
             writer.Write((ushort)entry.Family);
@@ -237,23 +136,22 @@ internal static class ObjectAssetCacheSerializer
             writer.Write((ushort)entry.Sources);
             writer.Write((byte)entry.Contracts);
             WriteStringList(writer, table, entry.SearchTerms);
+            WriteStringList(writer, table, entry.ActionNames);
             WriteVfxAnalysis(writer, entry.Analysis);
             writer.Write((byte)entry.TimelineContext);
         });
     }
 
-    private static ObjectAssetCacheSectionPayload BuildBgModelSection(IReadOnlyList<ObjectAssetCacheBgModel> bgModels)
+    private static ObjectAssetCacheSectionPayload BuildBgModelSection(MemoryStream buffer, IReadOnlyList<ObjectAssetCacheBgModel> bgModels)
     {
-        List<ObjectAssetCacheBgModel> orderedModels = bgModels
-            .OrderBy(static model => model.Path, PathComparer)
-            .ToList();
-        StringTable stringTable = StringTable.Create(
-            orderedModels.Select(static model => model.Path)
-                .Concat(orderedModels.SelectMany(static model => model.Sources))
-                .Concat(orderedModels.SelectMany(static model => model.TerritoryNames))
-                .Concat(orderedModels.SelectMany(static model => model.SearchTerms)));
-
-        return WriteSection(ObjectAssetCacheSectionKind.BgModels, orderedModels, stringTable, static (writer, table, bgModel) =>
+        IReadOnlyList<ObjectAssetCacheBgModel> orderedModels = OrderByPath(bgModels, static model => model.Path);
+        return WriteSection(buffer, orderedModels, static (table, model) =>
+        {
+            table.Add(model.Path);
+            table.AddRange(model.Sources);
+            table.AddRange(model.TerritoryNames);
+            table.AddRange(model.SearchTerms);
+        }, static (writer, table, bgModel) =>
         {
             writer.Write7BitEncodedInt(table.GetId(bgModel.Path));
             WriteStringList(writer, table, bgModel.Sources);
@@ -263,14 +161,10 @@ internal static class ObjectAssetCacheSerializer
         });
     }
 
-    private static ObjectAssetCacheSectionPayload BuildRuntimeVfxSection(IReadOnlyList<ObjectAssetCacheRuntimeVfx> assets)
+    private static ObjectAssetCacheSectionPayload BuildRuntimeVfxSection(MemoryStream buffer, IReadOnlyList<ObjectAssetCacheRuntimeVfx> assets)
     {
-        List<ObjectAssetCacheRuntimeVfx> orderedAssets = assets
-            .OrderBy(static asset => asset.Path, PathComparer)
-            .ToList();
-        StringTable stringTable = StringTable.Create(orderedAssets.Select(static asset => asset.Path));
-
-        return WriteSection(ObjectAssetCacheSectionKind.RuntimeVfx, orderedAssets, stringTable, static (writer, table, vfxAsset) =>
+        IReadOnlyList<ObjectAssetCacheRuntimeVfx> orderedAssets = OrderByPath(assets, static asset => asset.Path);
+        return WriteSection(buffer, orderedAssets, static (table, asset) => table.Add(asset.Path), static (writer, table, vfxAsset) =>
         {
             writer.Write7BitEncodedInt(table.GetId(vfxAsset.Path));
             writer.Write((uint)vfxAsset.Evidence);
@@ -278,14 +172,10 @@ internal static class ObjectAssetCacheSerializer
         });
     }
 
-    private static ObjectAssetCacheSectionPayload BuildTimelineReferencedVfxSection(IReadOnlyList<ObjectAssetCacheTimelineReferencedVfxEntry> entries)
+    private static ObjectAssetCacheSectionPayload BuildTimelineReferencedVfxSection(MemoryStream buffer, IReadOnlyList<ObjectAssetCacheTimelineReferencedVfxEntry> entries)
     {
-        List<ObjectAssetCacheTimelineReferencedVfxEntry> orderedEntries = entries
-            .OrderBy(static asset => asset.Path, PathComparer)
-            .ToList();
-        StringTable stringTable = StringTable.Create(orderedEntries.Select(static asset => asset.Path));
-
-        return WriteSection(ObjectAssetCacheSectionKind.TimelineReferencedVfx, orderedEntries, stringTable, static (writer, table, entry) =>
+        IReadOnlyList<ObjectAssetCacheTimelineReferencedVfxEntry> orderedEntries = OrderByPath(entries, static asset => asset.Path);
+        return WriteSection(buffer, orderedEntries, static (table, entry) => table.Add(entry.Path), static (writer, table, entry) =>
         {
             writer.Write7BitEncodedInt(table.GetId(entry.Path));
             writer.Write((uint)entry.Evidence);
@@ -293,162 +183,52 @@ internal static class ObjectAssetCacheSerializer
         });
     }
 
+    private static IReadOnlyList<T> OrderByPath<T>(IReadOnlyList<T> items, Func<T, string> getPath)
+    {
+        if (items.Count < 2)
+        {
+            return items;
+        }
+
+        string previous = getPath(items[0]);
+        for (int i = 1; i < items.Count; ++i)
+        {
+            string path = getPath(items[i]);
+
+            if (PathComparer.Compare(previous, path) > 0)
+            {
+                return items.OrderBy(getPath, PathComparer).ToArray();
+            }
+
+            previous = path;
+        }
+
+        return items;
+    }
+
     private static ObjectAssetCacheSectionPayload WriteSection<T>(
-        ObjectAssetCacheSectionKind kind,
+        MemoryStream buffer,
         IReadOnlyList<T> items,
-        StringTable stringTable,
+        Action<StringTable, T> collectStrings,
         Action<BinaryWriter, StringTable, T> writeItem)
     {
-        using MemoryStream stream = new();
-        using BinaryWriter writer = new(stream, Encoding.UTF8, leaveOpen: true);
+        StringTable stringTable = new(items.Count);
+        for (int i = 0; i < items.Count; ++i)
+        {
+            collectStrings(stringTable, items[i]);
+        }
+
+        buffer.SetLength(0);
+        using BinaryWriter writer = new(buffer, Encoding.UTF8, leaveOpen: true);
         stringTable.Write(writer);
         writer.Write7BitEncodedInt(items.Count);
-        foreach (T item in items)
+        for (int i = 0; i < items.Count; ++i)
         {
-            writeItem(writer, stringTable, item);
+            writeItem(writer, stringTable, items[i]);
         }
 
         writer.Flush();
-        return new ObjectAssetCacheSectionPayload(kind, items.Count, stream.ToArray());
-    }
-
-    private static string[] ReadStringListSection(ReadOnlyMemory<byte> payload, int expectedCount, bool capture)
-    {
-        using MemoryStream stream = CreateReadOnlyStream(payload);
-        using BinaryReader reader = new(stream, CacheEncoding, leaveOpen: true);
-        string[] stringTable = ReadStringTable(reader);
-        string[] values = ReadStringList(reader, stringTable, capture, expectedCount);
-        EnsureSectionComplete(reader);
-        return values;
-    }
-
-    private static BgObjectAsset[] ReadStaticBgObjectSection(ReadOnlyMemory<byte> payload, int expectedCount, bool capture)
-    {
-        HashSet<string> paths = new(PathComparer);
-        return ReadSectionItems(
-            payload, expectedCount, minimumItemBytes: 10, capture,
-            (reader, stringTable, captureItem) =>
-            {
-                string modelPath = ReadUniqueTablePath(reader, stringTable, paths);
-                string source = ReadTableString(reader, stringTable);
-                uint rowId = reader.ReadUInt32();
-                string sourcePath = ReadTableString(reader, stringTable);
-                uint[] territoryIds = ReadUInt32List(reader, captureItem);
-                string[] territoryNames = ReadStringList(reader, stringTable, captureItem);
-                string[] searchTerms = ReadStringList(reader, stringTable, captureItem);
-                bool definitionsComplete = ReadFlag(reader);
-                int definitionCount = ReadCount(reader, minimumItemBytes: 20);
-                List<BgColliderDefinition> definitions = captureItem ? new(definitionCount) : [];
-                for (int index = 0; index < definitionCount; index++)
-                {
-                    string definitionSource = ReadTableString(reader, stringTable);
-                    BgCollisionKind kind = (BgCollisionKind)reader.ReadByte();
-                    string pcbPath = ReadTableString(reader, stringTable);
-                    ulong materialId = reader.ReadUInt64();
-                    ulong materialMask = reader.ReadUInt64();
-                    BgAnalyticShape? shape = ReadFlag(reader) ? new(
-                        ReadVector3(reader), ReadVector3(reader), ReadVector3(reader),
-                        ReadVector3(reader), ReadVector3(reader), reader.ReadUInt32(), reader.ReadUInt32()) : null;
-                    BgColliderDefinition definition = new(modelPath, definitionSource, kind, pcbPath, materialId, materialMask, shape);
-
-                    if (!BgColliderDefinitionUtility.IsValid(definition, modelPath))
-                    {
-                        throw new InvalidDataException("invalid cached BG collider");
-                    }
-
-                    if (captureItem)
-                    {
-                        definitions.Add(definition);
-                    }
-                }
-
-                return captureItem ? new BgObjectAsset(modelPath, source, rowId, sourcePath, territoryIds, territoryNames, searchTerms)
-                {
-                    ColliderDefinitions = definitions,
-                    ColliderDefinitionsComplete = definitionsComplete,
-                } : null!;
-            });
-    }
-
-    private static ResolvedVfxPath[] ReadStaticResolvedVfxSection(ReadOnlyMemory<byte> payload, int expectedCount, bool capture)
-    {
-        HashSet<string> paths = new(PathComparer);
-        return ReadSectionItems(
-            payload, expectedCount, minimumItemBytes: 13, capture,
-            (reader, stringTable, captureItem) =>
-            {
-                string path = ReadUniqueTablePath(reader, stringTable, paths);
-                KnownVfxFamily family = (KnownVfxFamily)reader.ReadUInt16();
-                RuntimeVfxEvidence evidence = (RuntimeVfxEvidence)reader.ReadUInt32();
-                AssetPathSource sources = (AssetPathSource)reader.ReadUInt16();
-                AssetPathContract contracts = (AssetPathContract)reader.ReadByte();
-                string[] searchTerms = ReadStringList(reader, stringTable, captureItem);
-                VfxAnalysis? analysis = ReadVfxAnalysis(reader, captureItem);
-                VfxTimelineContext context = (VfxTimelineContext)reader.ReadByte();
-                return captureItem ? new ResolvedVfxPath(path, family, evidence, sources, contracts, searchTerms, analysis, context) : null!;
-            });
-    }
-
-    private static ObjectAssetCacheBgModel[] ReadBgModelSection(ReadOnlyMemory<byte> payload, int expectedCount, bool capture)
-        => ReadSectionItems(
-            payload, expectedCount, minimumItemBytes: 5, capture,
-            static (reader, stringTable, captureItem) =>
-            {
-                string path = ReadTableString(reader, stringTable);
-                string[] sources = ReadStringList(reader, stringTable, captureItem);
-                uint[] territoryIds = ReadUInt32List(reader, captureItem);
-                string[] territoryNames = ReadStringList(reader, stringTable, captureItem);
-                string[] searchTerms = ReadStringList(reader, stringTable, captureItem);
-                return captureItem ? new ObjectAssetCacheBgModel(path, sources, territoryIds, territoryNames, searchTerms) : null!;
-            });
-
-    private static ObjectAssetCacheRuntimeVfx[] ReadRuntimeVfxSection(ReadOnlyMemory<byte> payload, int expectedCount, bool capture)
-        => ReadSectionItems(
-            payload, expectedCount, minimumItemBytes: 6, capture,
-            static (reader, stringTable, captureItem) =>
-            {
-                string path = ReadTableString(reader, stringTable);
-                RuntimeVfxEvidence evidence = (RuntimeVfxEvidence)reader.ReadUInt32();
-                VfxAnalysis? analysis = ReadVfxAnalysis(reader, captureItem);
-                return captureItem ? new ObjectAssetCacheRuntimeVfx(path, evidence, analysis) : null!;
-            });
-
-    private static ObjectAssetCacheTimelineReferencedVfxEntry[] ReadTimelineReferencedVfxSection(ReadOnlyMemory<byte> payload, int expectedCount, bool capture)
-        => ReadSectionItems(
-            payload, expectedCount, minimumItemBytes: 6, capture,
-            static (reader, stringTable, captureItem) =>
-            {
-                string path = ReadTableString(reader, stringTable);
-                RuntimeVfxEvidence evidence = (RuntimeVfxEvidence)reader.ReadUInt32();
-                VfxTimelineContext context = (VfxTimelineContext)reader.ReadByte();
-                return captureItem ? new ObjectAssetCacheTimelineReferencedVfxEntry(path, evidence, context) : null!;
-            });
-
-    private static T[] ReadSectionItems<T>(
-        ReadOnlyMemory<byte> payload,
-        int expectedCount,
-        int minimumItemBytes,
-        bool capture,
-        Func<BinaryReader, string[], bool, T> readItem)
-    {
-        using MemoryStream stream = CreateReadOnlyStream(payload);
-        using BinaryReader reader = new(stream, CacheEncoding, leaveOpen: true);
-        string[] stringTable = ReadStringTable(reader);
-        int count = ReadCount(reader, minimumItemBytes);
-        ValidateItemCount(count, expectedCount);
-        T[] items = capture ? new T[count] : [];
-        for (int i = 0; i < count; i++)
-        {
-            T item = readItem(reader, stringTable, capture);
-
-            if (capture)
-            {
-                items[i] = item;
-            }
-        }
-
-        EnsureSectionComplete(reader);
-        return items;
+        return new ObjectAssetCacheSectionPayload(items.Count, buffer.ToArray());
     }
 
     private static void WriteVector3(BinaryWriter writer, Vector3 value)
@@ -458,126 +238,23 @@ internal static class ObjectAssetCacheSerializer
         writer.Write(value.Z);
     }
 
-    private static Vector3 ReadVector3(BinaryReader reader)
-        => new(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
-
-    private static bool ReadFlag(BinaryReader reader)
-        => reader.ReadByte() switch
-        {
-            0 => false,
-            1 => true,
-            _ => throw new InvalidDataException("invalid cache boolean"),
-        };
-
     private static void WriteStringList(BinaryWriter writer, StringTable stringTable, IReadOnlyList<string> values)
     {
-        string[] orderedValues = NormalizeStringList(values);
-        writer.Write7BitEncodedInt(orderedValues.Length);
-        foreach (string value in orderedValues)
+        IReadOnlyList<string> orderedValues = NormalizeStringList(values);
+        writer.Write7BitEncodedInt(orderedValues.Count);
+        for (int i = 0; i < orderedValues.Count; ++i)
         {
-            writer.Write7BitEncodedInt(stringTable.GetId(value));
+            writer.Write7BitEncodedInt(stringTable.GetId(orderedValues[i]));
         }
     }
 
     private static void WriteUInt32List(BinaryWriter writer, IReadOnlyList<uint> values)
     {
-        uint[] orderedValues = NormalizeUInt32List(values);
-        writer.Write7BitEncodedInt(orderedValues.Length);
-        foreach (uint value in orderedValues)
+        IReadOnlyList<uint> orderedValues = NormalizeUInt32List(values);
+        writer.Write7BitEncodedInt(orderedValues.Count);
+        for (int i = 0; i < orderedValues.Count; ++i)
         {
-            writer.Write(value);
-        }
-    }
-
-    private static string[] ReadStringList(BinaryReader reader, string[] stringTable, bool capture, int? expectedCount = null)
-    {
-        int count = ReadCount(reader, minimumItemBytes: 1);
-
-        if (expectedCount is { } expected)
-        {
-            ValidateItemCount(count, expected);
-        }
-
-        string[] values = capture ? new string[count] : [];
-        for (int i = 0; i < count; i++)
-        {
-            string value = ReadTableString(reader, stringTable);
-
-            if (capture)
-            {
-                values[i] = value;
-            }
-        }
-
-        return values;
-    }
-
-    private static string ReadTableString(BinaryReader reader, string[] stringTable)
-    {
-        int id = reader.Read7BitEncodedInt();
-
-        if ((uint)id >= (uint)stringTable.Length)
-        {
-            throw new InvalidDataException("invalid cache string table id");
-        }
-
-        return stringTable[id];
-    }
-
-    private static string ReadUniqueTablePath(BinaryReader reader, string[] stringTable, HashSet<string> paths)
-    {
-        string path = ObjectResolvedPath.FromGamePath(ReadTableString(reader, stringTable)).Path;
-
-        if (path.Length == 0)
-        {
-            throw new InvalidDataException("invalid cache asset path");
-        }
-
-        if (!paths.Add(path))
-        {
-            throw new InvalidDataException("duplicate cache asset path");
-        }
-
-        return path;
-    }
-
-    private static int ReadCount(BinaryReader reader, int minimumItemBytes)
-    {
-        int count = ReadNonNegativeInt(reader);
-
-        if (count > (reader.BaseStream.Length - reader.BaseStream.Position) / minimumItemBytes)
-        {
-            throw new InvalidDataException("cache count exceeds the remaining section data");
-        }
-
-        return count;
-    }
-
-    private static int ReadNonNegativeInt(BinaryReader reader)
-    {
-        int value = reader.Read7BitEncodedInt();
-
-        if (value < 0)
-        {
-            throw new InvalidDataException("negative cache count");
-        }
-
-        return value;
-    }
-
-    private static void ValidateItemCount(int count, int expectedCount)
-    {
-        if (count != expectedCount)
-        {
-            throw new InvalidDataException("cache item count does not match its manifest");
-        }
-    }
-
-    private static void EnsureSectionComplete(BinaryReader reader)
-    {
-        if (reader.BaseStream.Position != reader.BaseStream.Length)
-        {
-            throw new InvalidDataException("unexpected data after the cache section");
+            writer.Write(orderedValues[i]);
         }
     }
 
@@ -607,159 +284,68 @@ internal static class ObjectAssetCacheSerializer
         writer.Write((byte)analysis.LoopFacts.Sources);
     }
 
-    private static VfxAnalysis? ReadVfxAnalysis(BinaryReader reader, bool capture)
+    private static IReadOnlyList<string> NormalizeStringList(IReadOnlyList<string> values)
     {
-        byte hasAnalysis = reader.ReadByte();
-
-        if (hasAnalysis > 1)
+        for (int i = 0; i < values.Count; ++i)
         {
-            throw new InvalidDataException("invalid cache analysis flag");
-        }
-
-        if (hasAnalysis == 0)
-        {
-            return null;
-        }
-
-        int schedulerCount = ReadNonNegativeInt(reader);
-        int schedulerItemCount = ReadNonNegativeInt(reader);
-        int schedulerTriggerCount = ReadNonNegativeInt(reader);
-        int timelineCount = ReadNonNegativeInt(reader);
-        int emitterCount = ReadNonNegativeInt(reader);
-        int particleCount = ReadNonNegativeInt(reader);
-        int modelCount = ReadNonNegativeInt(reader);
-        VfxDrawLayer drawLayer = (VfxDrawLayer)reader.ReadSByte();
-        int binderCount = ReadNonNegativeInt(reader);
-        int timelineBinderCount = ReadNonNegativeInt(reader);
-        VfxBinderTypes binderTypes = (VfxBinderTypes)reader.ReadByte();
-        VfxBinderProperties binderPropertyFlags = (VfxBinderProperties)reader.ReadUInt16();
-        VfxParticleTypes particleTypes = (VfxParticleTypes)reader.ReadUInt16();
-        VfxAnalysisFeatures featureFlags = (VfxAnalysisFeatures)reader.ReadUInt16();
-        VfxLoopBehavior loopBehavior = (VfxLoopBehavior)reader.ReadByte();
-        VfxLoopSource loopSources = (VfxLoopSource)reader.ReadByte();
-
-        return capture ? new VfxAnalysis(
-            schedulerCount,
-            schedulerItemCount,
-            schedulerTriggerCount,
-            timelineCount,
-            emitterCount,
-            particleCount,
-            modelCount,
-            drawLayer,
-            new VfxBinderFacts(
-                binderCount,
-                timelineBinderCount,
-                binderTypes,
-                binderPropertyFlags),
-            particleTypes,
-            featureFlags,
-            new VfxLoopFacts(loopBehavior, loopSources)) : null;
-    }
-
-    private static uint[] ReadUInt32List(BinaryReader reader, bool capture)
-    {
-        int count = ReadCount(reader, minimumItemBytes: sizeof(uint));
-        uint[] values = capture ? new uint[count] : [];
-        for (int i = 0; i < count; i++)
-        {
-            uint value = reader.ReadUInt32();
-
-            if (capture)
+            if (string.IsNullOrWhiteSpace(values[i])
+             || (i > 0 && PathComparer.Compare(values[i - 1], values[i]) >= 0))
             {
-                values[i] = value;
+                return values
+                    .Where(static value => !string.IsNullOrWhiteSpace(value))
+                    .Distinct(PathComparer)
+                    .OrderBy(static value => value, PathComparer)
+                    .ToArray();
             }
         }
 
         return values;
     }
 
-    private static string[] ReadStringTable(BinaryReader reader)
+    private static IReadOnlyList<uint> NormalizeUInt32List(IReadOnlyList<uint> values)
     {
-        int count = ReadCount(reader, minimumItemBytes: 1);
-        string[] strings = new string[count];
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < values.Count; ++i)
         {
-            long stringOffset = reader.BaseStream.Position;
-            _ = ReadCount(reader, minimumItemBytes: 1);
-            reader.BaseStream.Position = stringOffset;
-            strings[i] = reader.ReadString();
+            if (values[i] == 0 || (i > 0 && values[i - 1] >= values[i]))
+            {
+                return values.Where(static value => value != 0).Distinct().Order().ToArray();
+            }
         }
 
-        return strings;
+        return values;
     }
 
-    private static string[] NormalizeStringList(IEnumerable<string> values)
-        => values
-            .Where(static value => !string.IsNullOrWhiteSpace(value))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(static value => value, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
-    private static uint[] NormalizeUInt32List(IReadOnlyList<uint> values)
-        => values
-            .Where(static value => value != 0)
-            .Distinct()
-            .OrderBy(static value => value)
-            .ToArray();
-
-    internal sealed record ObjectAssetCacheSerializedData(
-        byte[] Payload,
-        long PayloadLength,
-        IReadOnlyList<SerializedSection> Sections);
-
-    internal sealed record ObjectAssetCacheSectionPayload(
-        ObjectAssetCacheSectionKind Kind,
-        int Count,
-        ReadOnlyMemory<byte> Payload);
-
-    internal sealed record SerializedSection(
-        ObjectAssetCacheSectionKind Kind,
-        int Count,
-        long Offset,
-        int Length,
-        string Hash);
-
-    private static MemoryStream CreateReadOnlyStream(ReadOnlyMemory<byte> payload)
+    private sealed class StringTable(int entryCount)
     {
-        if (MemoryMarshal.TryGetArray(payload, out ArraySegment<byte> segment)
-         && segment.Array is not null)
+        private readonly Dictionary<string, int> _ids = new(entryCount, StringComparer.Ordinal);
+
+        public void Add(string value)
+            => _ids.TryAdd(value, 0);
+
+        public void AddRange(IReadOnlyList<string> values)
         {
-            return new MemoryStream(segment.Array, segment.Offset, segment.Count, writable: false, publiclyVisible: true);
+            for (int i = 0; i < values.Count; ++i)
+            {
+                Add(values[i]);
+            }
         }
-
-        return new MemoryStream(payload.ToArray(), writable: false);
-    }
-
-    private sealed class StringTable
-    {
-        private readonly Dictionary<string, int> _ids;
-
-        private StringTable(string[] strings)
-        {
-            Strings = strings;
-            _ids = strings
-                .Select(static (value, index) => new KeyValuePair<string, int>(value, index))
-                .ToDictionary(static pair => pair.Key, static pair => pair.Value, StringComparer.Ordinal);
-        }
-
-        public string[] Strings { get; }
-
-        public static StringTable Create(IEnumerable<string> values)
-            => new(values
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(static value => value, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(static value => value, StringComparer.Ordinal)
-                .ToArray());
 
         public int GetId(string value)
             => _ids[value];
 
         public void Write(BinaryWriter writer)
         {
-            writer.Write7BitEncodedInt(Strings.Length);
-            foreach (string value in Strings)
+            string[] strings = [.. _ids.Keys];
+            Array.Sort(strings, static (left, right) =>
             {
+                int comparison = StringComparer.OrdinalIgnoreCase.Compare(left, right);
+                return comparison != 0 ? comparison : StringComparer.Ordinal.Compare(left, right);
+            });
+            writer.Write7BitEncodedInt(strings.Length);
+            for (int i = 0; i < strings.Length; ++i)
+            {
+                string value = strings[i];
+                _ids[value] = i;
                 writer.Write(value);
             }
         }

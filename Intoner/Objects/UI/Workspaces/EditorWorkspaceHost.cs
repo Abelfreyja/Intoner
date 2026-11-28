@@ -24,7 +24,6 @@ internal sealed class EditorWorkspaceHost
     private readonly LayoutWorkspace              _layouts;
     private readonly HistoryWorkspace             _history;
     private readonly CreateWorkspace              _create;
-    private readonly ObjectCatalogBrowser         _catalogBrowser;
     private readonly CollectionsWorkspace         _collections;
     private readonly SceneWorkspace               _sceneWorkspace;
     private readonly SceneItemInspector           _inspector;
@@ -60,7 +59,6 @@ internal sealed class EditorWorkspaceHost
         LayoutWorkspace layouts,
         HistoryWorkspace history,
         CreateWorkspace create,
-        ObjectCatalogBrowser catalogBrowser,
         CollectionsWorkspace collections,
         SceneWorkspace sceneWorkspace,
         SceneItemInspector inspector,
@@ -78,7 +76,6 @@ internal sealed class EditorWorkspaceHost
         _layouts              = layouts;
         _history              = history;
         _create               = create;
-        _catalogBrowser       = catalogBrowser;
         _collections          = collections;
         _sceneWorkspace       = sceneWorkspace;
         _inspector            = inspector;
@@ -215,7 +212,7 @@ internal sealed class EditorWorkspaceHost
         switch (_workspaceMode)
         {
             case WorkspaceMode.CatalogCreate:
-                _editorOverlayLayer.DrawChildPanel("##objectCatalogPanel", Vector2.Zero, true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse, () => _catalogBrowser.DrawCatalogPanel(frame.Catalog), transparentBackground: false);
+                _editorOverlayLayer.DrawChildPanel("##objectCatalogPanel", Vector2.Zero, true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse, () => _create.DrawBrowser(frame.Catalog), transparentBackground: false);
                 break;
             case WorkspaceMode.PlacedInspector:
                 _editorOverlayLayer.DrawChildPanel("##objectListPanel", Vector2.Zero, false, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse, () => _sceneWorkspace.DrawObjectListPanel(frame.Scene.Objects, frame.Scene.Displays, frame.Scene.ActiveObjectIds, frame.Scene.ActiveItemLookup));

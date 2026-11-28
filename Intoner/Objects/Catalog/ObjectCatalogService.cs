@@ -1,12 +1,11 @@
-using Intoner.Logging;
 using Intoner.Objects.Assets;
+using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
 using Intoner.Services.Loading;
 using Intoner.Utils;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
-using System.Numerics;
 
 namespace Intoner.Objects.Catalog;
 
@@ -51,18 +50,10 @@ internal interface IObjectCatalogService : ILoadOperation
     /// <summary>
     /// Resolves the exact furniture catalog variant for a sgb path and row identity.
     /// </summary>
-    /// <param name="sharedGroupPath">the furniture sgb path.</param>
-    /// <param name="housingRowId">the housing row id.</param>
-    /// <param name="itemRowId">the item row id when available.</param>
-    /// <param name="entry">the resolved catalog entry.</param>
-    /// <param name="variant">the resolved furniture variant.</param>
+    /// <param name="model">the furniture to resolve by sgb path and row IDs.</param>
+    /// <param name="result">the matching catalog entry and variant when found.</param>
     /// <returns>true when the path and supplied row identity resolve to the same variant.</returns>
-    bool TryResolveFurnitureVariant(
-        string sharedGroupPath,
-        uint housingRowId,
-        uint itemRowId,
-        [NotNullWhen(true)] out ObjectCatalogEntry? entry,
-        [NotNullWhen(true)] out ObjectCatalogFurnitureVariant? variant);
+    bool TryResolveFurnitureVariant(FurnitureModel model, out ObjectCatalogFurnitureResult result);
 }
 
 internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
@@ -76,7 +67,7 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
     private readonly DisposalState _disposeState = new();
 
     private Task? _projectionUpdateTask;
-    private CancellationTokenSource? _projectionUpdateCancellation;
+    private readonly CancellationTokenSource _projectionUpdateCancellation = new();
     private bool _projectionUpdateRequested;
     private long _appliedBgObjectSectionVersion = -1;
     private long _appliedStandaloneVfxSectionVersion = -1;
@@ -100,9 +91,9 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
                 "object catalog load failed",
                 "failed to build object catalog in background"));
         _loading = new LoadGroup(
-            (_assetIndex, 35d),
-            (_load, 65d));
-        _assetIndex.AssetsChanged += HandleCatalogAssetsChanged;
+            (_assetIndex, 1450d),
+            (_load, 1600d));
+        _assetIndex.AssetsChanged += ScheduleProjectionUpdate;
     }
 
     public LoadStatus Status
@@ -125,29 +116,26 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
     public ObjectCatalogData GetCatalog()
     {
         EnsureLoaded();
-        ObjectCatalogData catalog = _load.Get();
+        ObjectCatalogData catalog = _load.Get(CancellationToken.None);
         ScheduleFurniturePreviewRetry();
         return catalog;
     }
 
     public IReadOnlyList<PreviewModelInfo> ResolvePreviewModels(ObjectCatalogKind kind, string path)
     {
-        if (!TryNormalizeCatalogPath(path, out string normalizedPath))
+        string normalizedPath = ObjectResolvedPath.FromGamePath(path).Path;
+
+        if (!CatalogPreviewAssetFactory.IsSupportedPath(kind, normalizedPath))
         {
             return [];
         }
 
         if (kind == ObjectCatalogKind.BgObject)
         {
-            if (!ObjectAssetPathRules.IsCatalogModelPath(normalizedPath))
-            {
-                return [];
-            }
-
             return TryGetCatalog(out ObjectCatalogData? catalog)
                 && catalog.TryResolveEntry(kind, normalizedPath, out ObjectCatalogEntry? entry)
                     ? entry.PreviewModels
-                    : [new PreviewModelInfo(normalizedPath, Matrix4x4.Identity)];
+                    : ObjectCatalogEntry.CreateBgObjectPreviewModels(normalizedPath);
         }
 
         return GetCatalog().ResolvePreviewModels(kind, normalizedPath);
@@ -158,7 +146,8 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
         string path,
         [NotNullWhen(true)] out ObjectCatalogEntry? entry)
     {
-        if (!TryNormalizeCatalogPath(path, out string normalizedPath))
+        string normalizedPath = ObjectResolvedPath.FromGamePath(path).Path;
+        if (normalizedPath.Length == 0)
         {
             entry = null;
             return false;
@@ -167,32 +156,18 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
         return GetCatalog().TryResolveEntry(kind, normalizedPath, out entry);
     }
 
-    public bool TryResolveFurnitureVariant(
-        string sharedGroupPath,
-        uint housingRowId,
-        uint itemRowId,
-        [NotNullWhen(true)] out ObjectCatalogEntry? entry,
-        [NotNullWhen(true)] out ObjectCatalogFurnitureVariant? variant)
+    public bool TryResolveFurnitureVariant(FurnitureModel model, out ObjectCatalogFurnitureResult result)
     {
-        if (!TryNormalizeCatalogPath(sharedGroupPath, out string normalizedPath))
+        if (TryResolveEntry(ObjectCatalogKind.Furniture, model.SharedGroupPath, out ObjectCatalogEntry? entry)
+            && entry.FurnitureInfo is { } info
+            && info.TryResolveVariant(model.HousingRowId, model.ItemRowId, out ObjectCatalogFurnitureVariant? variant))
         {
-            entry = null;
-            variant = null;
-            return false;
+            result = new(entry, variant);
+            return true;
         }
 
-        return GetCatalog().TryResolveFurnitureVariant(
-            normalizedPath,
-            housingRowId,
-            itemRowId,
-            out entry,
-            out variant);
-    }
-
-    private static bool TryNormalizeCatalogPath(string path, out string normalizedPath)
-    {
-        normalizedPath = ObjectResolvedPath.FromGamePath(path).Path;
-        return normalizedPath.Length > 0;
+        result = default;
+        return false;
     }
 
     public void Dispose()
@@ -202,24 +177,21 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
             return;
         }
 
-        _assetIndex.AssetsChanged -= HandleCatalogAssetsChanged;
+        _assetIndex.AssetsChanged -= ScheduleProjectionUpdate;
         Task? projectionUpdateTask;
-        CancellationTokenSource? projectionUpdateCancellation;
         lock (_updateLock)
         {
             _projectionUpdateRequested = false;
             projectionUpdateTask = _projectionUpdateTask;
-            projectionUpdateCancellation = _projectionUpdateCancellation;
             _projectionUpdateTask = null;
-            _projectionUpdateCancellation = null;
             _pendingFurniturePreviews.Clear();
             Volatile.Write(ref _nextFurniturePreviewRetryAtMs, 0);
         }
 
-        projectionUpdateCancellation?.Cancel();
+        _projectionUpdateCancellation.Cancel();
         _load.Dispose();
         WaitForProjectionUpdate(projectionUpdateTask);
-        projectionUpdateCancellation?.Dispose();
+        _projectionUpdateCancellation.Dispose();
     }
 
     private ObjectCatalogData BuildCatalog(LoadProgress progress)
@@ -279,11 +251,6 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
         }
     }
 
-    private void HandleCatalogAssetsChanged()
-    {
-        ScheduleProjectionUpdate();
-    }
-
     private void ScheduleProjectionUpdate()
     {
         if (IsDisposing || _load.Status.Phase is not (LoadPhase.Running or LoadPhase.Ready))
@@ -304,65 +271,42 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
                 return;
             }
 
-            _projectionUpdateCancellation?.Dispose();
-            _projectionUpdateCancellation = new CancellationTokenSource();
-            CancellationToken token = _projectionUpdateCancellation.Token;
-            _projectionUpdateTask = Task.Run(() => ProcessProjectionUpdates(token), token);
+            _projectionUpdateTask = Task.Run(ProcessProjectionUpdates, _projectionUpdateCancellation.Token);
         }
     }
 
-    private void ProcessProjectionUpdates(CancellationToken cancellationToken)
+    private void ProcessProjectionUpdates()
     {
-        try
+        CancellationToken cancellationToken = _projectionUpdateCancellation.Token;
+        while (true)
         {
-            while (!IsDisposing)
+            lock (_updateLock)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                lock (_updateLock)
+                if (IsDisposing || !_projectionUpdateRequested)
                 {
-                    if (!_projectionUpdateRequested)
-                    {
-                        ClearProjectionUpdateTaskLocked();
-                        return;
-                    }
-
-                    _projectionUpdateRequested = false;
-                }
-
-                try
-                {
-                    ApplyProjectionUpdate(_load.Get(cancellationToken), cancellationToken);
-                }
-                catch (ObjectDisposedException) when (IsDisposing)
-                {
+                    _projectionUpdateTask = null;
                     return;
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    if (!IsDisposing)
-                    {
-                        _logger.LogWarning(ex, "failed to update object catalog projection");
-                    }
-                }
 
-                lock (_updateLock)
-                {
-                    if (!_projectionUpdateRequested)
-                    {
-                        ClearProjectionUpdateTaskLocked();
-                        return;
-                    }
-                }
+                _projectionUpdateRequested = false;
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // cancellation is expected during disposal
-        }
 
-        lock (_updateLock)
-        {
-            ClearProjectionUpdateTaskLocked();
+            try
+            {
+                ApplyProjectionUpdate(_load.Get(cancellationToken), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (ObjectDisposedException) when (IsDisposing)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "failed to update object catalog projection");
+            }
         }
     }
 
@@ -381,7 +325,7 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
 
         if (assets.BgObjectVersion != _appliedBgObjectSectionVersion)
         {
-            bgObjectEntries = ObjectCatalogBuilder.BuildBgObjectEntries(assets.BgObjects, LoadProgress.Unreported(cancellationToken));
+            bgObjectEntries = _builder.BuildBgObjectEntries(assets.BgObjects, LoadProgress.Unreported(cancellationToken));
         }
 
         if (assets.StandaloneVfxVersion != _appliedStandaloneVfxSectionVersion)
@@ -389,15 +333,11 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
             vfxEntries = ObjectCatalogBuilder.BuildVfxEntries(assets.StandaloneVfx, LoadProgress.Unreported(cancellationToken));
         }
 
-        Dictionary<string, ObjectCatalogEntry>? furnitureUpdates = BuildFurniturePreviewUpdates(cancellationToken);
+        Dictionary<string, ObjectCatalogEntry>? furnitureUpdates = CollectDueFurniturePreviewUpdates(cancellationToken);
         if (bgObjectEntries is null && vfxEntries is null && furnitureUpdates is null)
         {
             return;
         }
-
-        ObjectCatalogEntry[]? furnitureEntries = furnitureUpdates is null ? null : catalog.Furniture.Entries
-            .Select(entry => furnitureUpdates.GetValueOrDefault(entry.PlacementPath, entry))
-            .ToArray();
 
         cancellationToken.ThrowIfCancellationRequested();
         if (IsDisposing)
@@ -407,7 +347,7 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
 
         catalog.ReplaceSections(
             bgObjectEntries: bgObjectEntries,
-            furnitureEntries: furnitureEntries,
+            furniturePreviewUpdates: furnitureUpdates,
             vfxEntries: vfxEntries,
             cancellationToken: cancellationToken);
 
@@ -443,7 +383,7 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
         }
     }
 
-    private Dictionary<string, ObjectCatalogEntry>? BuildFurniturePreviewUpdates(CancellationToken cancellationToken)
+    private Dictionary<string, ObjectCatalogEntry>? CollectDueFurniturePreviewUpdates(CancellationToken cancellationToken)
     {
         ObjectCatalogEntry[] pending;
         long now = Environment.TickCount64;
@@ -459,42 +399,11 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
                 now + (long)ObjectAssetFileUtility.AssetReadRetryDelay.TotalMilliseconds);
         }
 
-        Dictionary<string, ObjectCatalogEntry>? updates = null;
-        foreach (ObjectCatalogEntry entry in pending)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                if (!_assetIndex.TryGetSharedGroupAssets(entry.PlacementPath, out SharedGroupAssetInfo? group)
-                 || !group.IsComplete)
-                {
-                    continue;
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-                updates ??= new Dictionary<string, ObjectCatalogEntry>(StringComparer.OrdinalIgnoreCase);
-                updates.Add(entry.PlacementPath, entry.WithCompletedFurniturePreview(group));
-            }
-            catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                DiagnosticLog.Write(_logger, LogLevel.Warning, ex, "failed to refresh furniture preview models for {Path}", entry.PlacementPath);
-            }
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        return updates;
+        return _builder.BuildFurniturePreviewUpdates(pending, cancellationToken);
     }
 
     private bool IsDisposing
         => _disposeState.IsDisposing;
-
-    private void ClearProjectionUpdateTaskLocked()
-    {
-        _projectionUpdateTask = null;
-        _projectionUpdateCancellation?.Dispose();
-        _projectionUpdateCancellation = null;
-    }
 
     private void WaitForProjectionUpdate(Task? projectionUpdateTask)
     {

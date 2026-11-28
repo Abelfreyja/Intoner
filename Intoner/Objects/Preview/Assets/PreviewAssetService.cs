@@ -26,9 +26,11 @@ internal sealed class PreviewAssetService : IDisposable
     public bool TryGetOrBuildGeometry(
         PreviewAsset asset,
         out PreviewAssetState.GeometryEntry? entry,
-        out string? error)
+        out string? error,
+        CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (asset.Models.Count == 0)
         {
@@ -41,35 +43,44 @@ internal sealed class PreviewAssetService : IDisposable
         long now = Environment.TickCount64;
         string cacheKey = asset.ModelSignature;
 
-        if (!_geometryCache.TryGet(cacheKey, out entry) || entry is null || entry.Models.NeedsRetry(now))
-        {
-            if (entry is not null)
-            {
-                lock (entry.SyncRoot)
-                {
-                    entry.Models.NextRetryAtMs = now + (long)ObjectAssetFileUtility.AssetReadRetryDelay.TotalMilliseconds;
-                }
-            }
+        _geometryCache.TryGet(cacheKey, out entry);
+        PreviewAssetState.ModelState? models = entry?.Models;
+        long retryAtMs = now + (long)ObjectAssetFileUtility.AssetReadRetryDelay.TotalMilliseconds;
+        long previousRetryAtMs = 0;
+        bool scheduledRetry = models is not null && models.TryScheduleRetry(now, retryAtMs, out previousRetryAtMs);
 
+        if (entry is null || scheduledRetry)
+        {
             try
             {
-                PreviewGeometryBuilder.Result result = _geometryBuilder.BuildMergedGeometry(asset.Models);
+                PreviewGeometryBuilder.Result result = _geometryBuilder.BuildMergedGeometry(asset.Models, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 error = result.Error;
 
-                if (result.Geometry is { } geometry)
+                if (result.Built is { } built)
                 {
-                    entry = _geometryCache.GetOrCreate(cacheKey, geometry, result.MissingMaterials, asset.Models.Count, result.LoadedModelIndices);
+                    entry = _geometryCache.GetOrCreate(cacheKey, built, cancellationToken);
                 }
                 else if (result.IsInvalid && entry is not null)
                 {
-                    entry = _geometryCache.Invalidate(entry, result.Error!);
+                    entry = _geometryCache.Invalidate(entry, result.Error!, cancellationToken);
                 }
             }
             catch (Exception ex) when (entry is not null && ObjectAssetFileUtility.IsReadFailure(ex))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 error = null;
             }
+            finally
+            {
+                if (scheduledRetry && cancellationToken.IsCancellationRequested)
+                {
+                    models!.RestoreRetryDeadline(retryAtMs, previousRetryAtMs);
+                }
+            }
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (entry is null)
         {
@@ -78,11 +89,12 @@ internal sealed class PreviewAssetService : IDisposable
 
         if (NeedsAssetRetry(entry, now))
         {
-            entry = _geometryCache.RefreshResources(entry, now);
+            entry = _geometryCache.RefreshResources(entry, now, cancellationToken);
         }
 
         lock (entry.SyncRoot)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             error = entry.Models.Error;
         }
 
@@ -95,11 +107,14 @@ internal sealed class PreviewAssetService : IDisposable
         return true;
     }
 
+    public bool IsCurrentGeometry(PreviewAssetState.GeometryEntry entry)
+        => _geometryCache.TryGet(entry.CacheKey, out var current) && ReferenceEquals(current, entry);
+
     public bool NeedsAssetRetry(PreviewAssetState.GeometryEntry entry, long now)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        if (_geometryCache.TryGet(entry.CacheKey, out PreviewAssetState.GeometryEntry? current) && !ReferenceEquals(current, entry))
+        if (!IsCurrentGeometry(entry))
         {
             return true;
         }
@@ -128,32 +143,24 @@ internal sealed class PreviewAssetService : IDisposable
         return retryAtMs;
     }
 
-    public static void MarkGeometryAccess(PreviewAssetState.GeometryEntry entry, PreviewRender.Mode mode, long now)
-        => PreviewGeometryCache.MarkAccess(entry, mode, now);
-
-    public static void SyncGeometryAccess(PreviewAssetState.GeometryEntry entry, long lastThumbnailAccessAtMs, long lastDetailAccessAtMs)
-        => PreviewGeometryCache.SyncAccess(entry, lastThumbnailAccessAtMs, lastDetailAccessAtMs);
-
-    public void BeginGeometryUse(PreviewAssetState.GeometryEntry entry, PreviewRender.Mode mode, long now)
-        => _geometryCache.BeginUse(entry, mode, now);
+    public PreviewAssetState.GeometryEntry.Lease AcquireGeometry(PreviewAssetState.GeometryEntry entry, PreviewRender.Mode mode, long now)
+        => _geometryCache.Acquire(entry, mode, now);
 
     public ModelPreviewGeometryReader.PreviewGeometry CaptureRenderGeometry(
         PreviewAssetState.GeometryEntry entry,
-        out long nextAssetRetryAtMs)
+        out long nextAssetRetryAtMs,
+        CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         lock (entry.SyncRoot)
         {
-            ModelPreviewGeometryReader.PreviewGeometry snapshot = entry.Geometry.CreateRenderSnapshot();
+            ModelPreviewGeometryReader.PreviewGeometry snapshot = entry.Geometry.CreateRenderSnapshot(cancellationToken);
             nextAssetRetryAtMs = GetNextAssetRetryAtMs(entry);
 
             return snapshot;
         }
     }
-
-    public static void EndGeometryUse(PreviewAssetState.GeometryEntry entry)
-        => PreviewGeometryCache.EndUse(entry);
 
     public PreviewAssetState.DebugSnapshot GetDebugSnapshot()
     {
@@ -167,12 +174,10 @@ internal sealed class PreviewAssetService : IDisposable
             textureSnapshot.ByteCount);
     }
 
-    public IReadOnlyList<PreviewAssetState.GeometryEntry> Trim(long now)
+    public void Trim(long now)
     {
-        List<PreviewAssetState.GeometryEntry> evictedEntries = [];
-        _geometryCache.Trim(now, evictedEntries);
+        _geometryCache.Trim(now);
         _textureCache.Trim(now);
-        return evictedEntries;
     }
 
     public void Dispose()

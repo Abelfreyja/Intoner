@@ -14,7 +14,7 @@ namespace Intoner.Objects.Runtime;
 /// <summary> active scene reload result </summary>
 /// <param name="LoadedAll">true when every desired object and resource update was applied</param>
 /// <param name="CanApply">true when the current location can receive scene objects</param>
-/// <param name="NeedsRetry">true when a transient failure or newer request left a refresh pending</param>
+/// <param name="NeedsRetry">true when the next framework update should retry the refresh</param>
 [StructLayout(LayoutKind.Auto)]
 internal readonly record struct SceneReloadResult(bool LoadedAll, bool CanApply, bool NeedsRetry)
 {
@@ -23,7 +23,7 @@ internal readonly record struct SceneReloadResult(bool LoadedAll, bool CanApply,
     public static SceneReloadResult LoadedLocation(bool loadedAll, bool needsRetry)
         => new(loadedAll, true, needsRetry);
 
-    /// <summary> reconciliation finished, including any permanent object failures </summary>
+    /// <summary> reconciliation finished with no refresh pending </summary>
     public bool IsApplied
         => CanApply && !NeedsRetry;
 }
@@ -123,10 +123,12 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
     private readonly IObjectSceneSnapshotResolver   _snapshotResolver;
     private readonly IObjectSceneState              _sceneState;
     private readonly IObjectSceneMutationService    _sceneMutations;
+    private readonly IObjectRuntimeFactory          _runtimeFactory;
     private readonly ISceneLocationService          _locationService;
     private readonly IObjectResolvedCollectionStore _collectionStore;
     private readonly ObjectFrameworkDiagnostics     _frameworkDiagnostics;
     private readonly List<ObjectBoundsSnapshot> _boundsBuffer = [];
+    private long? _blockedFurnitureSlotReleaseRevision;
 
     public event Action? SceneRefreshed;
 
@@ -136,6 +138,7 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
         IObjectSceneSnapshotResolver snapshotResolver,
         IObjectSceneState sceneState,
         IObjectSceneMutationService sceneMutations,
+        IObjectRuntimeFactory runtimeFactory,
         ISceneLocationService locationService,
         IObjectResolvedCollectionStore collectionStore,
         ObjectFrameworkDiagnostics frameworkDiagnostics)
@@ -145,6 +148,7 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
         _snapshotResolver = snapshotResolver;
         _sceneState = sceneState;
         _sceneMutations = sceneMutations;
+        _runtimeFactory = runtimeFactory;
         _locationService = locationService;
         _collectionStore = collectionStore;
         _frameworkDiagnostics = frameworkDiagnostics;
@@ -245,6 +249,7 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
     public void HandleZoneSwitchStart()
     {
         _sceneState.BeginZoning();
+        _blockedFurnitureSlotReleaseRevision = null;
         _sceneMutations.ClearAllActiveEntries(removePersistedState: false);
         SceneRefreshed?.Invoke();
     }
@@ -253,11 +258,7 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
         => _sceneState.EndZoning();
 
     public void HandleLogout()
-    {
-        _sceneState.HandleLogout();
-        _sceneMutations.ClearAllActiveEntries(removePersistedState: false);
-        SceneRefreshed?.Invoke();
-    }
+        => HandleZoneSwitchStart();
 
     private void RefreshObjectsForCurrentLocation()
     {
@@ -332,8 +333,15 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
     private bool ShouldReloadForCurrentLocation(ObjectSceneRefreshState refreshState, out SceneLocationScope currentLocation)
     {
         currentLocation = default;
-        if (refreshState.IsZoning
-            || refreshState.HasLoadedLocation && !refreshState.NeedsRefresh)
+        if (refreshState.IsZoning)
+        {
+            return false;
+        }
+
+        bool furnitureSlotReleased = _blockedFurnitureSlotReleaseRevision is { } revision
+            && revision != _runtimeFactory.FurnitureSlotReleaseRevision;
+
+        if (refreshState.HasLoadedLocation && !refreshState.NeedsRefresh && !furnitureSlotReleased)
         {
             return false;
         }
@@ -357,6 +365,7 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
 
     private SceneReloadResult ClearSceneForInvalidLocation()
     {
+        _blockedFurnitureSlotReleaseRevision = null;
         _sceneMutations.ClearAllActiveEntries(removePersistedState: false);
         _sceneState.ClearLoadedLocation(needsRefresh: false);
         return SceneReloadResult.InvalidLocation;
@@ -374,8 +383,11 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
 
         _sceneState.ClearRuntimeFailuresExcept(desiredIds);
         _sceneMutations.DestroyEntries(entriesToDestroy);
+        long furnitureSlotReleaseRevision = _runtimeFactory.FurnitureSlotReleaseRevision;
+        bool furnitureCapacityBlocked = false;
         bool loadedAll = true;
         bool needsRetry = false;
+
         foreach (ObjectSceneLoadRequest request in desiredRequests)
         {
             if (TryReconcileEntry(request))
@@ -386,8 +398,10 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
             _sceneState.TryGetRuntimeFailureCode(request.Snapshot.Id, out string? failureCode);
             loadedAll = false;
             needsRetry |= ObjectRuntimeFailureCodes.ShouldRetrySceneLoad(failureCode);
+            furnitureCapacityBlocked |= string.Equals(failureCode, ObjectRuntimeFailureCodes.FurnitureCapacityExhausted, StringComparison.Ordinal);
         }
 
+        _blockedFurnitureSlotReleaseRevision = furnitureCapacityBlocked ? furnitureSlotReleaseRevision : null;
         return SceneReloadResult.LoadedLocation(loadedAll, needsRetry);
     }
 
@@ -433,12 +447,7 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
         ObjectResourceRoots roots = ObjectResourceRoots.FromModel(desiredRequest.Snapshot.Model);
         ObjectResourceRevision? currentCollectionRevision = _collectionStore.GetCollectionRevision(
             desiredRequest.Snapshot.CollectionId, roots);
-        if (entry.ResourceCollection.MatchesCurrentRevision(currentCollectionRevision))
-        {
-            return ObjectRuntimeUpdateResult.Applied;
-        }
-
-        if (entry.ResourceCollection.Status == SceneResourceCollectionStatus.Pending && !currentCollectionRevision.HasValue)
+        if (entry.ResourceCollection.CanKeepLoadedResources(currentCollectionRevision, roots))
         {
             return ObjectRuntimeUpdateResult.Applied;
         }

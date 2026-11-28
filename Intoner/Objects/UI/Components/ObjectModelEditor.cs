@@ -41,13 +41,13 @@ internal static class ObjectModelEditor
 
         IReadOnlyList<BgColliderDefinition> definitions = catalogInfo?.ColliderDefinitions ?? [];
         BgColliderDefinition? collider = model.ColliderDefinition is { Kind: not BgCollisionKind.None } ? model.ColliderDefinition : null;
-        BgColliderDefinition? defaultCollider = catalogInfo?.DefaultColliderDefinition;
+        BgColliderDefinition? availableCollider = collider ?? catalogInfo?.SingleColliderDefinition;
         bool cameraCollision = collider is not null && model.CameraCollision;
-        using (ImRaii.Disabled(collider is null && defaultCollider is null))
+        using (ImRaii.Disabled(availableCollider is null))
         {
             if (EditorPropertyTable.Checkbox($"BgCameraCollision_{id}", "Camera Collision", ref cameraCollision))
             {
-                model = model with { ColliderDefinition = collider ?? defaultCollider, CameraCollision = cameraCollision };
+                model = model with { ColliderDefinition = availableCollider, CameraCollision = cameraCollision };
                 onChanged?.Invoke("BgCameraCollision", "Change Camera Collision", model, true);
             }
         }
@@ -55,8 +55,8 @@ internal static class ObjectModelEditor
         IntonerTooltip.Attach(model.ColliderDefinition switch
         {
             { Kind: not BgCollisionKind.None } => "Stops the camera at this object's set collision. Player collision is unchanged!",
-            _ when defaultCollider is not null => "Enable camera collision to use this object's set collision.",
-            _ when definitions.Count > 1 => "Select an set collider below to enable camera collision.",
+            _ when availableCollider is not null => "Enable camera collision to use this collider.",
+            _ when definitions.Count > 1 => "Select a collider below to enable camera collision.",
             _ when catalogInfo is { ColliderDefinitionsComplete: false } => "Collision discovery is incomplete.",
             _ => "No authored collision is available for this model.",
         });

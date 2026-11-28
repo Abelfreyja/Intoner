@@ -3,7 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
-using Intoner.Objects.Catalog;
+using Intoner.Objects.Utils;
 using Intoner.Objects.UI.Services;
 using System.Globalization;
 using System.Numerics;
@@ -33,18 +33,16 @@ internal static class TerritoryUsageTooltip
         string Subtitle,
         string PreviewText);
 
-    public static Data Build(ObjectCatalogBgObjectInfo info, TerritoryArtworkService artworkService)
+    public static Data Build(ObjectTerritoryUsage territories, TerritoryArtworkService artworkService)
     {
-        if (info.TerritoryIds.Count == 0)
+        if (territories.Ids.Count == 0)
         {
-            return new Data(info.TerritoryNames.Count, [], [], info.TerritoryNames);
+            return new Data(territories.Names.Count, [], [], territories.Names);
         }
 
-        Dictionary<(string TexturePath, string Name), List<uint>> territoryIdsByArtwork = [];
-        Dictionary<(string TexturePath, string Name), TerritoryArtwork> artworkByKey = [];
-        List<(string TexturePath, string Name)> keyOrder = [];
+        OrderedDictionary<(string TexturePath, string Name), (TerritoryArtwork Artwork, List<uint> Ids)> territoriesByArtwork = [];
         List<string> fallbackNames = [];
-        foreach (uint territoryId in info.TerritoryIds)
+        foreach (uint territoryId in territories.Ids)
         {
             if (!artworkService.TryGet(territoryId, out TerritoryArtwork? artwork))
             {
@@ -52,23 +50,19 @@ internal static class TerritoryUsageTooltip
                 continue;
             }
 
-            (string TexturePath, string Name) key = (artwork.TexturePath, artwork.Name);
-            if (!territoryIdsByArtwork.TryGetValue(key, out List<uint>? territoryIds))
+            var key = (artwork.TexturePath, artwork.Name);
+            if (!territoriesByArtwork.TryGetValue(key, out var group))
             {
-                territoryIds = [];
-                territoryIdsByArtwork.Add(key, territoryIds);
-                artworkByKey.Add(key, artwork);
-                keyOrder.Add(key);
+                group = (artwork, []);
+                territoriesByArtwork.Add(key, group);
             }
 
-            territoryIds.Add(territoryId);
+            group.Ids.Add(territoryId);
         }
 
-        List<ArtworkGroup> groups = new(keyOrder.Count);
-        foreach ((string TexturePath, string Name) key in keyOrder)
+        List<ArtworkGroup> groups = new(territoriesByArtwork.Count);
+        foreach ((TerritoryArtwork artwork, List<uint> territoryIds) in territoriesByArtwork.Values)
         {
-            TerritoryArtwork artwork = artworkByKey[key];
-            List<uint> territoryIds = territoryIdsByArtwork[key];
             (string title, string subtitle) = SplitArtworkName(artwork.Name);
             groups.Add(new ArtworkGroup(
                 artwork,
@@ -84,7 +78,7 @@ internal static class TerritoryUsageTooltip
             .DistinctBy(static artwork => artwork.TexturePath, StringComparer.OrdinalIgnoreCase)
             .Take(PreviewLimit)
             .ToList();
-        return new Data(info.TerritoryIds.Count, groups, badgeArtwork, fallbackNames);
+        return new Data(territories.Ids.Count, groups, badgeArtwork, fallbackNames);
     }
 
     public static IDalamudTextureWrap? GetBadgeTexture(Data data, int index)

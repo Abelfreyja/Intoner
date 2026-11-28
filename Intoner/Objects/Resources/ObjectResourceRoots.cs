@@ -1,6 +1,6 @@
 using Intoner.Objects.Models;
-using System.Runtime.InteropServices;
 using Intoner.Objects.Utils;
+using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.Resources;
 
@@ -10,9 +10,35 @@ internal readonly record struct ObjectResourceRoots(string Primary, string Colli
         => new(ObjectSnapshotUtility.GetRootResourcePath(model),
             model is BgObjectModel { ColliderDefinition: { Kind: BgCollisionKind.Mesh } definition } ? definition.PcbPath : string.Empty);
 
+    public bool IsEmpty => Primary.Length == 0 && Collision.Length == 0;
+
+    public ObjectResourceRevision MissingCollectionRevision
+        => new(0, GetCollectionCollisionRevision(null));
+
+    public long? GetCollectionCollisionRevision(ObjectCollectionResolveData? collection)
+        => Collision.Length == 0 ? 0 : collection?.GetResourceRevision(Collision);
+
+    public ObjectResourceRevision? GetLoadedRevision(string collectionId, ObjectCollectionResolveData? collection, out long? collisionRevision)
+    {
+        collisionRevision = collectionId.Length == 0 ? 0 : GetCollectionCollisionRevision(collection);
+
+        if (collectionId.Length == 0 || collection is null || IsEmpty)
+        {
+            return new(0, collisionRevision);
+        }
+
+        return collection.GetResourceRevision(Primary) is { } primary
+            ? new(primary, collisionRevision) { UsesResourceScope = collection.Redirects.Count > 0 } : null;
+    }
+
     public override string ToString()
         => $"{Primary}|{Collision}";
 }
 
 [StructLayout(LayoutKind.Auto)]
-internal readonly record struct ObjectResourceRevision(long Primary, long Collision);
+internal readonly record struct ObjectResourceRevision(long Primary, long? Collision)
+{
+    public static ObjectResourceRevision GameResources { get; } = new(0, 0);
+
+    public bool UsesResourceScope { get; init; }
+}

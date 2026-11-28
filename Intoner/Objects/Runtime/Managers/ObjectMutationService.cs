@@ -558,7 +558,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             _objectKindService.CreateDefaultSnapshot(
                 kind,
                 placementResolved ? transform : new SceneTransform(),
-                _objectKindService.GetDisplayName(kind)),
+                kind.GetDisplayName()),
             overrides);
 
         lock (_stateLock)
@@ -1329,7 +1329,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
                 }
 
                 name = TextUtility.ResolveAvailableName(
-                    TextUtility.TrimOrFallback(duplicate.Name, _objectKindService.GetDisplayName(duplicate.Kind)), names);
+                    TextUtility.TrimOrFallback(duplicate.Name, duplicate.Kind.GetDisplayName()), names);
                 names.Add(name);
             }
 

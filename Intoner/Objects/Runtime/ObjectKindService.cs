@@ -21,13 +21,6 @@ internal interface IObjectKindService
     IReadOnlyList<ObjectKindInfo> GetKindInfos();
 
     /// <summary>
-    /// Gets the display name for the given object kind.
-    /// </summary>
-    /// <param name="kind">The object kind to resolve.</param>
-    /// <returns>The display name for the kind.</returns>
-    string GetDisplayName(ObjectKind kind);
-
-    /// <summary>
     /// Checks whether the given object kind can currently be created.
     /// </summary>
     /// <param name="kind">The object kind to check.</param>
@@ -72,20 +65,10 @@ internal sealed class ObjectKindService : IObjectKindService
             .Select(kind => new ObjectKindInfo
             {
                 Kind = kind,
-                DisplayName = GetDisplayName(kind),
+                DisplayName = kind.GetDisplayName(),
                 CanCreate = CanCreate(kind),
             })
             .ToList();
-
-    public string GetDisplayName(ObjectKind kind)
-        => kind switch
-        {
-            ObjectKind.BgObject => "BgObject",
-            ObjectKind.Furniture => "Furniture",
-            ObjectKind.Vfx => "VFX",
-            ObjectKind.Light => "Light",
-            _ => kind.ToString(),
-        };
 
     public bool CanCreate(ObjectKind kind)
         => kind switch
@@ -134,6 +117,8 @@ internal sealed class ObjectKindService : IObjectKindService
 
         sanitizedSnapshot = sanitizedSnapshot with
         {
+            Name = TextUtility.TrimOrFallback(snapshot.Name, snapshot.Kind.GetDisplayName()),
+            FolderPath = ObjectFolderUtility.SanitizeFolderPath(snapshot.FolderPath),
             CollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId),
         };
         return true;
@@ -213,8 +198,6 @@ internal sealed class ObjectKindService : IObjectKindService
         var bgObjectModel = RequireModel<BgObjectModel>(snapshot, ObjectKind.BgObject);
         return snapshot with
         {
-            Name = TextUtility.TrimOrFallback(snapshot.Name, "BgObject"),
-            FolderPath = ObjectFolderUtility.SanitizeFolderPath(snapshot.FolderPath),
             Transform = snapshot.Transform with
             {
                 Scale = ClampScale(snapshot.Transform.Scale),
@@ -232,8 +215,6 @@ internal sealed class ObjectKindService : IObjectKindService
         var furnitureModel = RequireModel<FurnitureModel>(snapshot, ObjectKind.Furniture);
         return snapshot with
         {
-            Name = TextUtility.TrimOrFallback(snapshot.Name, "Furniture"),
-            FolderPath = ObjectFolderUtility.SanitizeFolderPath(snapshot.FolderPath),
             Transform = snapshot.Transform with
             {
                 Scale = ClampScale(snapshot.Transform.Scale),
@@ -258,8 +239,6 @@ internal sealed class ObjectKindService : IObjectKindService
         var vfxModel = RequireModel<VfxModel>(snapshot, ObjectKind.Vfx);
         return snapshot with
         {
-            Name = TextUtility.TrimOrFallback(snapshot.Name, "VFX"),
-            FolderPath = ObjectFolderUtility.SanitizeFolderPath(snapshot.FolderPath),
             Transform = snapshot.Transform with
             {
                 Scale = ClampScale(snapshot.Transform.Scale),
@@ -282,8 +261,6 @@ internal sealed class ObjectKindService : IObjectKindService
 
         return snapshot with
         {
-            Name = TextUtility.TrimOrFallback(snapshot.Name, "Light"),
-            FolderPath = ObjectFolderUtility.SanitizeFolderPath(snapshot.FolderPath),
             Model = lightModel with
             {
                 Color = new Vector3(

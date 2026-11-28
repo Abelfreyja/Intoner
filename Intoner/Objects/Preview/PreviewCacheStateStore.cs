@@ -4,16 +4,22 @@ using System.Runtime.InteropServices;
 namespace Intoner.Objects.Preview;
 
 internal sealed class PreviewCacheStateStore(
+    PreviewAssetService assets,
     PreviewCachePolicy.Mode thumbnailPolicy,
-    TimeSpan detailGeometryAssetRetention)
+    TimeSpan detailGeometryAssetRetention) : IDisposable
 {
+    private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(1);
+    private long _nextCleanupAtMs;
     private readonly Lock _lock = new();
     private readonly Dictionary<string, PreviewCacheState.Asset> _states = new(StringComparer.OrdinalIgnoreCase);
+
+    private bool _disposed;
 
     public PreviewCacheState.Asset GetOrCreate(PreviewAsset asset)
     {
         lock (_lock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_states.TryGetValue(asset.CacheKey, out PreviewCacheState.Asset? state))
             {
                 lock (state.SyncRoot)
@@ -101,85 +107,79 @@ internal sealed class PreviewCacheStateStore(
             pendingThumbnailBytes);
     }
 
+    public void TrimIfDue(long now)
+    {
+        long nextCleanupAtMs = Interlocked.Read(ref _nextCleanupAtMs);
+        if (now < nextCleanupAtMs)
+        {
+            return;
+        }
+
+        long next = now + (long)CleanupInterval.TotalMilliseconds;
+        if (Interlocked.CompareExchange(ref _nextCleanupAtMs, next, nextCleanupAtMs) != nextCleanupAtMs)
+        {
+            return;
+        }
+
+        assets.Trim(now);
+        TrimRenderCaches(now);
+    }
+
     public void TrimRenderCaches(long now)
     {
         lock (_lock)
         {
-            List<RenderTrimCandidate> thumbnailCandidates = [];
-            List<string> removableAssetKeys = [];
-
+            List<RenderTrimCandidate>? retained = null;
+            long totalBytes = 0;
             foreach ((string assetKey, PreviewCacheState.Asset state) in _states)
             {
                 lock (state.SyncRoot)
                 {
-                    PreviewCacheState.Render renderState = state.ThumbnailRenderState;
-                    TrimPendingTexture(renderState, now);
+                    PreviewCacheState.Render render = state.ThumbnailRenderState;
 
-                    if (renderState.HasRetainedTexture())
+                    if (state.GeometryEntry is { } entry && !assets.IsCurrentGeometry(entry))
                     {
-                        thumbnailCandidates.Add(new RenderTrimCandidate(state, renderState.LastAccessAtMs));
+                        state.GeometryEntry = null;
+                        state.NextLoadRetryAtMs = 0;
+                        state.Error = null;
+                        render.PendingTexture = null;
                     }
 
-                    if (ShouldRemoveState(state, now))
+                    TrimPendingTexture(render, now);
+
+                    if (render.HasRetainedTexture())
                     {
-                        removableAssetKeys.Add(assetKey);
+                        if (PreviewCachePolicy.IsExpired(render.LastAccessAtMs, now, thumbnailPolicy.TextureRetention))
+                        {
+                            render.ReleaseRetainedTextures();
+                        }
+                        else
+                        {
+                            (retained ??= []).Add(new(state, render.LastAccessAtMs));
+                            totalBytes += render.GetRetainedTextureByteCount();
+                        }
+                    }
+                    else if (ShouldRemoveState(state, now))
+                    {
+                        render.DisposeResources();
+                        state.GeometryEntry = null;
+                        _states.Remove(assetKey);
                     }
                 }
             }
 
-            TrimModeTextures(
-                thumbnailCandidates,
-                now,
-                thumbnailPolicy);
-
-            foreach (string assetKey in removableAssetKeys)
+            if (retained is not null && (retained.Count > thumbnailPolicy.MaxTextureCount || totalBytes > thumbnailPolicy.MaxTextureBytes))
             {
-                if (!_states.TryGetValue(assetKey, out PreviewCacheState.Asset? state))
-                {
-                    continue;
-                }
-
-                lock (state.SyncRoot)
-                {
-                    if (!ShouldRemoveState(state, now))
-                    {
-                        continue;
-                    }
-
-                    state.ThumbnailRenderState.DisposeResources();
-                    state.GeometryEntry = null;
-                }
-
-                _states.Remove(assetKey);
+                TrimOverBudget(retained, totalBytes);
             }
         }
     }
 
-    public void DetachGeometryEntry(PreviewAssetState.GeometryEntry entry)
+    public void Dispose()
     {
         lock (_lock)
         {
-            foreach (PreviewCacheState.Asset state in _states.Values)
-            {
-                lock (state.SyncRoot)
-                {
-                    if (!ReferenceEquals(state.GeometryEntry, entry))
-                    {
-                        continue;
-                    }
-
-                    state.GeometryEntry = null;
-                    state.NextLoadRetryAtMs = 0;
-                    state.Error = null;
-                }
-            }
-        }
-    }
-
-    public void Clear()
-    {
-        lock (_lock)
-        {
+            _disposed = true;
             foreach (PreviewCacheState.Asset state in _states.Values)
             {
                 lock (state.SyncRoot)
@@ -208,57 +208,28 @@ internal sealed class PreviewCacheStateStore(
         renderState.PendingTexture = null;
     }
 
-    private static void TrimModeTextures(
-        List<RenderTrimCandidate> renderStates,
-        long now,
-        PreviewCachePolicy.Mode policy)
+    private void TrimOverBudget(List<RenderTrimCandidate> retained, long totalBytes)
     {
-        if (renderStates.Count == 0)
+        retained.Sort(static (left, right) => left.LastAccessAtMs.CompareTo(right.LastAccessAtMs));
+        int remaining = retained.Count;
+        foreach ((PreviewCacheState.Asset state, long lastAccessAtMs) in retained)
         {
-            return;
-        }
-
-        renderStates.Sort(static (left, right) => left.LastAccessAtMs.CompareTo(right.LastAccessAtMs));
-        long totalBytes = 0;
-        int remainingCount = 0;
-        for (var i = 0; i < renderStates.Count; i++)
-        {
-            PreviewCacheState.Asset state = renderStates[i].State;
-            lock (state.SyncRoot)
+            if (remaining <= thumbnailPolicy.MaxTextureCount && totalBytes <= thumbnailPolicy.MaxTextureBytes)
             {
-                PreviewCacheState.Render renderState = state.ThumbnailRenderState;
-                if (!renderState.HasRetainedTexture())
-                {
-                    continue;
-                }
-
-                totalBytes += renderState.GetRetainedTextureByteCount();
-                remainingCount++;
+                break;
             }
-        }
 
-        for (var i = 0; i < renderStates.Count; i++)
-        {
-            PreviewCacheState.Asset state = renderStates[i].State;
             lock (state.SyncRoot)
             {
-                PreviewCacheState.Render renderState = state.ThumbnailRenderState;
-                if (!renderState.HasRetainedTexture())
+                PreviewCacheState.Render render = state.ThumbnailRenderState;
+                if (!render.HasRetainedTexture() || render.LastAccessAtMs != lastAccessAtMs)
                 {
                     continue;
                 }
 
-                bool shouldEvict = PreviewCachePolicy.IsExpired(renderState.LastAccessAtMs, now, policy.TextureRetention)
-                    || remainingCount > policy.MaxTextureCount
-                    || totalBytes > policy.MaxTextureBytes;
-                if (!shouldEvict)
-                {
-                    continue;
-                }
-
-                totalBytes -= renderState.GetRetainedTextureByteCount();
-                remainingCount--;
-                renderState.ReleaseRetainedTextures();
+                totalBytes -= render.GetRetainedTextureByteCount();
+                remaining--;
+                render.ReleaseRetainedTextures();
             }
         }
     }
@@ -275,7 +246,7 @@ internal sealed class PreviewCacheStateStore(
             return false;
         }
 
-        return PreviewCachePolicy.IsExpired(state.LastThumbnailAccessAtMs, now, thumbnailPolicy.AssetRetention)
+        return PreviewCachePolicy.IsExpired(state.ThumbnailRenderState.LastAccessAtMs, now, thumbnailPolicy.AssetRetention)
             && PreviewCachePolicy.IsExpired(state.LastDetailAccessAtMs, now, detailGeometryAssetRetention);
     }
 

@@ -25,7 +25,6 @@ internal static class PreviewCacheState
         public int LoadFailureCount { get; set; }
         public long NextLoadRetryAtMs { get; set; }
         public long LastDetailAccessAtMs { get; set; }
-        public long LastThumbnailAccessAtMs { get; set; }
         public Render ThumbnailRenderState { get; } = new();
     }
 
@@ -34,16 +33,12 @@ internal static class PreviewCacheState
         public IDalamudTextureWrap? Texture { get; set; }
         public long TextureByteCount { get; set; }
         public PendingThumbnailTexture? PendingTexture { get; set; }
-        public PreviewRender.Request LastRenderedRequest { get; set; }
-        public bool HasRenderedRequest { get; set; }
+        public PreviewRender.Request? LastRenderedRequest { get; set; }
         public bool LastRenderSucceeded { get; set; }
-        public PreviewRender.Request RequestedRequest { get; set; }
-        public bool HasRequestedRequest { get; set; }
-        public PreviewRender.Request ActiveRenderRequest { get; set; }
-        public bool HasActiveRenderRequest { get; set; }
+        public PreviewRender.Request? Requested { get; set; }
+        public PreviewRender.Request? ActiveRequest { get; set; }
         public CancellationTokenSource? RenderCancellation { get; set; }
         public bool RenderQueued { get; set; }
-        public bool RenderRunning { get; set; }
         public long LastAccessAtMs { get; set; }
         public string? Error { get; set; }
         public int RenderFailureCount { get; set; }
@@ -51,16 +46,20 @@ internal static class PreviewCacheState
         public long NextAssetRetryAtMs { get; set; }
 
         public bool HasActiveResources()
-            => Texture is not null
-                || PendingTexture is not null
-                || RenderQueued
-                || RenderRunning;
+            => HasRetainedTexture() || RenderQueued || ActiveRequest.HasValue;
 
         public bool HasRetainedTexture()
             => Texture is not null || PendingTexture is not null;
 
         public long GetRetainedTextureByteCount()
             => TextureByteCount + (PendingTexture?.ByteCount ?? 0);
+
+        public void ClearFailure()
+        {
+            Error = null;
+            RenderFailureCount = 0;
+            NextRenderRetryAtMs = 0;
+        }
 
         public void ReleaseTexture()
         {

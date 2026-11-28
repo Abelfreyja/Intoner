@@ -1,63 +1,52 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
+using Intoner.Services.Configuration;
 using System.Diagnostics.CodeAnalysis;
 
 namespace Intoner.Objects.Catalog;
 
 internal sealed class FurnitureCatalogResolver(IObjectCatalogService catalogService)
 {
-    private readonly Dictionary<HousingFurnitureArea, FurnitureLookup> _lookups = [];
+    private readonly Dictionary<ObjectHousingArea, FurnitureLookup> _lookups = [];
     private readonly Lock _lookupLock = new();
 
     public bool TryFind(
         uint itemId,
         string name,
-        HousingFurnitureArea area,
+        ObjectHousingArea area,
         [NotNullWhen(true)] out FurnitureCatalogMatch? match)
     {
-        FurnitureLookup lookup = GetLookup(area);
-        match = null;
-
-        if (itemId != 0 && lookup.ByItemId.TryGetValue(itemId, out match))
+        if (itemId != 0)
         {
-            return true;
+            return GetLookup(area).ByItemId.TryGetValue(itemId, out match);
         }
 
-        return itemId == 0
-            && !string.IsNullOrWhiteSpace(name)
-            && lookup.ByName.TryGetValue(TextUtility.TrimOrEmpty(name), out match);
+        string normalizedName = TextUtility.TrimOrEmpty(name);
+        match = null;
+        return normalizedName.Length != 0 && GetLookup(area).ByName.TryGetValue(normalizedName, out match);
     }
 
     public bool TryResolve(
         ObjectSnapshot snapshot,
-        HousingFurnitureArea area,
+        ObjectHousingArea area,
         [NotNullWhen(true)] out FurnitureModel? furnitureModel,
         [NotNullWhen(true)] out FurnitureCatalogMatch? match)
     {
         furnitureModel = null;
         match = null;
         if (snapshot.Model is not FurnitureModel model
-            || !catalogService.TryResolveFurnitureVariant(
-                model.SharedGroupPath,
-                model.HousingRowId,
-                model.ItemRowId,
-                out ObjectCatalogEntry? entry,
-                out ObjectCatalogFurnitureVariant? variant))
-        {
-            return false;
-        }
-
-        if (variant.HousingMetadata.Area != area)
+            || !catalogService.TryResolveFurnitureVariant(model, out ObjectCatalogFurnitureResult result)
+            || result.Variant.HousingMetadata.Area != area)
         {
             return false;
         }
 
         furnitureModel = model;
-        match = new FurnitureCatalogMatch(entry, variant);
+        match = new FurnitureCatalogMatch(result.Entry.PlacementPath, result.Variant);
         return true;
     }
 
-    private FurnitureLookup GetLookup(HousingFurnitureArea area)
+    private FurnitureLookup GetLookup(ObjectHousingArea area)
     {
         lock (_lookupLock)
         {
@@ -72,7 +61,7 @@ internal sealed class FurnitureCatalogResolver(IObjectCatalogService catalogServ
         }
     }
 
-    private FurnitureLookup BuildLookup(HousingFurnitureArea area)
+    private FurnitureLookup BuildLookup(ObjectHousingArea area)
     {
         Dictionary<uint, FurnitureCatalogMatch> byItemId = [];
         Dictionary<string, FurnitureCatalogMatch> byName = new(StringComparer.OrdinalIgnoreCase);
@@ -90,26 +79,22 @@ internal sealed class FurnitureCatalogResolver(IObjectCatalogService catalogServ
                     continue;
                 }
 
-                FurnitureCatalogMatch match = new(entry, variant);
+                FurnitureCatalogMatch match = new(entry.PlacementPath, variant);
                 if (variant.ItemRowId != 0)
                 {
                     byItemId.TryAdd(variant.ItemRowId, match);
                 }
 
-                AddNameMatch(byName, variant.Name, match);
+                string normalizedName = TextUtility.TrimOrEmpty(variant.Name);
+
+                if (normalizedName.Length != 0)
+                {
+                    byName.TryAdd(normalizedName, match);
+                }
             }
         }
 
         return new FurnitureLookup(byItemId, byName);
-    }
-
-    private static void AddNameMatch(Dictionary<string, FurnitureCatalogMatch> byName, string name, FurnitureCatalogMatch match)
-    {
-        string normalizedName = TextUtility.TrimOrEmpty(name);
-        if (normalizedName.Length > 0)
-        {
-            byName.TryAdd(normalizedName, match);
-        }
     }
 
     private sealed record FurnitureLookup(

@@ -1,4 +1,5 @@
 using Intoner.Objects.Api;
+using Intoner.Objects.Utils;
 using System.Diagnostics.CodeAnalysis;
 
 namespace Intoner.Scene;
@@ -12,8 +13,11 @@ internal interface ISceneLocationService
     /// <summary> raised after a game location transition may have changed the current scope </summary>
     event Action? LocationInvalidated;
 
-    /// <summary> gets whether the game is currently changing location </summary>
-    bool IsTransitioning { get; }
+    /// <summary> samples the transition flags on the framework thread and publishes changes </summary>
+    bool RefreshTransition();
+
+    /// <summary> last territory published by the framework, or zero while logged out or changing location </summary>
+    uint ObservedTerritoryId { get; }
 
     /// <summary> gets public worlds ordered by data center and world name </summary>
     IReadOnlyList<SceneWorldInfo> PublicWorlds { get; }
@@ -33,8 +37,8 @@ internal interface ISceneLocationService
     /// <summary> matches an authored location against the current world and address </summary>
     bool MatchesLocation(SceneCreationContext location, SceneLocationScope current);
 
-    /// <summary> resolves the display name for a territory from the game sheets </summary>
-    string GetTerritoryName(uint territoryId);
+    /// <summary> resolves the territory name and search terms from the game sheets </summary>
+    ObjectTerritoryMetadata GetTerritoryMetadata(uint territoryId);
 
     /// <summary> gets the current creation context for new placed items </summary>
     SceneCreationContext GetCurrentCreationContext();

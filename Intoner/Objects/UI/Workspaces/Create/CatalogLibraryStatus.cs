@@ -9,6 +9,8 @@ namespace Intoner.Objects.UI;
 
 internal sealed class CatalogLibraryStatus
 {
+    private const int MaximumCachedBadges = 256;
+
     private readonly IObjectLibrary          _objectLibrary;
     private readonly TerritoryArtworkService _territoryArtwork;
     private CatalogBadgeCache? _catalogBadgeCache;
@@ -25,9 +27,9 @@ internal sealed class CatalogLibraryStatus
     {
         ObjectLibrarySnapshot library = _objectLibrary.Current;
 
-        if (_catalogBadgeCache is not { } badgeCache || badgeCache.Revision != library.Revision)
+        if (_catalogBadgeCache is not { } badgeCache || !ReferenceEquals(badgeCache.Snapshot, library))
         {
-            badgeCache = new CatalogBadgeCache(library.Revision);
+            badgeCache = new CatalogBadgeCache(library);
             _catalogBadgeCache = badgeCache;
         }
 
@@ -54,6 +56,11 @@ internal sealed class CatalogLibraryStatus
                 ThemeColors.AccentYellow));
         }
 
+        if (cachedEntry is null && badgeCache.Entries.Count >= MaximumCachedBadges)
+        {
+            badgeCache.Entries.Clear();
+        }
+
         badgeCache.Entries[preset] = new CatalogBadgeEntry(bgObjectInfo, badges);
         return badges;
     }
@@ -65,7 +72,7 @@ internal sealed class CatalogLibraryStatus
             return null;
         }
 
-        TerritoryUsageTooltip.Data usage = TerritoryUsageTooltip.Build(info, _territoryArtwork);
+        TerritoryUsageTooltip.Data usage = TerritoryUsageTooltip.Build(info.Territories, _territoryArtwork);
         if (usage.TotalCount == 0)
         {
             return null;
@@ -93,7 +100,7 @@ internal sealed class CatalogLibraryStatus
         ObjectCatalogBgObjectInfo? BgObjectInfo,
         IReadOnlyList<EditorBadge> Badges);
 
-    internal sealed record CatalogBadgeCache(long Revision)
+    internal sealed record CatalogBadgeCache(ObjectLibrarySnapshot Snapshot)
     {
         public Dictionary<ObjectLibraryPreset, CatalogBadgeEntry> Entries { get; } = [];
     }

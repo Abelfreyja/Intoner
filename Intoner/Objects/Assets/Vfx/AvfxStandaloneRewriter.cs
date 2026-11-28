@@ -6,13 +6,6 @@ namespace Intoner.Objects.Assets;
 
 internal static class AvfxStandaloneRewriter
 {
-    private const int DetachedTimelineBindPoint = -1;
-    private const int DefaultBinderBindPoint = 0;
-    private const int DefaultBinderBindTargetPoint = 0;
-    private const int DefaultBinderBindPointId = 0;
-    private const int TargetBinderBindPoint = 1;
-    private const int ByNameBinderBindTargetPoint = 3;
-
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct RewriteResult(
         int TimelineBindPointCount,
@@ -22,78 +15,38 @@ internal static class AvfxStandaloneRewriter
         public int TotalCount
             => TimelineBindPointCount + TimelineBinderCount + BinderPropertyCount;
 
-        public AvfxRewritePolicy.Capability AppliedCapabilities
-            => AvfxRewritePolicy.FromRewriteCounts(
-                TimelineBindPointCount,
-                TimelineBinderCount,
-                BinderPropertyCount);
+        public Capability AppliedCapabilities
+            => (TimelineBindPointCount > 0 ? Capability.TimelineBindPoint : Capability.None)
+             | (TimelineBinderCount > 0 ? Capability.TimelineBinder : Capability.None)
+             | (BinderPropertyCount > 0 ? Capability.BinderAttachPoint : Capability.None);
     }
 
-    public static bool HasRewritableTimelineBindPoints(ReadOnlySpan<byte> data)
-        => CountRewritableTimelineBindPoints(data) > 0;
-
-    private static int CountRewritableTimelineBindPoints(ReadOnlySpan<byte> data)
-        => TryReadAttachments(data, out _, out int count) ? count : 0;
-
-    private static bool TryReadAttachments(ReadOnlySpan<byte> data, out Chunk avfx, out int count)
+    [Flags]
+    public enum Capability
     {
-        count = 0;
-        if (!TryReadRoot(data, out avfx))
-        {
-            return false;
-        }
-
-        ChunkCursor cursor = EnumerateChildren(data, avfx);
-        while (cursor.TryReadNext(out Chunk block))
-        {
-            if (block.Tag is not (AvfxMagic.Timeline or AvfxMagic.Binder))
-            {
-                continue;
-            }
-
-            int boundItemCount = 0;
-            ChunkCursor children = EnumerateChildren(data, block);
-            while (children.TryReadNext(out Chunk child))
-            {
-                if (block.Tag == AvfxMagic.Timeline && child.Tag == AvfxChunkReader.Tags.TimelineBinderNumber)
-                {
-                    if (!TryReadSignedPayload(data, child, out _))
-                    {
-                        return false;
-                    }
-                }
-                else if (block.Tag == AvfxMagic.Timeline && child.Tag == AvfxChunkReader.Tags.TimelineItem)
-                {
-                    if (!TryReadTimelineItemBindPoints(data, child, out boundItemCount))
-                    {
-                        return false;
-                    }
-                }
-                else if (block.Tag == AvfxMagic.Binder && IsBinderPropertyTag(child.Tag)
-                      && !TryReadBinderProperty(data, child, out _))
-                {
-                    return false;
-                }
-            }
-
-            if (!children.IsComplete)
-            {
-                return false;
-            }
-
-            count += boundItemCount;
-        }
-
-        return cursor.IsComplete;
+        None              = 0,
+        TimelineBindPoint = 1 << 0,
+        TimelineBinder    = 1 << 1,
+        BinderAttachPoint = 1 << 2,
     }
+
+    public static bool HasRewritableAttachments(ReadOnlySpan<byte> data)
+        => VfxAssetAnalyzer.TryAnalyzeAvfx(data, out _, requireAttachments: true);
 
     public static RewriteResult RewriteForStandaloneSpawn(Span<byte> data)
     {
-        if (!TryReadAttachments(data, out Chunk avfx, out _))
+        if (!TryReadRoot(data, out Chunk avfx)
+         || !VfxAssetAnalyzer.TryAnalyzeAvfx(data, out VfxAnalysis analysis, requireAttachments: true)
+         || !AvfxRewritePolicy.CanRewriteForStandaloneSpawn(analysis))
         {
             return default;
         }
 
+        return RewriteAttachments(data, avfx);
+    }
+
+    private static RewriteResult RewriteAttachments(Span<byte> data, in Chunk avfx)
+    {
         int timelineBindPointCount = 0;
         int timelineBinderCount = 0;
         int binderPropertyCount = 0;
@@ -103,8 +56,9 @@ internal static class AvfxStandaloneRewriter
             switch (child.Tag)
             {
                 case AvfxMagic.Timeline:
-                    timelineBindPointCount += RewriteTimelineItemBindPoints(data, child);
-                    timelineBinderCount += RewriteTimelineBinders(data, child);
+                    (int bindPoints, int binders) = RewriteTimeline(data, child);
+                    timelineBindPointCount += bindPoints;
+                    timelineBinderCount += binders;
                     break;
                 case AvfxMagic.Binder:
                     binderPropertyCount += RewriteBinderProperties(data, child);
@@ -115,49 +69,37 @@ internal static class AvfxStandaloneRewriter
         return new RewriteResult(timelineBindPointCount, timelineBinderCount, binderPropertyCount);
     }
 
-    private static int RewriteTimelineItemBindPoints(Span<byte> data, in Chunk timeline)
+    private static (int BindPoints, int Binders) RewriteTimeline(Span<byte> data, in Chunk timeline)
     {
-        int rewritten = 0;
-        ChunkCursor cursor = EnumerateChildren(data, timeline);
-        while (cursor.TryReadNext(out Chunk child))
-        {
-            if (child.Tag != AvfxChunkReader.Tags.TimelineItem)
-            {
-                continue;
-            }
-
-            ChunkCursor items = EnumerateChildren(data, child);
-            while (items.TryReadNext(out Chunk bindPointChunk))
-            {
-                if (bindPointChunk.Tag == AvfxChunkReader.Tags.TimelineBindPoint
-                 && TryReadSignedPayload(data, bindPointChunk, out int bindPoint)
-                 && bindPoint != DetachedTimelineBindPoint)
-                {
-                    WriteIntegerPayload(data, bindPointChunk, uint.MaxValue);
-                    rewritten++;
-                }
-            }
-        }
-
-        return rewritten;
-    }
-
-    private static int RewriteTimelineBinders(Span<byte> data, in Chunk timeline)
-    {
-        int rewritten = 0;
+        int bindPoints = 0;
+        int binders = 0;
         ChunkCursor cursor = EnumerateChildren(data, timeline);
         while (cursor.TryReadNext(out Chunk child))
         {
             if (child.Tag == AvfxChunkReader.Tags.TimelineBinderNumber
-             && TryReadSignedPayload(data, child, out int binderNumber)
-             && binderNumber >= 0)
+             && TryReadBytePayload(data, child, out byte binderNumber)
+             && binderNumber != DetachedTimelineBinder)
             {
                 WriteIntegerPayload(data, child, uint.MaxValue);
-                rewritten++;
+                binders++;
+            }
+            else if (child.Tag == AvfxChunkReader.Tags.TimelineItem)
+            {
+                ChunkCursor items = EnumerateChildren(data, child);
+                while (items.TryReadNext(out Chunk bindPointChunk))
+                {
+                    if (bindPointChunk.Tag == AvfxChunkReader.Tags.TimelineBindPoint
+                     && TryReadBytePayload(data, bindPointChunk, out byte bindPoint)
+                     && IsTimelineBindPointBound(bindPoint))
+                    {
+                        WriteIntegerPayload(data, bindPointChunk, uint.MaxValue);
+                        bindPoints++;
+                    }
+                }
             }
         }
 
-        return rewritten;
+        return (bindPoints, binders);
     }
 
     private static int RewriteBinderProperties(Span<byte> data, in Chunk binder)
@@ -184,21 +126,21 @@ internal static class AvfxStandaloneRewriter
 
         bool rewritten = false;
 
-        if (fields.BindPoint is { Value: TargetBinderBindPoint } point)
+        if (fields.BindPoint is { Value: (byte)BinderBindPoint.Target } point)
         {
-            WriteIntegerPayload(data, point.Chunk, DefaultBinderBindPoint);
+            WriteIntegerPayload(data, point.Chunk, (byte)BinderBindPoint.Caster);
             rewritten = true;
         }
 
-        if (fields.BindTargetPoint is { Value: ByNameBinderBindTargetPoint } target)
+        if (fields.BindTargetPoint is { Value: (byte)BinderBindTargetPoint.ByName } target)
         {
-            WriteIntegerPayload(data, target.Chunk, DefaultBinderBindTargetPoint);
+            WriteIntegerPayload(data, target.Chunk, (byte)BinderBindTargetPoint.Origin);
             rewritten = true;
         }
 
-        if (fields.BindPointId is { } id && id.Value != DefaultBinderBindPointId)
+        if (fields.BindPointId is { Value: not 0 } id)
         {
-            WriteIntegerPayload(data, id.Chunk, DefaultBinderBindPointId);
+            WriteIntegerPayload(data, id.Chunk, 0);
             rewritten = true;
         }
 

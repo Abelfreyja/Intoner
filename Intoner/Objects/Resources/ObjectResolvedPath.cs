@@ -153,8 +153,8 @@ internal static class ObjectResourcePathUtility
 
     private static bool HasCompatibleResourceKind(string requestedPath, ObjectResolvedPath resolvedPath)
     {
-        ObjectResourcePathKind requestedKind = ObjectAssetPathRules.ClassifyResourcePath(requestedPath);
-        if (requestedKind == ObjectResourcePathKind.Unknown)
+        GameAssetFileKind requestedKind = ObjectAssetPathRules.ClassifyResourcePath(requestedPath);
+        if (requestedKind == GameAssetFileKind.Unknown)
         {
             return false;
         }

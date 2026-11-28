@@ -26,18 +26,15 @@ internal interface IObjectRuntimeLocationService
 
 internal sealed class ObjectRuntimeLocationService : IObjectRuntimeLocationService
 {
-    private readonly IDataManager _gameData;
     private readonly IFramework _framework;
     private readonly ISceneLocationService _sceneLocationService;
     private readonly ObjectHousingRuntimeContextResolver _housingContextResolver;
 
     public ObjectRuntimeLocationService(
-        IDataManager gameData,
         IFramework framework,
         ISceneLocationService sceneLocationService,
         ObjectHousingRuntimeContextResolver housingContextResolver)
     {
-        _gameData = gameData;
         _framework = framework;
         _sceneLocationService = sceneLocationService;
         _housingContextResolver = housingContextResolver;
@@ -54,14 +51,11 @@ internal sealed class ObjectRuntimeLocationService : IObjectRuntimeLocationServi
     private ObjectRuntimeLocationContext BuildCurrentContext()
     {
         SceneLocationScope scope = _sceneLocationService.GetCurrentLocationScope();
-        ObjectTerritoryMetadata territory = BuildTerritoryMetadata(scope.TerritoryId);
+        ObjectTerritoryMetadata territory = _sceneLocationService.GetTerritoryMetadata(scope.TerritoryId);
         return new ObjectRuntimeLocationContext(
             scope,
             SceneCreationContext.FromScope(scope, territory.TerritoryName),
             territory,
             _housingContextResolver.Resolve(scope.TerritoryId));
     }
-
-    private ObjectTerritoryMetadata BuildTerritoryMetadata(uint territoryId)
-        => ObjectTerritoryMetadataUtility.BuildForTerritoryId(territoryId, _gameData);
 }

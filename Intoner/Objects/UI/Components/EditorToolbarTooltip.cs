@@ -118,7 +118,7 @@ internal static class EditorToolbarTooltip
         using var table = ImRaii.Table(
             "##toolbarTooltipActions",
             2,
-            ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoPadOuterX);
+            IntonerTooltipContent.TableFlags);
 
         if (!table)
         {
@@ -150,7 +150,7 @@ internal static class EditorToolbarTooltip
         using var table = ImRaii.Table(
             "##toolbarTooltipStatuses",
             separateState ? 3 : 2,
-            ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoPadOuterX);
+            IntonerTooltipContent.TableFlags);
 
         if (!table)
         {

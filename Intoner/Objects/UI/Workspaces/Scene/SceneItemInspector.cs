@@ -335,11 +335,8 @@ internal sealed partial class SceneItemInspector
 
         if (snapshot is not ObjectSnapshot objectSnapshot)
             return;
-        DrawInspectorSectionHeading("inspectorAppearanceHeading", SceneItemPresentation.ResolveObjectKindIcon(objectSnapshot.Kind), objectSnapshot.Kind switch
-        {
-            ObjectKind.Vfx => "VFX",
-            _ => objectSnapshot.Kind.ToString(),
-        });
+        DrawInspectorSectionHeading("inspectorAppearanceHeading", SceneItemPresentation.ResolveObjectKindIcon(objectSnapshot.Kind),
+            objectSnapshot.Kind.GetDisplayName());
         switch (objectSnapshot.Kind)
         {
             case ObjectKind.BgObject:
@@ -635,7 +632,7 @@ internal sealed partial class SceneItemInspector
         ImGui.SetNextItemWidth(-1f);
         if (ImGui.InputText("##bgObjectModelPath", ref modelPath, 512))
         {
-            bgObjectModel = _catalogInfo.ApplyBgObjectDefaults(bgObjectModel with { ModelPath = modelPath, ColliderDefinition = null });
+            bgObjectModel = _catalogInfo.ReplaceBgObjectPath(bgObjectModel, modelPath);
             ApplyInspectorModelEdit(
                 snapshot,
                 "BgObjectModelPath",

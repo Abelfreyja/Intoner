@@ -3,53 +3,83 @@ namespace Intoner.Objects.Assets;
 internal static class ObjectAssetPathRules
 {
     public static bool IsCatalogModelPath(string modelPath)
-    {
-        string normalizedPath = GameAssetPathRules.NormalizeGamePath(modelPath);
-        return IsCatalogModelPathNormalized(normalizedPath);
-    }
+        => ClassifyKnownAssetPath(modelPath) == AssetPathKind.Model;
 
     public static bool IsCatalogSharedGroupPath(string sharedGroupPath)
+        => ClassifyKnownAssetPath(sharedGroupPath) == AssetPathKind.SharedGroup;
+
+    public static bool IsCatalogLayoutPath(string path)
     {
-        string normalizedPath = GameAssetPathRules.NormalizeGamePath(sharedGroupPath);
-        return IsCatalogSharedGroupPathNormalized(normalizedPath);
+        string normalizedPath = GameAssetPathRules.NormalizeGamePath(path);
+        return GameAssetPathRules.IsBackgroundPath(normalizedPath)
+            && (normalizedPath.EndsWith(".lvb", StringComparison.OrdinalIgnoreCase)
+                || normalizedPath.EndsWith(".lgb", StringComparison.OrdinalIgnoreCase));
     }
 
     public static bool IsBgObjectModelPath(string modelPath)
     {
         string normalizedPath = GameAssetPathRules.NormalizeGamePath(modelPath);
-        return IsCatalogModelPathNormalized(normalizedPath)
+        return ClassifyKnownAssetPathNormalized(normalizedPath) == AssetPathKind.Model
+            && !normalizedPath.Contains("/bgplate/", StringComparison.OrdinalIgnoreCase)
             && (normalizedPath.Contains("/bgparts/", StringComparison.OrdinalIgnoreCase)
                 || normalizedPath.Contains("/evt/", StringComparison.OrdinalIgnoreCase));
     }
 
-    public static AssetPathKind ClassifyKnownAssetPath(string path)
+    /// <summary> returns the <c>bg/{repository}/{folder}</c> prefix, e.g. <c>bg/ffxiv/roc_r1</c> </summary>
+    public static ReadOnlySpan<char> GetBgRegionRoot(string path)
     {
-        string normalizedPath = GameAssetPathRules.NormalizeGamePath(path);
-        if (IsCatalogModelPathNormalized(normalizedPath))
+        if (!path.StartsWith("bg/", StringComparison.Ordinal))
         {
-            return AssetPathKind.Model;
+            return [];
         }
 
-        if (IsCatalogSharedGroupPathNormalized(normalizedPath))
+        int repositoryEnd = path.IndexOf('/', 3);
+        int regionEnd = repositoryEnd <= 3 ? -1 : path.IndexOf('/', repositoryEnd + 1);
+        return regionEnd > repositoryEnd + 1 ? path.AsSpan(0, regionEnd) : [];
+    }
+
+    public static bool HasSceneModelPrefix(ReadOnlySpan<char> stem)
+        => stem.Length > 5 && stem[4] == '_'
+            && stem[..4].IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyz0123456789") < 0;
+
+    public static int GetSceneModelPrefixLength(ReadOnlySpan<char> stem)
+    {
+        if (!HasSceneModelPrefix(stem))
         {
-            return AssetPathKind.SharedGroup;
+            return 0;
         }
 
-        return GameAssetPathRules.ClassifyNormalizedFilePath(normalizedPath) switch
+        int width = stem[5..].IndexOf('_');
+        return width > 0 && stem.Length > width + 6
+            && stem.Slice(5, width).IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyz0123456789") < 0 ? width + 6 : 0;
+    }
+
+    public static AssetPathKind ClassifyKnownAssetPath(string path)
+        => ClassifyKnownAssetPathNormalized(GameAssetPathRules.NormalizeGamePath(path));
+
+    public static AssetPathKind ClassifyKnownAssetPathNormalized(string path)
+        => GameAssetPathRules.ClassifyNormalizedFilePath(path) switch
         {
+            GameAssetFileKind.Mdl when GameAssetPathRules.IsBackgroundPath(path) => AssetPathKind.Model,
+            GameAssetFileKind.Sgb when GameAssetPathRules.IsBackgroundPath(path) => AssetPathKind.SharedGroup,
             GameAssetFileKind.Avfx => AssetPathKind.Vfx,
             GameAssetFileKind.Tmb => AssetPathKind.Timeline,
             GameAssetFileKind.Mtrl => AssetPathKind.Material,
             GameAssetFileKind.Eid => AssetPathKind.Eid,
             _ => AssetPathKind.Unknown,
         };
+
+    public static GameAssetFileKind ClassifyResourcePath(string path)
+    {
+        GameAssetFileKind kind = GameAssetPathRules.ClassifyNormalizedFilePath(GameAssetPathRules.NormalizeGamePath(path));
+        return kind is GameAssetFileKind.Mdl or GameAssetFileKind.Sgb or GameAssetFileKind.Tmb or GameAssetFileKind.Sklb
+            or GameAssetFileKind.Pap or GameAssetFileKind.Mtrl or GameAssetFileKind.Tex or GameAssetFileKind.Shpk
+            or GameAssetFileKind.Avfx or GameAssetFileKind.Atex or GameAssetFileKind.Scd or GameAssetFileKind.Pcb
+                ? kind : GameAssetFileKind.Unknown;
     }
 
-    public static ObjectResourcePathKind ClassifyResourcePath(string path)
-        => ClassifyResourcePathNormalized(GameAssetPathRules.NormalizeGamePath(path));
-
     public static bool IsSupportedResourcePath(string path)
-        => ClassifyResourcePath(path) != ObjectResourcePathKind.Unknown;
+        => ClassifyResourcePath(path) != GameAssetFileKind.Unknown;
 
     public static IEnumerable<string> CollectBgModelAnimationResourcePaths(string modelPath)
     {
@@ -70,47 +100,12 @@ internal static class ObjectAssetPathRules
         yield return $"{basePath}.pap";
     }
 
-    public static bool IsRelevantRuntimeCapturePath(string path)
-        => ClassifyKnownAssetPath(path) is AssetPathKind.Model or AssetPathKind.SharedGroup or AssetPathKind.Vfx or AssetPathKind.Timeline;
+    public static bool IsRuntimeCaptureKind(AssetPathKind kind)
+        => kind is AssetPathKind.Model or AssetPathKind.SharedGroup or AssetPathKind.Vfx or AssetPathKind.Timeline;
 
     public static bool IsRelevantSqpackCatalogSeedPath(string path)
     {
-        string normalizedPath = GameAssetPathRules.NormalizeGamePath(path);
-        return IsCatalogModelPathNormalized(normalizedPath)
-            || IsCatalogSharedGroupPathNormalized(normalizedPath)
-            || GameAssetPathRules.ClassifyNormalizedFilePath(normalizedPath) is GameAssetFileKind.Avfx
-                                                    or GameAssetFileKind.Tmb
-                                                    or GameAssetFileKind.Eid;
+        AssetPathKind kind = ClassifyKnownAssetPath(path);
+        return IsRuntimeCaptureKind(kind) || kind == AssetPathKind.Eid;
     }
-
-    private static ObjectResourcePathKind ClassifyResourcePathNormalized(string path)
-        => GameAssetPathRules.ClassifyNormalizedFilePath(path) switch
-        {
-            GameAssetFileKind.Mdl => ObjectResourcePathKind.Model,
-            GameAssetFileKind.Sgb => ObjectResourcePathKind.SharedGroup,
-            GameAssetFileKind.Tmb => ObjectResourcePathKind.Timeline,
-            GameAssetFileKind.Sklb => ObjectResourcePathKind.Sklb,
-            GameAssetFileKind.Pap => ObjectResourcePathKind.Pap,
-            GameAssetFileKind.Mtrl => ObjectResourcePathKind.Material,
-            GameAssetFileKind.Tex => ObjectResourcePathKind.Texture,
-            GameAssetFileKind.Shpk => ObjectResourcePathKind.ShaderPackage,
-            GameAssetFileKind.Avfx => ObjectResourcePathKind.Vfx,
-            GameAssetFileKind.Atex => ObjectResourcePathKind.Atex,
-            GameAssetFileKind.Scd => ObjectResourcePathKind.Sound,
-            GameAssetFileKind.Pcb => ObjectResourcePathKind.Collision,
-            _ => ObjectResourcePathKind.Unknown,
-        };
-
-    private static bool IsCatalogModelPathNormalized(string path)
-        => IsCatalogBgPath(path)
-            && GameAssetPathRules.ClassifyNormalizedFilePath(path) == GameAssetFileKind.Mdl;
-
-    private static bool IsCatalogSharedGroupPathNormalized(string path)
-        => IsCatalogBgPath(path)
-            && GameAssetPathRules.ClassifyNormalizedFilePath(path) == GameAssetFileKind.Sgb;
-
-    private static bool IsCatalogBgPath(string path)
-        => !string.IsNullOrWhiteSpace(path)
-            && (path.StartsWith("bg/", StringComparison.OrdinalIgnoreCase)
-                || path.StartsWith("bgcommon/", StringComparison.OrdinalIgnoreCase));
 }

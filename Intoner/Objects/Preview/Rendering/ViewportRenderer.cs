@@ -71,7 +71,7 @@ internal sealed class ViewportRenderer : IDisposable
         GpuLeasedResource<ViewportMesh>.Lease? meshLease = null;
         try
         {
-            long now = GetNowMilliseconds();
+            long now = Environment.TickCount64;
             renderTargetLease = _renderTargetCache.GetOrCreateLease(device, width, height, now);
             if (!TryGetOrUploadMesh(geometryEntry, asset, out meshLease, out error) || meshLease is null)
             {
@@ -167,7 +167,4 @@ internal sealed class ViewportRenderer : IDisposable
         _meshCache.Clear();
         _renderTargetCache.Clear();
     }
-
-    private static long GetNowMilliseconds()
-        => Environment.TickCount64;
 }

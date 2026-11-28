@@ -20,6 +20,9 @@ internal static class ObjectRuntimeFailureCodes
     /// </summary>
     public const string CreateFailed = "create_failed";
 
+    /// <summary> all reserved furniture slots are in use </summary>
+    public const string FurnitureCapacityExhausted = "furniture_capacity_exhausted";
+
     /// <summary>
     /// Another active object already owns the requested runtime id.
     /// </summary>

@@ -14,6 +14,7 @@ internal static class ThumbnailRenderer
         int height,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var pixels = new byte[Math.Max(1, width * height * 4)];
         if (geometry.Positions.Length == 0 || geometry.TriangleCount == 0 || width <= 0 || height <= 0)
         {
@@ -62,8 +63,9 @@ internal static class ThumbnailRenderer
                 }
 
                 int transparentCount = 0;
-                for (var triangleIndex = 0; triangleIndex < geometry.TriangleCount; triangleIndex++)
+                for (int triangleIndex = 0; triangleIndex < geometry.TriangleCount; ++triangleIndex)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var triangle = projectedTriangles[triangleIndex];
                     if (triangle.IsVisible && triangle.EnableTransparency)
                     {
@@ -71,8 +73,10 @@ internal static class ThumbnailRenderer
                     }
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 Span<ThumbnailTriangle> transparentTriangles = projectedTriangles.AsSpan(0, transparentCount);
                 transparentTriangles.Sort(static (left, right) => right.SortDepth.CompareTo(left.SortDepth));
+
                 for (var i = 0; i < transparentTriangles.Length; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();

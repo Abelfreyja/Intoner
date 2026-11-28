@@ -1,10 +1,12 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
-using Intoner.Objects.Catalog;
 using Intoner.Objects.Library;
+using Intoner.Objects.Models;
 using Intoner.Objects.UI.Components;
+using Intoner.UI.Performance;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.UI;
 
@@ -12,18 +14,15 @@ internal sealed class ObjectBrowserPanel
 {
     private readonly IObjectLibrary         _objectLibrary;
     private readonly EditorOverlayLayer     _editorOverlayLayer;
-    private readonly EditorFilterBar        _filterBar;
     private readonly CreateBrowserSelection _browserSelection;
 
     public ObjectBrowserPanel(
         IObjectLibrary objectLibrary,
         EditorOverlayLayer editorOverlayLayer,
-        EditorFilterBar filterBar,
         CreateBrowserSelection browserSelection)
     {
         _objectLibrary      = objectLibrary;
         _editorOverlayLayer = editorOverlayLayer;
-        _filterBar          = filterBar;
         _browserSelection   = browserSelection;
     }
 
@@ -54,58 +53,78 @@ internal sealed class ObjectBrowserPanel
             hovered && !IntonerTooltipScroll.MouseWheelClaimed);
     }
 
-    internal void DrawCatalogHeaderCard(
-        string id,
-        FontAwesomeIcon icon,
-        ObjectCatalogSection section,
-        ref string filter,
-        string searchHint,
-        ref string groupFilter,
-        IReadOnlyList<ObjectCatalogFilterCount> groupCounts,
-        int filteredCount,
-        Action? drawHeaderActions = null,
-        Vector2 headerActionsSize = default)
-    {
-        var currentFilter = filter;
-        var currentGroupFilter = groupFilter;
-        DrawCatalogHeaderCardCore(
-            id,
-            icon,
-            $"{section.DisplayName} Catalog",
-            section.Count,
-            filteredCount,
-            section.Count,
-            ref currentFilter,
-            searchHint,
-            drawHeaderActions,
-            headerActionsSize,
-            () =>
+    internal void DrawEntries<T>(string id, IReadOnlyList<T> entries, string emptyText, int focusIndex,
+        Action<T, float> drawRow, Action<T, Vector2>? drawTile = null)
+        => DrawCatalogEntriesPanel(id, entries.Count, emptyText, () =>
+        {
+            if (drawTile is null)
             {
-                currentGroupFilter = _filterBar.DrawCatalogFilterButtons(id, currentGroupFilter, groupCounts);
-            });
+                float itemHeight = EditorLayout.Scaled(48f);
+                float itemSpacingY = EditorLayout.ResolveObjectListItemSpacingY();
+                UiVirtualList.Draw(
+                    entries,
+                    UiVirtualListOptions.Rows(itemHeight, itemSpacingY) with
+                    {
+                        DrawTrailingSpacing = true,
+                        FocusIndex = focusIndex,
+                    },
+                    (entry, _) => drawRow(entry, itemHeight));
+                return;
+            }
 
-        filter = currentFilter;
-        groupFilter = currentGroupFilter;
-    }
+            float tileSpacing = ImGui.GetStyle().ItemSpacing.X;
+            float availableWidth = EditorScrollList.GetStableContentWidth();
+            float minimumTileEdge = EditorLayout.Scaled(72f);
+            int columns = Math.Clamp((int)MathF.Floor((availableWidth + tileSpacing) / (minimumTileEdge + tileSpacing)), 1, 5);
+            float tileEdge = EditorLayout.Positive((availableWidth - ((columns - 1) * tileSpacing)) / columns);
+            int rowCount = (entries.Count + columns - 1) / columns;
+            Vector2 tileSize = new(tileEdge, tileEdge);
 
-    internal void DrawCatalogHeaderCardCore(
-        string id,
-        FontAwesomeIcon icon,
-        string title,
-        int totalCount,
-        int filteredCount,
-        int catalogCount,
+            UiVirtualList.DrawIndices(
+                rowCount,
+                UiVirtualListOptions.Rows(tileEdge, tileSpacing) with
+                {
+                    DrawTrailingSpacing = true,
+                    FocusIndex = focusIndex >= 0 ? focusIndex / columns : -1,
+                },
+                row =>
+                {
+                    for (int column = 0; column < columns; column++)
+                    {
+                        int entryIndex = (row * columns) + column;
+                        if (entryIndex >= entries.Count)
+                        {
+                            break;
+                        }
+
+                        drawTile(entries[entryIndex], tileSize);
+
+                        if (column + 1 < columns && entryIndex + 1 < entries.Count)
+                        {
+                            ImGui.SameLine(0f, tileSpacing);
+                        }
+                    }
+                });
+        });
+
+    internal readonly record struct Header(string Id, string Title, string SearchHint);
+
+    [StructLayout(LayoutKind.Auto)]
+    internal readonly record struct EntryCounts(int Total, int Filtered, int? Catalog = null);
+
+    internal bool DrawBrowserHeader(
+        Header header,
+        EntryCounts counts,
         ref string filter,
-        string searchHint,
-        Action? drawHeaderActions,
-        Vector2 headerActionsSize,
-        Action? drawAfterFilter)
+        Func<bool>? drawFilters = null,
+        (Vector2 Size, Action Draw)? actions = null)
     {
         var accent = ThemeColors.AccentPrimary;
         var currentFilter = filter;
+        bool changed = false;
         var cardPadding = EditorLayout.ResolveObjectListCardPadding();
         EditorCard.DrawPanelCard(
-            $"{id}_header",
+            $"{header.Id}_header",
             ThemeColors.ButtonDefault with { W = 0.30f },
             accent with { W = 0.28f },
             EditorLayout.Scaled(8f),
@@ -116,37 +135,39 @@ internal sealed class ObjectBrowserPanel
                 float headerRowWidth = ImGui.GetContentRegionAvail().X;
                 float headerRowMaxX = headerRowStart.X + headerRowWidth;
                 DrawCreateBrowserSourceHeading(
-                    icon,
-                    title,
-                    filteredCount == totalCount
-                        ? $"{totalCount} entries"
-                        : $"{filteredCount} shown of {totalCount}",
-                    catalogCount);
+                    header.Title,
+                    counts.Filtered == counts.Total
+                        ? $"{counts.Total} entries"
+                        : $"{counts.Filtered} shown of {counts.Total}",
+                    counts.Catalog ?? counts.Total);
 
                 float headerRowEndY = ImGui.GetCursorPosY();
 
-                if (drawHeaderActions is not null && headerActionsSize.X > 0f && headerActionsSize.Y > 0f)
+                if (actions is { } buttons)
                 {
-                    float actionY = headerRowStart.Y + MathF.Max(0f, ((headerRowEndY - headerRowStart.Y) - headerActionsSize.Y) * 0.5f);
+                    float actionY = headerRowStart.Y + MathF.Max(0f, ((headerRowEndY - headerRowStart.Y) - buttons.Size.Y) * 0.5f);
                     var previousCursorY = ImGui.GetCursorPosY();
-                    var rightAlignedX = MathF.Max(ImGui.GetCursorPosX(), headerRowMaxX - headerActionsSize.X);
+                    var rightAlignedX = MathF.Max(ImGui.GetCursorPosX(), headerRowMaxX - buttons.Size.X);
                     ImGui.SetCursorPos(new Vector2(rightAlignedX, actionY));
-                    drawHeaderActions();
+                    buttons.Draw();
                     ImGui.SetCursorPos(new Vector2(headerRowStart.X, MathF.Max(headerRowEndY, previousCursorY)));
                 }
 
-                _ = EditorSearchField.Draw(
-                    $"{id}Filter",
+                changed = EditorSearchField.Draw(
+                    $"{header.Id}Filter",
                     ref currentFilter,
-                    new EditorSearchFieldOptions(searchHint, ThemeColors.AccentPrimary));
-                drawAfterFilter?.Invoke();
+                    new EditorSearchFieldOptions(header.SearchHint, ThemeColors.AccentPrimary));
+                changed |= drawFilters?.Invoke() == true;
             });
         filter = currentFilter;
+        return changed;
     }
 
-    private void DrawCreateBrowserSourceHeading(FontAwesomeIcon icon, string title, string summary, int catalogCount)
+    private void DrawCreateBrowserSourceHeading(string title, string summary, int catalogCount)
     {
         Vector4 accent = ThemeColors.AccentPrimary;
+        FontAwesomeIcon catalogIcon = SceneItemPresentation.ResolveObjectKindIcon(_browserSelection.Kind);
+        FontAwesomeIcon icon = _browserSelection.Source == CreateBrowserSelection.CreateBrowserSource.Library ? FontAwesomeIcon.LayerGroup : catalogIcon;
         string iconText = icon.ToIconString();
         using (ImRaii.PushFont(UiBuilder.IconFont))
         using (ImRaii.PushColor(ImGuiCol.Text, accent))
@@ -193,15 +214,14 @@ internal sealed class ObjectBrowserPanel
                 EditorLayout.Scaled(252f));
             if (sourceMenu)
             {
-                DrawCreateBrowserSourceMenu(catalogCount);
+                DrawCreateBrowserSourceMenu(catalogIcon, catalogCount);
             }
         }
     }
 
-    private void DrawCreateBrowserSourceMenu(int catalogCount)
+    private void DrawCreateBrowserSourceMenu(FontAwesomeIcon catalogIcon, int catalogCount)
     {
-        FontAwesomeIcon catalogIcon = SceneItemPresentation.ResolveObjectKindIcon(ObjectEditorCatalog.ToObjectKind(_browserSelection.Kind));
-        string catalogLabel = $"{ObjectEditorCatalog.GetDraftKindLabel(_browserSelection.Kind)} Catalog";
+        string catalogLabel = $"{_browserSelection.Kind.GetDisplayName()} Catalog";
         string catalogDetail = catalogCount == 1
             ? "Browse the available catalog entry"
             : $"Browse all {catalogCount} available entries";

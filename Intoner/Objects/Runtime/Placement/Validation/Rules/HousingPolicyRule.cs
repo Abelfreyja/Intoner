@@ -45,7 +45,7 @@ internal sealed class HousingPolicyRule(PlacementEvaluationFactory evaluationFac
             evaluation = evaluationFactory.Invalid(
                 snapshot,
                 PlacementIssueCode.FurnitureAreaMismatch,
-                $"Furniture is {HousingFurnitureAreaPolicy.FormatArea(metadata)}-only, but Housing Mode is set to {HousingFurnitureAreaPolicy.FormatArea(state.Area)}.");
+                $"Furniture is {HousingFurnitureAreaPolicy.FormatArea(metadata.Area)}-only, but Housing Mode is set to {HousingFurnitureAreaPolicy.FormatArea(state.Area)}.");
             return true;
         }
 

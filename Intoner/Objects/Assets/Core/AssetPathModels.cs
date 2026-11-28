@@ -36,23 +36,6 @@ internal enum AssetPathKind
     Eid,
 }
 
-internal enum ObjectResourcePathKind
-{
-    Unknown,
-    Model,
-    SharedGroup,
-    Timeline,
-    Sklb,
-    Pap,
-    Material,
-    Texture,
-    ShaderPackage,
-    Vfx,
-    Atex,
-    Sound,
-    Collision,
-}
-
 internal enum GameAssetFileKind
 {
     Unknown,
@@ -110,75 +93,4 @@ internal static class AssetPathFlagExtensions
 
     public static bool HasAll(this KnownVfxFamily value, KnownVfxFamily flags)
         => (value & flags) == flags;
-}
-
-internal static class KnownVfxFamilyExtensions
-{
-    private readonly record struct PrefixRule(KnownVfxFamily Family, string[] Prefixes);
-    private readonly record struct LabelRule(KnownVfxFamily Family, string Label);
-
-    private static readonly PrefixRule[] PrefixRules =
-    [
-        new(KnownVfxFamily.Common, ["vfx/common/eff/"]),
-        new(KnownVfxFamily.Omen, ["vfx/omen/eff/"]),
-        new(KnownVfxFamily.Channeling, ["vfx/channeling/eff/"]),
-        new(KnownVfxFamily.Lockon, ["vfx/lockon/eff/"]),
-        new(KnownVfxFamily.Event, ["vfx/cut/general/eff/"]),
-        new(KnownVfxFamily.Event | KnownVfxFamily.GroupPose, ["vfx/grouppose/eff/"]),
-        new(KnownVfxFamily.Equipment, ["chara/equipment/", "vfx/equipment/eff/"]),
-        new(KnownVfxFamily.Accessory, ["chara/accessory/", "vfx/accessory/eff/"]),
-        new(KnownVfxFamily.Weapon, ["chara/weapon/", "vfx/weapon/eff/"]),
-        new(KnownVfxFamily.Monster, ["chara/monster/", "vfx/monster/eff/"]),
-        new(KnownVfxFamily.DemiHuman, ["chara/demihuman/", "vfx/demihuman/eff/"]),
-        new(KnownVfxFamily.LoVM, ["vfx/lovm/eff/"]),
-    ];
-
-    private static readonly LabelRule[] LabelRules =
-    [
-        new(KnownVfxFamily.Common, "common effect"),
-        new(KnownVfxFamily.Omen, "omen"),
-        new(KnownVfxFamily.Channeling, "channeling"),
-        new(KnownVfxFamily.Lockon, "lockon"),
-        new(KnownVfxFamily.GroupPose, "grouppose vfx"),
-        new(KnownVfxFamily.Event, "event vfx"),
-        new(KnownVfxFamily.Equipment, "equipment effect"),
-        new(KnownVfxFamily.Accessory, "accessory effect"),
-        new(KnownVfxFamily.Weapon, "weapon effect"),
-        new(KnownVfxFamily.Monster, "monster effect"),
-        new(KnownVfxFamily.DemiHuman, "demihuman effect"),
-        new(KnownVfxFamily.LoVM, "lovm effect"),
-    ];
-
-    public static IEnumerable<string> EnumerateSearchLabels(this KnownVfxFamily familyHint)
-    {
-        foreach (LabelRule rule in LabelRules)
-        {
-            if (familyHint.HasAny(rule.Family))
-            {
-                yield return rule.Label;
-            }
-        }
-    }
-
-    public static KnownVfxFamily InferFamilyHintFromPath(string path)
-    {
-        string normalizedPath = GameAssetPathRules.NormalizeGamePath(path);
-        if (string.IsNullOrWhiteSpace(normalizedPath))
-        {
-            return KnownVfxFamily.None;
-        }
-
-        foreach (PrefixRule rule in PrefixRules)
-        {
-            foreach (string prefix in rule.Prefixes)
-            {
-                if (normalizedPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    return rule.Family;
-                }
-            }
-        }
-
-        return KnownVfxFamily.None;
-    }
 }

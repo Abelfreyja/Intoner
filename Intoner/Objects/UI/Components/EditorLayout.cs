@@ -52,9 +52,6 @@ internal static class EditorLayout
     public static float ResolveRemainingRegionHeight(float minHeight = 1f, float bottomInset = 0f)
         => MathF.Max(minHeight, ImGui.GetContentRegionAvail().Y - bottomInset);
 
-    public static float ResolveScrollableCardInnerHeight(float cardHeight, Vector2 padding, float contentStartY)
-        => Positive(cardHeight - (padding.Y * 2f) - (ImGui.GetCursorPosY() - contentStartY) - ImGui.GetStyle().ItemSpacing.Y);
-
     public static Vector2 ResolveObjectListCardPadding()
         => ScaledVector(10f, 8f);
 

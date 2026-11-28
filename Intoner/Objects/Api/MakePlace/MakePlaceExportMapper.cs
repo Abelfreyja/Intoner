@@ -74,7 +74,7 @@ internal sealed class MakePlaceExportMapper(
         out MakePlaceFurnitureDocument document)
     {
         document = null!;
-        if (!furnitureCatalog.TryResolve(snapshot, areaContext.FurnitureArea, out FurnitureModel? furnitureModel, out FurnitureCatalogMatch? match))
+        if (!furnitureCatalog.TryResolve(snapshot, areaContext.Area, out FurnitureModel? furnitureModel, out FurnitureCatalogMatch? match))
         {
             return false;
         }

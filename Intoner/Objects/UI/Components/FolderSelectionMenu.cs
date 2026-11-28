@@ -1,5 +1,6 @@
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using Intoner.Objects.Library;
 using Intoner.Objects.Utils;
 
 namespace Intoner.Objects.UI.Components;
@@ -25,6 +26,17 @@ internal static class FolderSelectionMenu
             select,
             rootLabel,
             rootIcon);
+
+    public static void DrawLibraryFolders(IEnumerable<ObjectLibraryFolder> folders, Action<Guid?> select, Func<Guid?, bool>? isSelected = null)
+        => Draw(
+            folders.OrderBy(static folder => folder.Name, StringComparer.OrdinalIgnoreCase).ToArray(),
+            isSelected?.Invoke(null) == true,
+            folder => isSelected?.Invoke(folder.Id) == true,
+            static folder => folder.Id.ToString(),
+            static folder => folder.ParentFolderId?.ToString() ?? string.Empty,
+            static folder => folder.Name,
+            () => select(null),
+            folder => select(folder.Id));
 
     public static void Draw<TFolder>(
         IReadOnlyList<TFolder> folders,

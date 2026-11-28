@@ -15,9 +15,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $TestingDownloadUrl,
 
-    [string] $ExistingRepoJsonPath,
-
-    [string] $RepoUrl = "https://github.com/Abelfreyja/Intoner"
+    [string] $ExistingRepoJsonPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -111,7 +109,15 @@ else
     $pluginManifest
 }
 
-Set-Property $manifest "RepoUrl" $RepoUrl
+if ([string]::IsNullOrWhiteSpace($pluginManifest.RepoUrl))
+{
+    throw "plugin manifest is missing RepoUrl"
+}
+if ($Channel -eq "testing" -and $existingManifest.RepoUrl -cne $pluginManifest.RepoUrl)
+{
+    throw "testing RepoUrl must match the stable repository metadata"
+}
+
 Set-Property $manifest "DownloadLinkInstall" $ReleaseDownloadUrl
 Set-Property $manifest "DownloadLinkUpdate" $ReleaseDownloadUrl
 Set-Property $manifest "DownloadLinkTesting" $TestingDownloadUrl
@@ -142,6 +148,15 @@ else
     if ($testingVersion -le $releaseVersion)
     {
         throw "testing version '$testingVersion' must be greater than release version '$releaseVersion'"
+    }
+
+    if ($existingManifest.PSObject.Properties["TestingAssemblyVersion"])
+    {
+        $publishedTestingVersion = Get-Version $existingManifest.TestingAssemblyVersion "published TestingAssemblyVersion"
+        if ($testingVersion -le $publishedTestingVersion)
+        {
+            throw "testing version '$testingVersion' must be greater than published testing version '$publishedTestingVersion'"
+        }
     }
 
     Set-Property $manifest "AssemblyVersion" $releaseVersion.ToString()

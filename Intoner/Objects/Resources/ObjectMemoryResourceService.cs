@@ -433,7 +433,7 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
     private static bool HasMatchingResourceHandle(ResourceHandle* handle, ClientFileDescriptor* descriptor)
         => handle != null && descriptor->ResourceHandle == handle && (nint)handle == _activeResourceHandle;
 
-    private bool CanReadResourceKind(ObjectResourcePathKind kind)
+    private bool CanReadResourceKind(GameAssetFileKind kind)
     {
         if (_fileDescriptorReadHook == null)
         {
@@ -442,9 +442,9 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
 
         return kind switch
         {
-            ObjectResourcePathKind.Model => _modelResourceReadHook != null && _readBindings.LoadModel != null,
-            ObjectResourcePathKind.Texture => _readBindings.LoadTexture != null && _readBindings.UpdateTextureCategory != null,
-            ObjectResourcePathKind.Sound => _readBindings.LoadSound != null,
+            GameAssetFileKind.Mdl => _modelResourceReadHook != null && _readBindings.LoadModel != null,
+            GameAssetFileKind.Tex => _readBindings.LoadTexture != null && _readBindings.UpdateTextureCategory != null,
+            GameAssetFileKind.Scd => _readBindings.LoadSound != null,
             _ => true,
         };
     }

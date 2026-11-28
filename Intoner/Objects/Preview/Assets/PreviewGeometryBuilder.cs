@@ -10,17 +10,19 @@ internal sealed class PreviewGeometryBuilder(
     IDataManager gameData,
     PreviewMaterialResolver materialResolver)
 {
-    internal readonly record struct Result(
-        ModelPreviewGeometryReader.PreviewGeometry? Geometry,
-        IReadOnlyList<PreviewAssetState.MaterialRequest> MissingMaterials,
-        IReadOnlySet<int> LoadedModelIndices,
-        string? Error)
-    {
-        public bool IsInvalid { get; init; }
-    }
+    private const int CancellationCheckMask = 1023;
 
-    public Result BuildMergedGeometry(IReadOnlyList<PreviewModelInfo> previewModels)
+    internal readonly record struct BuiltGeometry(
+        ModelPreviewGeometryReader.PreviewGeometry Geometry,
+        IReadOnlyList<PreviewAssetState.MaterialRequest> MissingMaterials,
+        int ModelCount,
+        IReadOnlySet<int> LoadedModelIndices);
+
+    internal readonly record struct Result(BuiltGeometry? Built, string? Error = null, bool IsInvalid = false);
+
+    public Result BuildMergedGeometry(IReadOnlyList<PreviewModelInfo> previewModels, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         HashSet<int> loadedIndices = [];
         List<Vector3> mergedPositions = [];
         List<Vector2> mergedTexCoords = [];
@@ -34,6 +36,7 @@ internal sealed class PreviewGeometryBuilder(
 
         for (int modelIndex = 0; modelIndex < previewModels.Count; ++modelIndex)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             PreviewModelInfo previewModel = previewModels[modelIndex];
             string modelPath = ObjectResolvedPath.FromGamePath(previewModel.ModelPath).Path;
 
@@ -43,7 +46,8 @@ internal sealed class PreviewGeometryBuilder(
                 continue;
             }
 
-            if (!TryLoadPreviewGeometry(modelPath, loadedGeometry, out ModelPreviewGeometryReader.PreviewGeometry modelGeometry, out string? loadReason))
+            if (!TryLoadPreviewGeometry(modelPath, loadedGeometry, cancellationToken,
+                    out ModelPreviewGeometryReader.PreviewGeometry modelGeometry, out string? loadReason))
             {
                 firstReason ??= loadReason ?? $"Model file could not be loaded: {previewModel.ModelPath}";
                 continue;
@@ -51,27 +55,37 @@ internal sealed class PreviewGeometryBuilder(
 
             if (!resolvedMaterialCache.TryGetValue((modelPath, previewModel.MaterialVariant), out PreviewMaterialResolver.Resolution resolution))
             {
-                resolution = materialResolver.Resolve(modelGeometry, previewModel);
+                resolution = materialResolver.Resolve(modelGeometry, previewModel, cancellationToken);
                 resolvedMaterialCache[(modelPath, previewModel.MaterialVariant)] = resolution;
             }
 
             if (resolution.Error is { } materialError)
             {
-                return new(null, [], loadedIndices, materialError) { IsInvalid = true };
+                return new(null, materialError, IsInvalid: true);
             }
 
             int baseVertexIndex = mergedPositions.Count;
             int baseMaterialIndex = mergedMaterials.Count;
-            AppendPreviewPositions(mergedPositions, modelGeometry.Positions, previewModel.Transform);
+            AppendPreviewPositions(mergedPositions, modelGeometry.Positions, previewModel.Transform, cancellationToken);
             mergedTexCoords.AddRange(modelGeometry.TexCoords);
 
             for (int index = 0; index < modelGeometry.Indices.Length; ++index)
             {
+                if ((index & CancellationCheckMask) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 mergedIndices.Add(baseVertexIndex + modelGeometry.Indices[index]);
             }
 
             for (int triangleIndex = 0; triangleIndex < modelGeometry.TriangleMaterialIndices.Length; ++triangleIndex)
             {
+                if ((triangleIndex & CancellationCheckMask) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 int materialIndex = modelGeometry.TriangleMaterialIndices[triangleIndex];
                 mergedTriangleMaterialIndices.Add(materialIndex >= 0 ? baseMaterialIndex + materialIndex : -1);
             }
@@ -80,15 +94,18 @@ internal sealed class PreviewGeometryBuilder(
 
             foreach (PreviewAssetState.MaterialRequest request in resolution.MissingMaterials)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 mergedMissingMaterials.Add(request with { Index = baseMaterialIndex + request.Index });
             }
 
             loadedIndices.Add(modelIndex);
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (mergedPositions.Count == 0 || mergedIndices.Count < 3)
         {
-            return new(null, [], loadedIndices, firstReason ?? "Preview geometry could not be loaded.");
+            return new(null, firstReason ?? "Preview geometry could not be loaded.");
         }
 
         ModelPreviewGeometryReader.PreviewGeometry geometry = new(
@@ -96,19 +113,21 @@ internal sealed class PreviewGeometryBuilder(
             mergedTexCoords.ToArray(),
             mergedIndices.ToArray(),
             mergedTriangleMaterialIndices.ToArray(),
-            mergedMaterials.ToArray());
+            mergedMaterials.ToArray(),
+            cancellationToken);
 
         if (!NumericsUtility.IsFinite(geometry.Bounds.Center) || !float.IsFinite(geometry.Bounds.Radius))
         {
-            return new(null, [], loadedIndices, "Preview model transforms produce invalid bounds.") { IsInvalid = true };
+            return new(null, "Preview model transforms produce invalid bounds.", IsInvalid: true);
         }
 
-        return new(geometry, mergedMissingMaterials, loadedIndices, null);
+        return new(new BuiltGeometry(geometry, mergedMissingMaterials, previewModels.Count, loadedIndices));
     }
 
     private bool TryLoadPreviewGeometry(
         string modelPath,
         IDictionary<string, ModelPreviewGeometryReader.PreviewGeometry> loadedGeometry,
+        CancellationToken cancellationToken,
         out ModelPreviewGeometryReader.PreviewGeometry geometry,
         out string? reason)
     {
@@ -120,7 +139,9 @@ internal sealed class PreviewGeometryBuilder(
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var file = gameData.GetFile(modelPath);
+            cancellationToken.ThrowIfCancellationRequested();
 
             if (file is null)
             {
@@ -129,13 +150,14 @@ internal sealed class PreviewGeometryBuilder(
                 return false;
             }
 
-            if (!ModelPreviewGeometryReader.TryLoad(file.Data, out geometry, out reason))
+            if (!ModelPreviewGeometryReader.TryLoad(file.Data, out geometry, out reason, cancellationToken))
             {
                 return false;
             }
         }
         catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             geometry = null!;
             reason = $"Model file could not be loaded: {modelPath}";
             return false;
@@ -148,7 +170,8 @@ internal sealed class PreviewGeometryBuilder(
     private static void AppendPreviewPositions(
         List<Vector3> mergedPositions,
         IReadOnlyList<Vector3> positions,
-        Matrix4x4 transform)
+        Matrix4x4 transform,
+        CancellationToken cancellationToken)
     {
         if (transform == Matrix4x4.Identity)
         {
@@ -156,9 +179,14 @@ internal sealed class PreviewGeometryBuilder(
             return;
         }
 
-        for (var i = 0; i < positions.Count; i++)
+        for (int index = 0; index < positions.Count; ++index)
         {
-            mergedPositions.Add(Vector3.Transform(positions[i], transform));
+            if ((index & CancellationCheckMask) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            mergedPositions.Add(Vector3.Transform(positions[index], transform));
         }
     }
 }

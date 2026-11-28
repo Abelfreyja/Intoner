@@ -19,7 +19,10 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
     private readonly Dictionary<ushort, SceneWorldInfo> _worlds = [];
     private readonly Dictionary<uint, string> _dataCenters = [];
 
+    private volatile uint _observedTerritoryId;
     private bool _locationInvalidationScheduled;
+    private bool _territoryRetryScheduled;
+    private bool _isLoggingOut;
     private bool _isTransitioning;
     private bool _disposed;
 
@@ -35,17 +38,19 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
         _condition = condition;
         _framework = framework;
         _playerState = playerState;
-        _isTransitioning = IsBetweenAreas();
         PublicWorlds = BuildWorldCatalog();
 
         _condition.ConditionChange += HandleConditionChange;
+        _clientState.TerritoryChanged += HandleTerritoryChanged;
+        _clientState.Login += HandleLogin;
+        _clientState.Logout += HandleLogout;
+        _ = _framework.RunOnTick(PublishInitialLocation, delayTicks: 1);
     }
 
     public event Action? TransitionStarted;
     public event Action? LocationInvalidated;
 
-    public bool IsTransitioning
-        => _isTransitioning;
+    public uint ObservedTerritoryId => _observedTerritoryId;
 
     public IReadOnlyList<SceneWorldInfo> PublicWorlds { get; }
 
@@ -84,8 +89,8 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
     public bool MatchesLocation(SceneCreationContext location, SceneLocationScope current)
         => location.MatchesLocation(current, TryResolveWorld(current.WorldId, out SceneWorldInfo? world) ? world.DataCenterId : 0);
 
-    public string GetTerritoryName(uint territoryId)
-        => ObjectTerritoryMetadataUtility.BuildForTerritoryId(territoryId, _gameData).TerritoryName;
+    public ObjectTerritoryMetadata GetTerritoryMetadata(uint territoryId)
+        => ObjectTerritoryMetadata.FromId(territoryId, _gameData);
 
     public SceneCreationContext GetCurrentCreationContext()
         => FrameworkThreadUtility.Run(_framework, BuildCurrentCreationContext);
@@ -101,18 +106,22 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
         }
 
         _disposed = true;
+        _observedTerritoryId = 0;
         _condition.ConditionChange -= HandleConditionChange;
+        _clientState.TerritoryChanged -= HandleTerritoryChanged;
+        _clientState.Login -= HandleLogin;
+        _clientState.Logout -= HandleLogout;
     }
 
     private SceneCreationContext BuildCurrentCreationContext()
     {
         SceneLocationScope scope = BuildCurrentLocationScope();
-        return SceneCreationContext.FromScope(scope, GetTerritoryName(scope.TerritoryId));
+        return SceneCreationContext.FromScope(scope, GetTerritoryMetadata(scope.TerritoryId).TerritoryName);
     }
 
     private unsafe SceneLocationScope BuildCurrentLocationScope()
     {
-        if (_isTransitioning)
+        if (_isTransitioning || IsBetweenAreas())
         {
             return default;
         }
@@ -201,27 +210,48 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
             .ToArray();
     }
 
-    private void HandleConditionChange(ConditionFlag flag, bool _)
+    private void PublishInitialLocation()
     {
-        if (flag is not (ConditionFlag.BetweenAreas or ConditionFlag.BetweenAreas51))
+        if (_disposed)
         {
             return;
         }
 
-        bool isTransitioning = IsBetweenAreas();
-        if (_isTransitioning == isTransitioning)
+        RefreshTransition();
+        PublishObservedTerritory();
+    }
+
+    private void HandleConditionChange(ConditionFlag flag, bool _)
+    {
+        if (_disposed || flag is not (ConditionFlag.BetweenAreas or ConditionFlag.BetweenAreas51))
         {
             return;
+        }
+
+        RefreshTransition();
+    }
+
+    public bool RefreshTransition()
+    {
+        bool isTransitioning = IsBetweenAreas();
+
+        if (_isTransitioning == isTransitioning)
+        {
+            return isTransitioning;
         }
 
         _isTransitioning = isTransitioning;
         if (isTransitioning)
         {
+            _observedTerritoryId = 0;
             TransitionStarted?.Invoke();
-            return;
+        }
+        else
+        {
+            ScheduleLocationInvalidation();
         }
 
-        ScheduleLocationInvalidation();
+        return isTransitioning;
     }
 
     private void ScheduleLocationInvalidation()
@@ -240,12 +270,59 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
     private void PublishLocationInvalidation()
     {
         _locationInvalidationScheduled = false;
-        if (_disposed || _isTransitioning)
+
+        if (_disposed || _isTransitioning || RefreshTransition())
         {
             return;
         }
 
+        PublishObservedTerritory();
         LocationInvalidated?.Invoke();
+    }
+
+    private void HandleLogin()
+    {
+        _isLoggingOut = false;
+        _ = _framework.RunOnTick(PublishObservedTerritory, delayTicks: 1);
+    }
+
+    private void HandleLogout(int type, int code)
+    {
+        _isLoggingOut = true;
+        _observedTerritoryId = 0;
+    }
+
+    private void HandleTerritoryChanged(uint territoryId)
+        => PublishObservedTerritory();
+
+    private void PublishObservedTerritory()
+    {
+        if (_disposed || _isLoggingOut || !_clientState.IsLoggedIn)
+        {
+            _observedTerritoryId = 0;
+            return;
+        }
+
+        if (_locationInvalidationScheduled)
+        {
+            return;
+        }
+
+        _observedTerritoryId = BuildCurrentLocationScope().TerritoryId;
+        if (_observedTerritoryId == 0 && !_territoryRetryScheduled && !_isTransitioning && !IsBetweenAreas())
+        {
+            _territoryRetryScheduled = true;
+            _ = _framework.RunOnTick(RetryObservedTerritory, delay: TimeSpan.FromMilliseconds(250));
+        }
+    }
+
+    private void RetryObservedTerritory()
+    {
+        _territoryRetryScheduled = false;
+        if (_observedTerritoryId == 0)
+        {
+            PublishObservedTerritory();
+        }
     }
 
     private bool IsBetweenAreas()

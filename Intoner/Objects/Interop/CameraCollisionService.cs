@@ -58,7 +58,7 @@ namespace Intoner.Objects.Interop
 
         public bool IsAvailable => Volatile.Read(ref _acceptingRoots) != 0;
         public bool IsFurnitureAvailable => IsAvailable && _layouts.IsAvailable && _nativeBindings.Furniture.IsAvailable;
-        public bool IsBgAvailable => IsAvailable && _scene is { CanCreateBg: true };
+        private bool IsBgAvailable => IsAvailable && _scene is { CanCreateBg: true };
 
         public CameraCollisionService(
             ILogger<CameraCollisionService> logger,
@@ -167,27 +167,29 @@ namespace Intoner.Objects.Interop
             root.Instance = instance;
         }
 
-        public BgCollisionInstance CreateBg(BgColliderDefinition? definition, SceneTransform transform, bool visible, bool cameraCollision)
+        public bool CanCreateBg(BgObjectModel model)
+            => !NeedsBgCollider(model.ColliderDefinition, model.CameraCollision) || IsBgAvailable;
+
+        private static bool NeedsBgCollider(BgColliderDefinition? definition, bool cameraCollision)
+            => cameraCollision && definition is { Kind: not BgCollisionKind.None };
+
+        public BgCollisionInstance CreateBg(BgObjectModel model, BgColliderDefinition? resolvedDefinition, SceneTransform transform, bool visible)
         {
             ObjectDisposedException.ThrowIf(IsDisposing || _engineStopping, this);
             bool isolated = IsBgAvailable;
-            BgCollisionInstance instance = new(this, isolated, visible, cameraCollision);
+            BgCollisionInstance instance = new(this, isolated, visible, model.CameraCollision);
 
-            if (!isolated)
+            if (isolated)
             {
-                if (definition is { Kind: not BgCollisionKind.None })
-                {
-                    throw new InvalidOperationException("BG camera collision is unavailable");
-                }
-
-                return instance;
+                _ownership.RegisterOwner(instance);
             }
-
-            _ownership.RegisterOwner(instance);
 
             try
             {
-                ApplyBg(instance, definition, transform, visible, cameraCollision);
+                if (!instance.TryApply(model, resolvedDefinition, transform, visible))
+                {
+                    throw new InvalidOperationException("BG collider creation failed");
+                }
 
                 return instance;
             }
@@ -218,17 +220,19 @@ namespace Intoner.Objects.Interop
             }
         }
 
-        internal void ApplyBg(BgCollisionInstance instance, BgColliderDefinition? definition, SceneTransform transform,
-            bool visible, bool cameraCollision, bool replace = false)
+        internal bool TryApplyBg(BgCollisionInstance instance, BgObjectModel model, BgColliderDefinition? resolvedDefinition,
+            SceneTransform transform, bool visible, bool replace)
         {
+            bool cameraCollision = model.CameraCollision;
+
             if (!instance.IsIsolated || _scene == null || _engineStopping || IsDisposing)
             {
-                if (definition is { Kind: not BgCollisionKind.None })
+                if (NeedsBgCollider(model.ColliderDefinition, cameraCollision))
                 {
-                    throw new InvalidOperationException("BG camera collision is unavailable");
+                    return false;
                 }
 
-                instance.Definition = definition;
+                instance.Definition = resolvedDefinition;
                 instance.Transform = transform;
 
                 if (!instance.IsIsolated && !_engineStopping && !IsDisposing
@@ -237,34 +241,34 @@ namespace Intoner.Objects.Interop
                     _ownership.SetParticipation(instance, visible, cameraCollision);
                 }
 
-                return;
+                return true;
             }
 
-            if (!replace && instance.Definition == definition && instance.Transform == transform
+            if (!replace && instance.Definition == resolvedDefinition && instance.Transform == transform
              && instance.Visible == visible && instance.CameraCollision == cameraCollision)
             {
-                return;
+                return true;
             }
 
             using CollisionLock writeLock = CollisionLock.Write(_module);
 
             if (!_ownership.ContainsOwner(instance))
             {
-                throw new InvalidOperationException("BG camera collision ownership is unavailable");
+                return false;
             }
 
-            bool needsCollider = cameraCollision && definition is { Kind: not BgCollisionKind.None };
-            bool create = needsCollider && (replace || instance.Instance == null || instance.Definition != definition);
+            bool needsCollider = NeedsBgCollider(resolvedDefinition, cameraCollision);
+            bool create = needsCollider && (replace || instance.Instance == null || instance.Definition != resolvedDefinition);
             Collider* replacement = null;
 
             if (create)
             {
                 using ObjectNativeOwnership.Scope ownership = _ownership.EnterCreation(instance);
-                replacement = _scene.CreateBgCollider(definition!, transform);
+                replacement = _scene.CreateBgCollider(resolvedDefinition!, transform);
 
                 if (replacement == null)
                 {
-                    throw new InvalidOperationException("BG collider creation failed");
+                    return false;
                 }
             }
 
@@ -275,16 +279,18 @@ namespace Intoner.Objects.Interop
             }
             else if (instance.Transform != transform)
             {
-                _scene.UpdateBgCollider(instance.Instance, definition!, transform);
+                _scene.UpdateBgCollider(instance.Instance, resolvedDefinition!, transform);
             }
 
-            instance.Definition = definition;
+            instance.Definition = resolvedDefinition;
             instance.Transform = transform;
 
             if (instance.Visible != visible || instance.CameraCollision != cameraCollision)
             {
                 _ownership.SetParticipation(instance, visible, cameraCollision);
             }
+
+            return true;
         }
 
         internal void DestroyBg(BgCollisionInstance instance)

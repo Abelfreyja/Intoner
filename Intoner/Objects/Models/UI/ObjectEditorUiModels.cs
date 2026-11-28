@@ -2,14 +2,6 @@ using Dalamud.Interface;
 
 namespace Intoner.Objects.Models;
 
-internal enum DraftKind
-{
-    BgObject,
-    Furniture,
-    Vfx,
-    Light,
-}
-
 internal enum WorkspaceMode
 {
     CatalogCreate,

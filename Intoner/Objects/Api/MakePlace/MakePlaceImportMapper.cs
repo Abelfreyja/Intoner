@@ -104,7 +104,7 @@ internal sealed class MakePlaceImportMapper(
         out ObjectSnapshot snapshot)
     {
         snapshot = null!;
-        if (!furnitureCatalog.TryFind(furniture.ItemId, furniture.Name, areaContext.FurnitureArea, out FurnitureCatalogMatch? match)
+        if (!furnitureCatalog.TryFind(furniture.ItemId, furniture.Name, areaContext.Area, out FurnitureCatalogMatch? match)
             || !MakePlaceTransformMapper.TryToSceneTransform(furniture.Transform, layoutScale, areaContext.PlotBasis, out SceneTransform transform))
         {
             return false;
@@ -123,7 +123,7 @@ internal sealed class MakePlaceImportMapper(
             Transform = transform,
             Model = new FurnitureModel
             {
-                SharedGroupPath = match.Entry.PlacementPath,
+                SharedGroupPath = match.SharedGroupPath,
                 HousingRowId = match.Variant.HousingRowId,
                 ItemRowId = match.Variant.ItemRowId,
                 AttachmentParentId = attachmentParentId,

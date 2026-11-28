@@ -57,7 +57,7 @@ internal sealed class SceneLocationEditor
         if (HousingChanged && _housingAddress is { } original)
         {
             string territoryName = address.TerritoryId == original.TerritoryId
-                ? original.TerritoryName : _locations.GetTerritoryName(address.TerritoryId);
+                ? original.TerritoryName : _locations.GetTerritoryMetadata(address.TerritoryId).TerritoryName;
             housing = original with
             {
                 TerritoryId = address.TerritoryId,

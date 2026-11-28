@@ -21,6 +21,9 @@ namespace Intoner.Objects.Runtime;
 /// </summary>
 internal interface IObjectRuntimeFactory
 {
+    /// <summary> counts furniture slots released after destruction completes </summary>
+    long FurnitureSlotReleaseRevision { get; }
+
     /// <summary>
     /// Tries to create one object runtime for the given sanitized snapshot.
     /// </summary>
@@ -102,6 +105,9 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
         _logger = loggerFactory.CreateLogger<ObjectRuntimeFactory>();
     }
 
+    public long FurnitureSlotReleaseRevision
+        => _nativeBindings.Furniture.SlotReleaseRevision;
+
     public bool TryCreate(ObjectSnapshot snapshot, out IObjectRuntime runtime, out string failureCode)
     {
         ObjectRuntimeCreateResult result = FrameworkThreadUtility.Run(_framework, () => TryCreateUnsafe(snapshot));
@@ -127,9 +133,11 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
             _logger.LogDebug("object root create started; object={ObjectId}; collection={CollectionId}; requested={RequestedPath}",
                 snapshot.Id, snapshot.CollectionId, ObjectSnapshotUtility.GetRootResourcePath(snapshot));
             using ObjectResourceLoadScopeToken resourceLoadScope = _resourceLoader.EnterRootLoadScope(snapshot.CollectionId);
+            ObjectResourceRoots roots = ObjectResourceRoots.FromModel(snapshot.Model);
+            ObjectResourceRevision? revision = roots.GetLoadedRevision(snapshot.CollectionId, resourceLoadScope.Collection, out long? collisionRevision);
             result = snapshot.Kind switch
             {
-                ObjectKind.BgObject => TryCreateBgObjectUnsafe(snapshot, resourceLoadScope.Collection),
+                ObjectKind.BgObject => TryCreateBgObjectUnsafe(snapshot, resourceLoadScope.Collection, collisionRevision),
                 ObjectKind.Furniture => TryCreateFurnitureUnsafe(snapshot, resourceLoadScope.Collection),
                 ObjectKind.Vfx => TryCreateVfxUnsafe(snapshot, resourceLoadScope.Collection),
                 ObjectKind.Light => TryCreateLightUnsafe(snapshot, resourceLoadScope.Collection),
@@ -137,11 +145,7 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
             };
             if (result.Runtime is not null)
             {
-                ObjectResourceRoots roots = ObjectResourceRoots.FromModel(snapshot.Model);
-                result.Runtime.ResourceRevision = snapshot.CollectionId.Length == 0
-                    || roots.Primary.Length == 0 && roots.Collision.Length == 0
-                        ? default(ObjectResourceRevision)
-                        : resourceLoadScope.Collection?.GetResourceRevision(roots);
+                result.Runtime.ResourceRevision = revision;
             }
         }
         catch
@@ -153,10 +157,10 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
         return result;
     }
 
-    private ObjectRuntimeCreateResult TryCreateBgObjectUnsafe(ObjectSnapshot snapshot, ObjectCollectionResolveData? collection)
+    private ObjectRuntimeCreateResult TryCreateBgObjectUnsafe(ObjectSnapshot snapshot, ObjectCollectionResolveData? collection, long? collisionRevision)
     {
         var bgObjectModel = (BgObjectModel)snapshot.Model;
-        if (bgObjectModel.ColliderDefinition is { Kind: not BgCollisionKind.None } && !_cameraCollision.IsBgAvailable)
+        if (!_cameraCollision.CanCreateBg(bgObjectModel))
         {
             return ObjectRuntimeCreateResult.Failed(ObjectRuntimeFailureCodes.ServiceMissing);
         }
@@ -202,7 +206,7 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                 resolvedResource,
                 _resourceLoader,
                 _cameraCollision,
-                collection),
+                collisionRevision),
             () => BgObjectSceneInterop.Destroy(bgObject),
             snapshot,
             createdObject => LogCreatedRootResource(
@@ -261,15 +265,19 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
         {
             using ObjectNativeOwnership.Scope collisionScope = _cameraCollision.EnterCreation(native);
             SharedGroupLayoutInstance* instance;
+            FurnitureCreateResult result;
             fixed (byte* pathPtr = pathBytes)
             {
-                instance = _nativeBindings.Furniture.Create(&layoutTransform, pathPtr);
+                result = _nativeBindings.Furniture.Create(&layoutTransform, pathPtr, out instance);
             }
 
-            if (instance == null)
+            if (result != FurnitureCreateResult.Created)
             {
-                _furnitureLogger.LogDebug("furniture shared group create failed for path {SharedGroupPath}", furnitureModel.SharedGroupPath);
-                return ObjectRuntimeCreateResult.Failed(ObjectRuntimeFailureCodes.CreateFailed);
+                _furnitureLogger.LogDebug("furniture shared group create failed for path {SharedGroupPath} with status {Status}",
+                    furnitureModel.SharedGroupPath, result);
+                return ObjectRuntimeCreateResult.Failed(result == FurnitureCreateResult.CapacityExhausted
+                    ? ObjectRuntimeFailureCodes.FurnitureCapacityExhausted
+                    : ObjectRuntimeFailureCodes.CreateFailed);
             }
 
             if (!IsVisualSharedGroup(instance, out InstanceType instanceType))

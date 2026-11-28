@@ -1,5 +1,6 @@
 using Intoner.Objects.Assets;
 using System.Collections.Frozen;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.Preview.Assets;
@@ -15,7 +16,7 @@ internal static class PreviewAssetState
         long DecodedTextureBytes);
 
     [StructLayout(LayoutKind.Auto)]
-    internal readonly record struct MaterialRequest(int Index, string ModelPath, string Name);
+    internal readonly record struct MaterialRequest(int Index, GameMaterialRequest Material);
 
     internal sealed class ModelState(int count, IReadOnlySet<int> loadedIndices)
     {
@@ -30,24 +31,39 @@ internal static class PreviewAssetState
             ? Environment.TickCount64 + (long)ObjectAssetFileUtility.AssetReadRetryDelay.TotalMilliseconds
             : 0;
 
-        public void Invalidate(string error)
+        public void Invalidate(string error, CancellationToken cancellationToken = default)
         {
             lock (SyncRoot)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 _error = error;
             }
         }
 
-        public bool NeedsRetry(long now)
+        public bool TryScheduleRetry(long now, long retryAtMs, out long previousRetryAtMs)
         {
-            if (!IsIncomplete)
-            {
-                return false;
-            }
-
             lock (SyncRoot)
             {
-                return now >= NextRetryAtMs;
+                previousRetryAtMs = NextRetryAtMs;
+
+                if (!IsIncomplete || now < NextRetryAtMs)
+                {
+                    return false;
+                }
+
+                NextRetryAtMs = retryAtMs;
+                return true;
+            }
+        }
+
+        public void RestoreRetryDeadline(long expectedRetryAtMs, long previousRetryAtMs)
+        {
+            lock (SyncRoot)
+            {
+                if (NextRetryAtMs == expectedRetryAtMs)
+                {
+                    NextRetryAtMs = previousRetryAtMs;
+                }
             }
         }
     }
@@ -68,29 +84,46 @@ internal static class PreviewAssetState
             ? Environment.TickCount64 + (long)ObjectAssetFileUtility.AssetReadRetryDelay.TotalMilliseconds
             : 0;
         public long NextTextureRetryAtMs { get; set; }
-        public long LastThumbnailAccessAtMs { get; set; }
-        public long LastDetailAccessAtMs { get; set; }
-        public int ActiveUseCount { get; set; }
-    }
+        public long LastThumbnailAccessAtMs { get; private set; }
+        public long LastDetailAccessAtMs { get; private set; }
+        public int ActiveUseCount { get; private set; }
 
-    [StructLayout(LayoutKind.Auto)]
-    internal readonly struct GeometryLease : IDisposable
-    {
-        internal GeometryLease(GeometryEntry entry)
+        public void RecordAccess(long thumbnailAtMs = 0, long detailAtMs = 0)
         {
-            Entry = entry;
+            lock (SyncRoot)
+            {
+                RecordAccessLocked(thumbnailAtMs, detailAtMs);
+            }
         }
 
-        public GeometryEntry? Entry { get; }
-
-        public bool HasEntry
-            => Entry is not null;
-
-        public void Dispose()
+        public void RecordAccessLocked(long thumbnailAtMs, long detailAtMs)
         {
-            if (Entry is not null)
+            LastThumbnailAccessAtMs = Math.Max(LastThumbnailAccessAtMs, thumbnailAtMs);
+            LastDetailAccessAtMs = Math.Max(LastDetailAccessAtMs, detailAtMs);
+        }
+
+        [StructLayout(LayoutKind.Auto)]
+        public ref struct Lease : IDisposable
+        {
+            public GeometryEntry? Entry { get; private set; }
+
+            internal Lease(GeometryEntry entry)
             {
-                PreviewAssetService.EndGeometryUse(Entry);
+                Debug.Assert(Monitor.IsEntered(entry.SyncRoot));
+                ++entry.ActiveUseCount;
+                Entry = entry;
+            }
+
+            public void Dispose()
+            {
+                if (Entry is not { } entry)
+                    return;
+
+                lock (entry.SyncRoot)
+                {
+                    --entry.ActiveUseCount;
+                    Entry = null;
+                }
             }
         }
     }

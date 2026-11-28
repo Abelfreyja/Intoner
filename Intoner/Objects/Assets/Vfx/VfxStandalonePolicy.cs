@@ -36,43 +36,13 @@ internal static class VfxStandalonePolicy
         ScreenLayer                  = 1 << 12,
         WaterLayer                   = 1 << 13,
         TriggerWithoutScheduledItems = 1 << 14,
-        StrongContextPath            = 1 << 15,
-        TimelineReference            = 1 << 16,
-        TriggeredTimelineReference   = 1 << 17,
-        NestedTimelineReference      = 1 << 18,
-        AnimationTimelineReference   = 1 << 19,
-        SoundTimelineReference       = 1 << 20,
-        TimelineBindPointOverride    = 1 << 21,
+        TriggeredTimelineReference   = 1 << 16,
     }
-
-    private const VfxBinderProperties TargetBinderProperties =
-        VfxBinderProperties.TargetOrigin
-      | VfxBinderProperties.TargetFitGround
-      | VfxBinderProperties.TargetDamageCircle
-      | VfxBinderProperties.TargetByName;
-
-    private const VfxBinderProperties DamageCircleBinderProperties =
-        VfxBinderProperties.CasterDamageCircle
-      | VfxBinderProperties.TargetDamageCircle;
-
-    private const VfxBinderProperties ByNameBinderProperties =
-        VfxBinderProperties.CasterByName
-      | VfxBinderProperties.TargetByName;
-
-    private const VfxBinderProperties DeterministicOmenForbiddenBinderProperties =
-        TargetBinderProperties
-      | DamageCircleBinderProperties
-      | ByNameBinderProperties
-      | VfxBinderProperties.ExplicitBindPointId;
 
     private const RuntimeVfxEvidence StrongContextEvidence =
         RuntimeVfxEvidence.ActorCreate
       | RuntimeVfxEvidence.TriggerUsed
-      | RuntimeVfxEvidence.Status
-      | RuntimeVfxEvidence.Action
-      | RuntimeVfxEvidence.ActionTimeline
-      | RuntimeVfxEvidence.EmoteTimeline
-      | RuntimeVfxEvidence.GimmickTimeline;
+      | RuntimeVfxEvidence.Status;
 
     private const ContextClue ContextRequiredClues =
         ContextClue.TargetBindPoint
@@ -80,9 +50,7 @@ internal static class VfxStandalonePolicy
       | ContextClue.DamageCircleBinder
       | ContextClue.AsyncTimelineReference
       | ContextClue.TriggeredTimelineReference
-      | ContextClue.TriggerWithoutScheduledItems
-      | ContextClue.StrongContextPath
-      | ContextClue.TimelineBindPointOverride;
+      | ContextClue.TriggerWithoutScheduledItems;
 
     private const ContextClue BlockingUnknownClues =
         ContextClue.Binder
@@ -90,38 +58,23 @@ internal static class VfxStandalonePolicy
       | ContextClue.CameraBinder
       | ContextClue.OriginBinder
       | ContextClue.FitGroundBinder
-      | ContextClue.FitGround
       | ContextClue.CameraSpace
-      | ContextClue.AllStopOnHide
       | ContextClue.ScreenLayer
-      | ContextClue.WaterLayer
-      | ContextClue.TimelineReference
-      | ContextClue.NestedTimelineReference
-      | ContextClue.AnimationTimelineReference
-      | ContextClue.SoundTimelineReference;
+      | ContextClue.WaterLayer;
 
     public static VfxStandalonePolicyResult Evaluate(
         VfxAnalysis analysis,
         KnownVfxFamily familyHint,
         RuntimeVfxEvidence sourceEvidence,
-        VfxTimelineContext timelineContext,
         AssetPathContract pathContracts)
     {
         bool canRewriteForStandaloneSpawn = AvfxRewritePolicy.CanRewriteForStandaloneSpawn(analysis);
-        bool isUnsupported = IsUnsupported(analysis, canRewriteForStandaloneSpawn);
-        ContextClue contextClues = GetContextClues(analysis, sourceEvidence, timelineContext);
-        bool hasUnknownSource = !sourceEvidence.HasAny(RuntimeVfxEvidence.StaticCreate)
-                             && IsSheetConventionOnly(pathContracts);
-
         RuntimeVfxEvidence analysisEvidence = GetAnalysisEvidence(analysis, canRewriteForStandaloneSpawn);
         VfxStandaloneSupportClass supportClass = DetermineSupportClass(
             analysis,
             familyHint,
             sourceEvidence,
             pathContracts,
-            isUnsupported,
-            contextClues,
-            hasUnknownSource,
             canRewriteForStandaloneSpawn);
 
         return new VfxStandalonePolicyResult(
@@ -165,17 +118,26 @@ internal static class VfxStandalonePolicy
         KnownVfxFamily familyHint,
         RuntimeVfxEvidence sourceEvidence,
         AssetPathContract pathContracts,
-        bool isUnsupported,
-        ContextClue contextClues,
-        bool hasUnknownSource,
         bool canRewriteForStandaloneSpawn)
     {
+        bool isUnsupported = IsUnsupported(analysis, canRewriteForStandaloneSpawn);
+        ContextClue contextClues = GetContextClues(analysis, sourceEvidence);
+
+        if (canRewriteForStandaloneSpawn)
+        {
+            contextClues &= ~(ContextClue.Binder | ContextClue.TimelineBinder | ContextClue.OriginBinder
+                            | ContextClue.TargetBindPoint | ContextClue.CameraBinder | ContextClue.FitGroundBinder);
+        }
+
+        bool hasUnknownSource = !sourceEvidence.HasAny(RuntimeVfxEvidence.StaticCreate)
+                             && IsSheetConventionOnly(pathContracts);
+
         bool hasDetachedRuntimeSignal = sourceEvidence.HasAny(RuntimeVfxEvidence.StaticCreate);
-        bool hasContextRequiredClues = HasAny(contextClues, GetContextRequiredClues(analysis, canRewriteForStandaloneSpawn));
+        bool hasContextRequiredClues = HasAny(contextClues, ContextRequiredClues);
         bool hasStrongContextEvidence = !hasDetachedRuntimeSignal
                                      && !canRewriteForStandaloneSpawn
                                      && sourceEvidence.HasAny(StrongContextEvidence);
-        bool hasBlockingUnknownClues = HasAny(contextClues, GetBlockingUnknownClues(analysis, canRewriteForStandaloneSpawn));
+        bool hasBlockingUnknownClues = HasAny(contextClues, BlockingUnknownClues);
         bool isKnownGroupPoseScreenEffect = IsKnownGroupPoseScreenEffect(
             analysis,
             familyHint,
@@ -219,40 +181,6 @@ internal static class VfxStandalonePolicy
         return VfxStandaloneSupportClass.SupportedStandalone;
     }
 
-    private static ContextClue GetContextRequiredClues(VfxAnalysis analysis, bool canRewriteForStandaloneSpawn)
-    {
-        ContextClue clues = ContextRequiredClues;
-        if (analysis.HasBoundTimelineItems || canRewriteForStandaloneSpawn)
-        {
-            clues &= ~ContextClue.TimelineBindPointOverride;
-        }
-
-        if (canRewriteForStandaloneSpawn)
-        {
-            clues &= ~ContextClue.TargetBindPoint;
-        }
-
-        return clues;
-    }
-
-    private static ContextClue GetBlockingUnknownClues(VfxAnalysis analysis, bool canRewriteForStandaloneSpawn)
-    {
-        ContextClue clues = BlockingUnknownClues;
-        if (analysis.HasBoundTimelineItems || canRewriteForStandaloneSpawn)
-        {
-            clues &= ~ContextClue.TimelineReference;
-        }
-
-        if (canRewriteForStandaloneSpawn)
-        {
-            clues &= ~(ContextClue.Binder
-                     | ContextClue.TimelineBinder
-                     | ContextClue.OriginBinder);
-        }
-
-        return clues;
-    }
-
     private static bool IsUnsupported(VfxAnalysis analysis, bool canRewriteForStandaloneSpawn)
     {
         bool endpointContextRequired = analysis.HasEndpointBinder;
@@ -267,8 +195,7 @@ internal static class VfxStandalonePolicy
 
     private static ContextClue GetContextClues(
         VfxAnalysis analysis,
-        RuntimeVfxEvidence sourceEvidence,
-        VfxTimelineContext timelineContext)
+        RuntimeVfxEvidence sourceEvidence)
         => FlagIf(analysis.HasBinder, ContextClue.Binder)
          | FlagIf(analysis.HasTimelineBinder, ContextClue.TimelineBinder)
          | FlagIf(analysis.HasCameraBinder, ContextClue.CameraBinder)
@@ -283,14 +210,8 @@ internal static class VfxStandalonePolicy
          | FlagIf(analysis.UsesScreenLayer, ContextClue.ScreenLayer)
          | FlagIf(analysis.UsesWaterLayer, ContextClue.WaterLayer)
          | FlagIf(analysis.HasTriggerWithoutScheduledItems, ContextClue.TriggerWithoutScheduledItems)
-         | FlagIf(analysis.HasStrongContextPath, ContextClue.StrongContextPath)
-         | FlagIf(sourceEvidence.HasAny(RuntimeVfxEvidence.TimelineReferenced), ContextClue.TimelineReference)
          | FlagIf(sourceEvidence.HasAny(RuntimeVfxEvidence.TriggerReferenced), ContextClue.TriggeredTimelineReference)
-         | FlagIf(sourceEvidence.HasAny(RuntimeVfxEvidence.AsyncTimelineReferenced), ContextClue.AsyncTimelineReference)
-         | FlagIf(timelineContext.HasAny(VfxTimelineContext.NestedTimeline), ContextClue.NestedTimelineReference)
-         | FlagIf(timelineContext.HasAny(VfxTimelineContext.AnimationReferenced), ContextClue.AnimationTimelineReference)
-         | FlagIf(timelineContext.HasAny(VfxTimelineContext.SoundReferenced), ContextClue.SoundTimelineReference)
-         | FlagIf(timelineContext.HasAny(VfxTimelineContext.NonDefaultBindPoints), ContextClue.TimelineBindPointOverride);
+         | FlagIf(sourceEvidence.HasAny(RuntimeVfxEvidence.AsyncTimelineReferenced), ContextClue.AsyncTimelineReference);
 
     private static bool IsSheetConventionOnly(AssetPathContract pathContracts)
         => pathContracts.HasAny(AssetPathContract.SheetConvention)
@@ -328,7 +249,10 @@ internal static class VfxStandalonePolicy
         && analysis.BinderFacts.TimelineCount == 0
         && !analysis.BinderFacts.Types.HasAny(VfxBinderTypes.Camera)
         && analysis.BinderFacts.PropertyFlags.HasAll(VfxBinderProperties.CasterFitGround)
-        && !analysis.BinderFacts.PropertyFlags.HasAny(DeterministicOmenForbiddenBinderProperties);
+        && !analysis.HasTargetBindPoint
+        && !analysis.HasDamageCircleBinder
+        && !analysis.HasByNameBinder
+        && !analysis.HasExplicitBindPointId;
 
     private static ContextClue FlagIf(bool condition, ContextClue flag)
         => condition ? flag : ContextClue.None;

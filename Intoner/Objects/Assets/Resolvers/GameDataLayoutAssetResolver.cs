@@ -1,19 +1,40 @@
-using Intoner.Objects.Models;
-using Intoner.Objects.Resources;
 using Intoner.Objects.Utils;
+using Intoner.Services.Configuration;
+using Intoner.Services.Loading;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
 using Microsoft.Extensions.Logging;
+using GatheringType = FFXIVClientStructs.FFXIV.Client.Game.Event.GatheringType;
 
 namespace Intoner.Objects.Assets;
 
-internal sealed class GameDataLayoutAssetResolver
+internal enum LayoutDiscoveryMode
+{
+    ModelsAndVfx,
+    ModelsOnly,
+    VfxOnly,
+}
+
+/// <summary> resolves layout assets with caches scoped to one discovery operation </summary>
+internal interface IGameDataLayoutAssetResolver
+{
+    /// <summary> scans shared layout sources for the requested assets </summary>
+    LayoutAssetDiscoveryResult Resolve(SqpackIndexSnapshot index, LoadProgress progress = default,
+        AssetDependencyPaths? nativePaths = null, LayoutDiscoveryMode mode = LayoutDiscoveryMode.ModelsAndVfx, TmbVfxReferenceReader? timelineReader = null);
+}
+
+/// <summary> unique catalog models and admitted VFX paths from one layout discovery operation </summary>
+internal readonly record struct LayoutAssetDiscoveryResult(
+    IReadOnlyList<BgObjectAsset> BgObjects,
+    ResolvedVfxPaths? VfxPaths,
+    bool BgObjectsComplete,
+    bool VfxComplete,
+    bool NativePathsComplete);
+
+internal sealed class GameDataLayoutAssetResolver : IGameDataLayoutAssetResolver
 {
     private readonly ILogger<GameDataLayoutAssetResolver> _logger;
     private readonly IObjectAssetGameData _gameData;
-    private readonly Lock _loadLock = new();
-
-    private Snapshot? _snapshot;
 
     public GameDataLayoutAssetResolver(ILogger<GameDataLayoutAssetResolver> logger, IObjectAssetGameData gameData)
     {
@@ -21,156 +42,269 @@ internal sealed class GameDataLayoutAssetResolver
         _gameData = gameData;
     }
 
-    public Snapshot Resolve(CancellationToken cancellationToken = default)
+    public LayoutAssetDiscoveryResult Resolve(SqpackIndexSnapshot index, LoadProgress progress = default,
+        AssetDependencyPaths? nativePaths = null, LayoutDiscoveryMode mode = LayoutDiscoveryMode.ModelsAndVfx, TmbVfxReferenceReader? timelineReader = null)
     {
-        lock (_loadLock)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (_snapshot is not null)
-            {
-                return _snapshot;
-            }
-
-            ExcelSheet<TerritoryType>? territorySheet = _gameData.GetCurrentLanguageExcelSheet<TerritoryType>();
-            ExcelSheet<PlaceName>? placeNameSheet = _gameData.GetCurrentLanguageExcelSheet<PlaceName>();
-
-            Snapshot snapshot = new Collector(_gameData, cancellationToken, _logger).Collect(
-                _gameData.GetExcelSheet<ExportedSG>(),
-                _gameData.GetExcelSheet<HousingExterior>(),
-                _gameData.GetExcelSheet<HousingInterior>(),
-                _gameData.GetExcelSheet<HousingFurniture>(),
-                _gameData.GetExcelSheet<HousingYardObject>(),
-                territorySheet,
-                placeNameSheet);
-            cancellationToken.ThrowIfCancellationRequested();
-
-            if (snapshot.IsComplete)
-            {
-                _snapshot = snapshot;
-            }
-
-            _logger.LogInformation(
-                "resolved {BgObjectCount} bgobject models and {VfxCount} vfx paths from shared game data layout sources",
-                snapshot.BgObjects.Count,
-                snapshot.ResolvedVfxPaths.Count);
-
-            return snapshot;
-        }
+        CancellationToken cancellationToken = progress.CancellationToken;
+        cancellationToken.ThrowIfCancellationRequested();
+        LayoutAssetDiscoveryResult result = new Collector(_gameData, cancellationToken, _logger, mode,
+            timelineReader ?? new(_gameData, cacheParsedFiles: true), index).Collect(nativePaths, progress);
+        cancellationToken.ThrowIfCancellationRequested();
+        _logger.LogInformation(
+            "resolved {BgObjectCount} bgobject models and {VfxCount} vfx paths from shared game data layout sources",
+            result.BgObjects.Count,
+            result.VfxPaths?.Count ?? 0);
+        return result;
     }
 
-    internal sealed record Snapshot(
-        IReadOnlyList<BgObjectAsset> BgObjects,
-        IReadOnlyList<ResolvedVfxPath> ResolvedVfxPaths,
-        bool BgObjectsComplete = true,
-        bool VfxComplete = true)
+    private sealed class Collector
     {
-        public bool IsComplete => BgObjectsComplete && VfxComplete;
-    }
-
-    private sealed class Collector(IObjectAssetGameData gameData, CancellationToken cancellationToken, ILogger logger)
-    {
-        private const string ExportedSharedGroupSource = "exported shared group";
         private const string HousingExteriorSource = "housing exterior";
         private const string HousingInteriorSource = "housing interior";
-        private const string HousingFurnitureSource = "housing furniture";
-        private const string HousingYardObjectSource = "housing yard object";
         private const string TerritoryZoneSharedGroupSource = "territory zone shared group";
-        private const string TerritoryLayoutSource = "territory layout";
 
-        private readonly IObjectAssetGameData _gameData = gameData;
-        private readonly CancellationToken _cancellationToken = cancellationToken;
-        private readonly Dictionary<string, BgObjectDiscoveryState> _bgObjects = new(StringComparer.OrdinalIgnoreCase);
-        private readonly BgColliderDefinitionSet _colliderDefinitions = new();
-        private readonly Dictionary<string, ResolvedVfxPathAccumulator> _resolvedVfxPaths = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ObjectAssetSharedGroupCache _sharedGroupCache = new(gameData);
-        private readonly Dictionary<string, SharedGroupAssetInfo> _sharedGroups = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, TerritoryLayoutAssetResolver.AssetInfo> _territoryLayoutCache = new(StringComparer.OrdinalIgnoreCase);
-        private bool _bgObjectsComplete = true;
+        private readonly IObjectAssetGameData _gameData;
+        private readonly CancellationToken _cancellationToken;
+        private readonly AssetSheetReader _sheets;
+        private readonly ILogger _logger;
+        private readonly SqpackIndexSnapshot _index;
+        private readonly LayoutModelDiscovery? _models;
+        private readonly ResolvedVfxPaths? _resolvedVfxPaths;
+        private readonly ObjectAssetSharedGroupCache _sharedGroupCache;
+        private readonly TerritoryLayoutAssetResolver _layoutResolver;
+        private readonly HashSet<string> _knownLayouts = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ExcelSheet<Item>? _items;
+        private bool _sourcesComplete = true;
         private bool _vfxComplete = true;
 
-        public Snapshot Collect(
-            IEnumerable<ExportedSG>? exportedSharedGroups,
-            IEnumerable<HousingExterior>? housingExteriors,
-            IEnumerable<HousingInterior>? housingInteriors,
-            IEnumerable<HousingFurniture>? housingFurniture,
-            IEnumerable<HousingYardObject>? housingYardObjects,
-            IEnumerable<TerritoryType>? territories,
-            ExcelSheet<PlaceName>? placeNames)
+        public Collector(IObjectAssetGameData gameData, CancellationToken cancellationToken, ILogger logger, LayoutDiscoveryMode mode,
+            TmbVfxReferenceReader timelineReader, SqpackIndexSnapshot index)
         {
-            bool sheetsAvailable = exportedSharedGroups is not null && housingExteriors is not null && housingInteriors is not null
-                && housingFurniture is not null && housingYardObjects is not null && territories is not null && placeNames is not null;
-            _bgObjectsComplete &= sheetsAvailable;
-            _vfxComplete &= sheetsAvailable;
-            CollectRows(exportedSharedGroups, row => TryCollectSharedGroupAssets(
-                row.RowId, ExportedSharedGroupSource, row.SgbPath.ToString(), ObjectTerritoryMetadata.Empty));
-            CollectRows(housingExteriors, row => TryCollectGameDataAssetPath(
-                row.RowId, HousingExteriorSource, row.Model.ExtractText(), ObjectTerritoryMetadata.Empty));
-            CollectHousingInteriorAssets(housingInteriors);
-            CollectRows(housingFurniture, row => TryCollectHousingFurnitureAsset(
-                row.RowId, row.ModelKey, HousingFurnitureSource, GameDataAssetPathUtility.BuildIndoorHousingSharedGroupPath));
-            CollectRows(housingYardObjects, row => TryCollectHousingFurnitureAsset(
-                row.RowId, row.ModelKey, HousingYardObjectSource, GameDataAssetPathUtility.BuildOutdoorHousingSharedGroupPath));
-            CollectTerritoryZoneSharedGroupAssets(territories, placeNames);
-            CollectTerritoryLayoutAssets(territories, placeNames);
-
-            _cancellationToken.ThrowIfCancellationRequested();
-            return new Snapshot(
-                _bgObjects.Values
-                    .Select(state => state.ToAsset(_colliderDefinitions.GetDefinitions(state.ModelPath), _bgObjectsComplete))
-                    .OrderBy(static asset => asset.ModelPath, StringComparer.OrdinalIgnoreCase)
-                    .ToArray(),
-                ResolvedVfxPathAccumulator.BuildSnapshot(_resolvedVfxPaths.Values),
-                _bgObjectsComplete,
-                _vfxComplete);
+            _sheets = new(cancellationToken);
+            _gameData = gameData;
+            _cancellationToken = cancellationToken;
+            _logger = logger;
+            _index = index;
+            _models = mode == LayoutDiscoveryMode.VfxOnly ? null : new(gameData, cancellationToken, logger);
+            _resolvedVfxPaths = mode == LayoutDiscoveryMode.ModelsOnly ? null : new(gameData, index);
+            _items = _resolvedVfxPaths is null ? null : gameData.GetCurrentLanguageExcelSheet<Item>();
+            _sharedGroupCache = ObjectAssetSharedGroupCache.ForDiscovery(gameData, mode);
+            _layoutResolver = new TerritoryLayoutAssetResolver(gameData, _sharedGroupCache, timelineReader, mode);
         }
 
-        private void CollectRows<T>(IEnumerable<T>? rows, System.Action<T> collect)
+        public LayoutAssetDiscoveryResult Collect(AssetDependencyPaths? nativePaths, LoadProgress progress)
         {
-            if (rows is null)
+            ExcelSheet<TerritoryType>? territories = _gameData.GetCurrentLanguageExcelSheet<TerritoryType>();
+            ExcelSheet<PlaceName>? placeNames = _gameData.GetCurrentLanguageExcelSheet<PlaceName>();
+            _sourcesComplete &= placeNames is not null;
+            _sheets.Visit(_gameData.GetExcelSheet<ExportedSG>(), row => TryCollectSharedGroupAssets(new(
+                row.RowId, ObjectAssetCaptureSources.ExportedSharedGroup, row.SgbPath.ToString())));
+            _sheets.Visit(_gameData.GetExcelSheet<HousingExterior>(), row =>
+            {
+                foreach (string path in GameDataAssetPathUtility.EnumerateHousingExteriorSourcePaths(row))
+                {
+                    TryCollectGameDataAssetPath(new(row.RowId, HousingExteriorSource, path));
+                }
+            });
+            CollectHousingInteriorAssets(_gameData.GetExcelSheet<HousingInterior>());
+            _sheets.Visit(_gameData.GetExcelSheet<HousingFurniture>(), row => TryCollectHousingFurnitureAsset(
+                row.RowId, row.ModelKey, row.Item.RowId, ObjectHousingArea.Indoor));
+            _sheets.Visit(_gameData.GetExcelSheet<HousingYardObject>(), row => TryCollectHousingFurnitureAsset(
+                row.RowId, row.ModelKey, row.Item.RowId, ObjectHousingArea.Outdoor));
+            HousingItemLayouts housingItems = new(_gameData, _sheets, layout => CollectSharedGroups(layout.RowId, layout.Source, layout.Paths));
+            housingItems.VisitFish();
+            _sheets.Visit(_gameData.GetExcelSheet<AquariumWater>(), row =>
+            {
+                // water selection accepts freshwater and saltwater rows
+                if (row.RowId is not (1 or 2))
+                {
+                    return;
+                }
+
+                CollectSharedGroups(row.RowId, "aquarium water",
+                    GameDataAssetPathUtility.EnumerateAquariumSharedGroupPaths(row.Unknown0, AquariumAssetKind.Water));
+            });
+            housingItems.VisitTrimmingsAndCrops();
+            _sheets.Visit(_gameData.GetExcelSheet<GatheringPoint>(), row =>
+            {
+                if (row.GatheringPointBase.ValueNullable is not { } pointBase)
+                {
+                    _sourcesComplete = false;
+                    return;
+                }
+
+                if (pointBase.GatheringType.RowId == (uint)GatheringType.Spearfishing2)
+                {
+                    TryCollectSharedGroupAssets(new(row.RowId, "gathering point",
+                        GameDataAssetPathUtility.BuildSpearfishingSharedGroupPath(row.Unknown0, row.Type)));
+                }
+            });
+            housingItems.VisitFlowers();
+            _sheets.Visit(_gameData.GetExcelSheet<CompanyCraftSequence>(), CollectWorkshopAssets);
+            CollectTerritoryZoneSharedGroupAssets(territories, placeNames);
+            progress.Report(0.08d);
+            CollectTerritoryLayoutAssets(territories, placeNames, progress.Slice(0.08d, 0.44d));
+            CollectCutscenePaths(_gameData.GetExcelSheet<Cutscene>()?.Select(static row =>
+                (row.RowId, GameDataAssetPathUtility.BuildCutscenePath(row.Path.ExtractText()))), progress.Slice(0.44d, 0.76d));
+
+            AssetDependencyPaths references = nativePaths ?? NativeAssetPathReader.TryRead(_gameData, _logger, _cancellationToken);
+            CollectNativeAssets(references.Paths);
+            progress.Report(0.80d);
+            CollectIndexedAssets(_index, progress.Slice(0.80d, 0.98d));
+            progress.Report(0.98d);
+
+            _cancellationToken.ThrowIfCancellationRequested();
+            bool sourcesComplete = _sourcesComplete && _sheets.IsComplete;
+            bool modelsComplete = sourcesComplete && _models is { IsComplete: true };
+            if (_resolvedVfxPaths is not null && sourcesComplete && _vfxComplete)
+            {
+                _sheets.Visit(_gameData.GetCurrentLanguageExcelSheet<CompleteJournal>(), _resolvedVfxPaths.SourceNames.RecordJournal);
+                _vfxComplete &= _sheets.IsComplete;
+            }
+
+            return new LayoutAssetDiscoveryResult(
+                _models?.BuildSnapshot(modelsComplete) ?? [],
+                _resolvedVfxPaths,
+                modelsComplete,
+                _resolvedVfxPaths is not null && sourcesComplete && _vfxComplete,
+                references.IsComplete);
+        }
+
+        private void CollectNativeAssets(IReadOnlyList<string> paths)
+        {
+            foreach (string path in paths)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+
+                try
+                {
+                    if (ObjectAssetPathRules.IsCatalogLayoutPath(path))
+                    {
+                        TryCollectLayoutAssets(new(0, ObjectAssetCaptureSources.NativeScene, path));
+                    }
+                    else if (GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Avfx))
+                    {
+                        _ = _resolvedVfxPaths?.TryMerge(path, AssetPathSource.NativeFamilyResolver, AssetPathContract.ParsedFileReference,
+                            VfxPathClassifier.GetNativeSearchTerms(path), allowIndexedPath: false);
+                    }
+                    else if (ObjectAssetPathRules.IsCatalogModelPath(path))
+                    {
+                        _models?.AddModelFile(path, ObjectAssetCaptureSources.NativeAsset);
+                    }
+                    else
+                    {
+                        TryCollectGameDataAssetPath(new(0, ObjectAssetCaptureSources.NativeAsset, path));
+                    }
+                }
+                catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
+                {
+                    _cancellationToken.ThrowIfCancellationRequested();
+                    _sourcesComplete = false;
+                    _logger.LogWarning(ex, "failed to read native asset {Path}", path);
+                }
+            }
+        }
+
+        private void CollectIndexedAssets(SqpackIndexSnapshot index, LoadProgress progress)
+        {
+            if (!index.HasEntries)
+            {
+                _sourcesComplete &= index.IsAvailable;
+                return;
+            }
+
+            foreach (string path in IndexedFolderPathResolver.FindTerritoryLayouts(index, _knownLayouts, _cancellationToken)
+                .Where(path => !_knownLayouts.Contains(path)))
+            {
+                TryCollectLayoutAssets(new(0, ObjectAssetCaptureSources.TerritoryLayout, path));
+            }
+
+            progress.Report(0.15d);
+            IReadOnlySet<string> sharedGroups = _sharedGroupCache.GetLoadedPaths();
+            foreach (string path in IndexedFolderPathResolver.FindNumberedVariants(index, sharedGroups, _cancellationToken)
+                .Where(path => !sharedGroups.Contains(path)))
+            {
+                TryCollectSharedGroupAssets(new(0, ObjectAssetCaptureSources.SharedGroup, path));
+            }
+
+            progress.Report(0.30d);
+            (IEnumerable<string> inferredPaths, bool complete) =
+                IndexedFolderPathResolver.FindSharedGroups(index, _gameData, _sharedGroupCache.GetLoadedPaths(), _logger, _cancellationToken);
+            _sourcesComplete &= complete;
+            foreach (string path in inferredPaths)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+                TryCollectSharedGroupAssets(new(0, ObjectAssetCaptureSources.SharedGroup, path));
+            }
+
+            progress.Report(0.55d);
+            _models?.CollectIndexed(index);
+        }
+
+        private void CollectWorkshopAssets(CompanyCraftSequence row)
+        {
+            if (row.Category == 0)
             {
                 return;
             }
 
-            foreach (T row in rows)
+            for (int index = 0; index < row.CompanyCraftPart.Count; ++index)
             {
-                _cancellationToken.ThrowIfCancellationRequested();
-                collect(row);
+                RowRef<CompanyCraftPart> reference = row.CompanyCraftPart[index];
+
+                if (reference.RowId == 0)
+                {
+                    continue;
+                }
+
+                if (reference.ValueNullable is not { } part)
+                {
+                    _sourcesComplete = false;
+                    continue;
+                }
+
+                CollectSharedGroups(row.RowId, "company workshop",
+                    GameDataAssetPathUtility.EnumerateWorkshopSharedGroupPaths(row.Category, index, part.Unknown1));
             }
         }
 
-        private void CollectHousingInteriorAssets(IEnumerable<HousingInterior>? rows)
-            => CollectRows(rows, row =>
+        private void CollectSharedGroups(uint rowId, string source, IEnumerable<string> paths)
+        {
+            foreach (string path in paths)
+            {
+                TryCollectSharedGroupAssets(new(rowId, source, path));
+            }
+        }
+
+        private void CollectHousingInteriorAssets(ExcelSheet<HousingInterior>? rows)
+            => _sheets.Visit(rows, row =>
             {
                 if (!GameDataAssetPathUtility.TryBuildHousingInteriorSourcePath(row, out string sourcePath))
                 {
                     return;
                 }
 
-                TryCollectGameDataAssetPath(
+                TryCollectGameDataAssetPath(new(
                     row.RowId,
                     HousingInteriorSource,
-                    sourcePath,
-                    ObjectTerritoryMetadata.Empty);
+                    sourcePath));
             });
 
-        private void TryCollectHousingFurnitureAsset(
-            uint rowId,
-            ushort modelKey,
-            string source,
-            Func<ushort, string> buildSharedGroupPath)
+        private void TryCollectHousingFurnitureAsset(uint rowId, ushort modelKey, uint itemId, ObjectHousingArea area)
         {
             if (rowId == 0 || modelKey == 0)
             {
                 return;
             }
 
-            TryCollectSharedGroupAssets(rowId, source, buildSharedGroupPath(modelKey), ObjectTerritoryMetadata.Empty);
+            string path = GameDataAssetPathUtility.BuildHousingSharedGroupPath(area, modelKey);
+            TryCollectSharedGroupAssets(new(rowId, ObjectAssetCaptureSources.ForFurniture(area), path), itemId);
         }
 
         private void CollectTerritoryZoneSharedGroupAssets(
-            IEnumerable<TerritoryType>? territories,
+            ExcelSheet<TerritoryType>? territories,
             ExcelSheet<PlaceName>? placeNames)
-            => CollectRows(territories, territory =>
+            => _sheets.Visit(territories, territory =>
             {
                 var zoneSharedGroups = territory.ZoneSharedGroup.ValueNullable;
 
@@ -179,237 +313,151 @@ internal sealed class GameDataLayoutAssetResolver
                     return;
                 }
 
-                ObjectTerritoryMetadata territoryMetadata = ObjectTerritoryMetadataUtility.BuildFromTerritory(territory, placeNames);
+                ObjectTerritoryMetadata territoryMetadata = ObjectTerritoryMetadata.FromTerritory(territory, placeNames);
                 foreach (ZoneSharedGroup zoneSharedGroup in zoneSharedGroups)
                 {
-                    TryCollectSharedGroupAssets(
+                    TryCollectSharedGroupAssets(new(
                         territory.RowId,
                         TerritoryZoneSharedGroupSource,
                         zoneSharedGroup.LGBSharedGroup.ToString(),
-                        territoryMetadata);
+                        territoryMetadata));
                 }
             });
 
         private void CollectTerritoryLayoutAssets(
-            IEnumerable<TerritoryType>? territories,
-            ExcelSheet<PlaceName>? placeNames)
-            => CollectRows(territories, territory => TryCollectTerritoryLayoutAssets(
+            ExcelSheet<TerritoryType>? territories,
+            ExcelSheet<PlaceName>? placeNames,
+            LoadProgress progress)
+            => _sheets.Visit(territories, territory => TryCollectLayoutAssets(new(
                 territory.RowId,
+                ObjectAssetCaptureSources.TerritoryLayout,
                 GameDataAssetPathUtility.BuildTerritoryLayoutPath(territory.Bg.ExtractText()),
-                ObjectTerritoryMetadataUtility.BuildFromTerritory(territory, placeNames)));
+                ObjectTerritoryMetadata.FromTerritory(territory, placeNames))), progress);
 
-        private void TryCollectGameDataAssetPath(
-            uint rowId,
-            string source,
-            string sourcePath,
-            in ObjectTerritoryMetadata territoryMetadata)
+        private void CollectCutscenePaths(IEnumerable<(uint RowId, string Path)>? rows, LoadProgress progress)
         {
-            sourcePath = ObjectResolvedPath.FromGamePath(sourcePath).Path;
-            if (ObjectAssetPathRules.IsCatalogSharedGroupPath(sourcePath))
+            CutsceneAssetDiscovery discovery = new(_gameData, _logger);
+            if (!discovery.Visit(rows, progress, CollectCutsceneReferences))
             {
-                TryCollectSharedGroupAssets(rowId, source, sourcePath, territoryMetadata);
-                return;
+                _sourcesComplete = false;
             }
-
-            if (!ObjectAssetPathRules.IsCatalogModelPath(sourcePath)
-             || !_gameData.FileExists(sourcePath))
-            {
-                return;
-            }
-
-            MergeDirectModelAsset(
-                rowId,
-                source,
-                sourcePath,
-                sourcePath,
-                SearchTermUtility.BuildStableTerms([source, sourcePath], territoryMetadata.SearchTerms),
-                territoryMetadata);
         }
 
-        private void TryCollectSharedGroupAssets(
-            uint rowId,
-            string source,
-            string sharedGroupPath,
-            in ObjectTerritoryMetadata territoryMetadata)
+        private void CollectCutsceneReferences(LayoutAssetSource cutscene, IReadOnlyList<string> references)
         {
-            sharedGroupPath = ObjectResolvedPath.FromGamePath(sharedGroupPath).Path;
-            if (!ObjectAssetPathRules.IsCatalogSharedGroupPath(sharedGroupPath))
+            foreach (string reference in references)
             {
-                return;
-            }
+                _cancellationToken.ThrowIfCancellationRequested();
 
-            if (_sharedGroupCache.GetOrAnalyze(_sharedGroups, sharedGroupPath, _cancellationToken) is not { } sharedGroupAssets)
-            {
-                _bgObjectsComplete = false;
-                _vfxComplete = false;
-                return;
-            }
-
-            _bgObjectsComplete &= sharedGroupAssets.IsComplete;
-            _vfxComplete &= sharedGroupAssets.IsComplete;
-            IReadOnlyList<string> bgSearchTerms = SearchTermUtility.BuildStableTerms(
-                [source, sharedGroupPath],
-                territoryMetadata.SearchTerms);
-            foreach (string modelPath in sharedGroupAssets.BgObjectModelPaths)
-            {
-                MergeDirectModelAsset(
-                    rowId,
-                    source,
-                    sharedGroupPath,
-                    modelPath,
-                    SearchTermUtility.MergeTerms(bgSearchTerms, sharedGroupAssets.Sources[modelPath]),
-                    territoryMetadata);
-
-                if (sharedGroupAssets.ColliderDefinitions.TryGetValue(modelPath, out IReadOnlyList<BgColliderDefinition>? definitions))
+                if (ObjectAssetPathRules.IsCatalogLayoutPath(reference))
                 {
-                    _colliderDefinitions.AddRange(definitions);
+                    TryCollectLayoutAssets(cutscene.ForCutsceneReference(reference));
+                }
+                else if (ObjectAssetPathRules.IsCatalogSharedGroupPath(reference))
+                {
+                    TryCollectSharedGroupAssets(cutscene.ForCutsceneReference(reference));
+                }
+                else if (GameAssetPathRules.IsFileKind(reference, GameAssetFileKind.Avfx))
+                {
+                    _ = _resolvedVfxPaths?.TryMerge(reference, AssetPathSource.GameData, AssetPathContract.ParsedFileReference,
+                        cutscene.VfxSearchTerms, allowIndexedPath: false);
+                }
+                else
+                {
+                    _models?.AddCutsceneReference(reference, cutscene);
                 }
             }
-
-            IReadOnlyList<string> vfxSearchTerms = SearchTermUtility.BuildStableTerms(
-                [source, rowId.ToString(), sharedGroupPath],
-                territoryMetadata.SearchTerms);
-            VfxResolvedPathUtility.MergeSharedGroupPaths(_resolvedVfxPaths, _gameData, sharedGroupAssets, vfxSearchTerms);
         }
 
-        private void TryCollectTerritoryLayoutAssets(
-            uint rowId,
-            string territoryLayoutPath,
-            in ObjectTerritoryMetadata territoryMetadata)
+        private void TryCollectGameDataAssetPath(LayoutAssetSource source)
         {
-            if (string.IsNullOrWhiteSpace(territoryLayoutPath))
+            if (ObjectAssetPathRules.IsCatalogSharedGroupPath(source.Path))
+            {
+                TryCollectSharedGroupAssets(source);
+                return;
+            }
+
+            _models?.AddFileReference(source);
+        }
+
+        private void TryCollectSharedGroupAssets(LayoutAssetSource source, uint furnishingId = 0)
+        {
+            if (!ObjectAssetPathRules.IsCatalogSharedGroupPath(source.Path))
             {
                 return;
             }
 
-            if (!_territoryLayoutCache.TryGetValue(territoryLayoutPath, out TerritoryLayoutAssetResolver.AssetInfo? territoryLayoutAssets))
+            if (_sharedGroupCache.GetOrAnalyze(source.Path, _cancellationToken) is not { } sharedGroupAssets)
             {
-                try
-                {
-                    territoryLayoutAssets = TerritoryLayoutAssetResolver.AnalyzeTerritoryLayout(
-                        _gameData, _sharedGroupCache, _sharedGroups, territoryLayoutPath, _cancellationToken);
-                }
-                catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
-                {
-                    _cancellationToken.ThrowIfCancellationRequested();
-                    _bgObjectsComplete = false;
-                    _vfxComplete = false;
-                    logger.LogWarning(ex, "failed to read territory layout {Path}", territoryLayoutPath);
-                    return;
-                }
+                _sourcesComplete = false;
+                return;
+            }
 
-                if (territoryLayoutAssets.IsComplete)
+            _vfxComplete &= sharedGroupAssets.VfxComplete;
+
+            if (!sharedGroupAssets.Exists)
+            {
+                return;
+            }
+
+            _models?.AddLayout(sharedGroupAssets, source);
+
+            if (_resolvedVfxPaths is null || sharedGroupAssets.ReferencedVfxPaths.Count == 0)
+            {
+                return;
+            }
+
+            IReadOnlyList<string> terms = source.VfxSearchTerms;
+            if (furnishingId != 0)
+            {
+                _vfxComplete &= _items is not null;
+                if (_items is not null && _items.TryGetRow(furnishingId, out Item item))
                 {
-                    _territoryLayoutCache.Add(territoryLayoutPath, territoryLayoutAssets);
+                    terms = [..terms, item.Name.ExtractText()];
                 }
             }
 
-            _bgObjectsComplete &= territoryLayoutAssets.BgObjectsComplete;
+            _resolvedVfxPaths.MergeSharedGroupPaths(sharedGroupAssets, terms);
+        }
+
+        private void TryCollectLayoutAssets(LayoutAssetSource source)
+        {
+            if (string.IsNullOrWhiteSpace(source.Path))
+            {
+                return;
+            }
+
+            TerritoryLayoutAssetResolver.AssetInfo territoryLayoutAssets;
+            try
+            {
+                territoryLayoutAssets = _layoutResolver.AnalyzeLayout(source.Path, _cancellationToken);
+            }
+            catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+                _sourcesComplete = false;
+                _logger.LogWarning(ex, "failed to read territory layout {Path}", source.Path);
+                return;
+            }
+
             _vfxComplete &= territoryLayoutAssets.VfxComplete;
-            IReadOnlyList<string> bgSearchTerms = SearchTermUtility.BuildStableTerms(
-                [TerritoryLayoutSource, territoryLayoutPath],
-                territoryMetadata.SearchTerms);
-            foreach (string modelPath in territoryLayoutAssets.BgObjectModelPaths)
-            {
-                MergeDirectModelAsset(
-                    rowId,
-                    TerritoryLayoutSource,
-                    territoryLayoutPath,
-                    modelPath,
-                    SearchTermUtility.MergeTerms(bgSearchTerms, territoryLayoutAssets.Sources[modelPath]),
-                    territoryMetadata);
+            _models?.AddLayout(territoryLayoutAssets, source);
 
-                if (territoryLayoutAssets.ColliderDefinitions.TryGetValue(modelPath, out IReadOnlyList<BgColliderDefinition>? definitions))
-                {
-                    _colliderDefinitions.AddRange(definitions);
-                }
+            if (territoryLayoutAssets.BgObjectsComplete && source.Path.EndsWith(".lvb", StringComparison.OrdinalIgnoreCase))
+            {
+                _knownLayouts.Add(source.Path);
             }
 
-            IReadOnlyList<string> vfxSearchTerms = SearchTermUtility.BuildStableTerms(
-                [TerritoryLayoutSource, rowId.ToString(), territoryLayoutPath],
-                territoryMetadata.SearchTerms);
+            if (_resolvedVfxPaths is null || territoryLayoutAssets.ResolvedVfxPaths.Count == 0)
+            {
+                return;
+            }
+
+            IReadOnlyList<string> vfxSearchTerms = source.VfxSearchTerms;
             foreach (ResolvedVfxPath resolvedVfxPath in territoryLayoutAssets.ResolvedVfxPaths)
             {
-                _ = VfxResolvedPathUtility.TryMergeResolvedPath(
-                    _resolvedVfxPaths,
-                    _gameData,
-                    resolvedVfxPath,
-                    extraSearchTerms: vfxSearchTerms);
+                _resolvedVfxPaths.MergeKnown(resolvedVfxPath, vfxSearchTerms);
             }
-        }
-
-        private void MergeDirectModelAsset(
-            uint rowId,
-            string source,
-            string sourcePath,
-            string modelPath,
-            IReadOnlyList<string> searchTerms,
-            in ObjectTerritoryMetadata territoryMetadata)
-        {
-            BgObjectDiscoveryState state = GetOrAddState(modelPath, source, rowId, sourcePath);
-            state.AddSearchTerms(searchTerms);
-            state.AddTerritoryMetadata(territoryMetadata);
-        }
-
-        private BgObjectDiscoveryState GetOrAddState(
-            string modelPath,
-            string source,
-            uint rowId,
-            string sourcePath)
-        {
-            if (_bgObjects.TryGetValue(modelPath, out BgObjectDiscoveryState? state))
-            {
-                return state;
-            }
-
-            state = new BgObjectDiscoveryState(modelPath, source, rowId, sourcePath);
-            _bgObjects.Add(modelPath, state);
-            return state;
-        }
-    }
-
-    private sealed class BgObjectDiscoveryState
-    {
-        private readonly HashSet<string> _searchTerms;
-        private readonly ObjectTerritoryMetadataSet _territoryMetadata = new();
-
-        public BgObjectDiscoveryState(string modelPath, string source, uint rowId, string sourcePath)
-        {
-            ModelPath = modelPath;
-            Source = source;
-            RowId = rowId;
-            SourcePath = sourcePath;
-            _searchTerms = SearchTermUtility.CreateSet(modelPath);
-        }
-
-        public string ModelPath { get; }
-        public string Source { get; }
-        public uint RowId { get; }
-        public string SourcePath { get; }
-
-        public void AddSearchTerms(IEnumerable<string> searchTerms)
-            => _ = SearchTermUtility.AddTerms(_searchTerms, searchTerms);
-
-        public void AddTerritoryMetadata(in ObjectTerritoryMetadata territoryMetadata)
-            => _ = _territoryMetadata.Add(territoryMetadata);
-
-        public BgObjectAsset ToAsset(IReadOnlyList<BgColliderDefinition> colliderDefinitions, bool definitionsComplete)
-        {
-            HashSet<string> searchTerms = SearchTermUtility.CreateSet(_searchTerms);
-            _territoryMetadata.AddSearchTerms(searchTerms);
-
-            return new BgObjectAsset(
-                ModelPath,
-                Source,
-                RowId,
-                SourcePath,
-                _territoryMetadata.BuildStableIds(),
-                _territoryMetadata.BuildStableNames(),
-                SearchTermUtility.BuildStableTerms(searchTerms))
-            {
-                ColliderDefinitions = colliderDefinitions,
-                ColliderDefinitionsComplete = definitionsComplete,
-            };
         }
     }
 }

@@ -1,4 +1,6 @@
-using System.Buffers.Binary;
+using Lumina.Data;
+using Lumina.Data.Structs;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace Intoner.Objects.Assets;
@@ -9,195 +11,121 @@ internal enum SqpackByteOrder
     BigEndian,
 }
 
-internal sealed class SqpackBinaryReader : BinaryReader
+internal sealed class SqpackBinaryReader : LuminaBinaryReader
 {
-    public SqpackBinaryReader(Stream input, SqpackByteOrder byteOrder)
-        : base(input, Encoding.ASCII, leaveOpen: false)
+    public SqpackBinaryReader(Stream input, SqpackByteOrder byteOrder = SqpackByteOrder.LittleEndian, bool leaveOpen = false)
+        : base(input, Encoding.ASCII, leaveOpen, byteOrder == SqpackByteOrder.BigEndian ? PlatformId.PS3 : PlatformId.Win32)
+    { }
+
+    public SqpackBinaryReader(SqPackStream archive, PlatformId platform)
+        : base(archive.BaseStream, Encoding.ASCII, leaveOpen: true, platform)
+    { }
+
+    public SqPackIndexHeader ReadIndexHeader()
     {
-        ByteOrder = byteOrder;
+        SqPackHeader file = SqPackHeader.Read(this);
+        if (!file.magic.AsSpan(0, 6).SequenceEqual("SqPack"u8))
+        {
+            throw new InvalidDataException($"invalid sqpack signature {Convert.ToHexString(file.magic)} (file length {BaseStream.Length})");
+        }
+
+        if (file.type != 2)
+        {
+            throw new InvalidDataException($"unsupported sqpack file type {file.type}");
+        }
+
+        int headerSize = Unsafe.SizeOf<SqPackIndexHeader>();
+        if (file.size < 0x400 || file.size > BaseStream.Length - headerSize)
+        {
+            throw new InvalidDataException("sqpack version or index header is outside the file bounds");
+        }
+
+        Position = file.size;
+        SqPackIndexHeader index = ReadStructure<SqPackIndexHeader>();
+        long metadataEnd = (long)file.size + index.size;
+        if (index.size < headerSize || metadataEnd > BaseStream.Length)
+        {
+            throw new InvalidDataException("sqpack index header is outside the file bounds");
+        }
+
+        Position = metadataEnd;
+        return index;
     }
-
-    public SqpackByteOrder ByteOrder { get; }
-
-    public override short ReadInt16()
-        => ByteOrder == SqpackByteOrder.LittleEndian
-            ? base.ReadInt16()
-            : BinaryPrimitives.ReverseEndianness(base.ReadInt16());
-
-    public override int ReadInt32()
-        => ByteOrder == SqpackByteOrder.LittleEndian
-            ? base.ReadInt32()
-            : BinaryPrimitives.ReverseEndianness(base.ReadInt32());
-
-    public override long ReadInt64()
-        => ByteOrder == SqpackByteOrder.LittleEndian
-            ? base.ReadInt64()
-            : BinaryPrimitives.ReverseEndianness(base.ReadInt64());
-
-    public override ushort ReadUInt16()
-        => ByteOrder == SqpackByteOrder.LittleEndian
-            ? base.ReadUInt16()
-            : BinaryPrimitives.ReverseEndianness(base.ReadUInt16());
-
-    public override uint ReadUInt32()
-        => ByteOrder == SqpackByteOrder.LittleEndian
-            ? base.ReadUInt32()
-            : BinaryPrimitives.ReverseEndianness(base.ReadUInt32());
-
-    public override ulong ReadUInt64()
-        => ByteOrder == SqpackByteOrder.LittleEndian
-            ? base.ReadUInt64()
-            : BinaryPrimitives.ReverseEndianness(base.ReadUInt64());
 }
-
-internal readonly record struct SqpackNamedPath(string Path);
 
 internal sealed class SqpackIndexFile
 {
-    private const int SqpackHeaderSize = 0x400;
     private const int Index1EntrySize = 16;
     private const int Index2EntrySize = 8;
     private const int NamedPathRecordSize = 256;
     private const int NamedPathLength = 240;
-    private const int SectionHashLength = 20;
-    private const int SectionPaddingLength = 44;
-    private const int FileInfoUnknownDataLength = 656;
-    private const uint SqpackIndexType = 2;
 
-    private SqpackIndexFile(
-        int indexId,
-        IReadOnlyList<SqpackIndex1EntryKey> index1Entries,
-        IReadOnlyList<SqpackIndex2EntryKey> index2Entries,
-        IReadOnlyList<SqpackNamedPath> namedPaths)
+    private SqpackIndexFile(int indexId, ulong[] index1Hashes, uint[] index2Hashes, IReadOnlyList<string> namedPaths)
     {
         IndexId = indexId;
-        Index1Entries = index1Entries;
-        Index2Entries = index2Entries;
+        Index1Hashes = index1Hashes;
+        Index2Hashes = index2Hashes;
         NamedPaths = namedPaths;
     }
 
     public int IndexId { get; }
-    public IReadOnlyList<SqpackIndex1EntryKey> Index1Entries { get; }
-    public IReadOnlyList<SqpackIndex2EntryKey> Index2Entries { get; }
-    public IReadOnlyList<SqpackNamedPath> NamedPaths { get; }
+    public ReadOnlyMemory<ulong> Index1Hashes { get; }
+    public ReadOnlyMemory<uint> Index2Hashes { get; }
+    public IReadOnlyList<string> NamedPaths { get; }
 
     public static SqpackIndexFile Read(string path, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         int indexId = SqpackIndexFileSystem.ParseIndexId(path);
         using FileStream stream = File.OpenRead(path);
-        SqpackByteOrder byteOrder = ResolveByteOrder(stream);
-        using SqpackBinaryReader reader = new(stream, byteOrder);
+        using SqpackBinaryReader reader = new(stream);
+        SqPackIndexHeader fileInfo = reader.ReadIndexHeader();
+        ValidateSections(fileInfo, stream.Length, stream.Position);
 
-        VersionInfo versionInfo = VersionInfo.Read(reader);
-        if (versionInfo.Type != SqpackIndexType)
-        {
-            throw new InvalidDataException($"unsupported sqpack file type {versionInfo.Type}");
-        }
-
-        HeaderFileInfo fileInfo = HeaderFileInfo.Read(reader);
-        fileInfo.Validate(stream.Length, stream.Position);
-
-        IReadOnlyList<SqpackIndex1EntryKey> index1Entries = fileInfo.IndexType == 0
-            ? ReadIndex1Entries(reader, fileInfo, indexId, cancellationToken)
+        ulong[] index1Hashes = indexId >= 0 && fileInfo.index_type == 0
+            ? ReadHashes(reader, fileInfo, ulong.MaxValue, static r => r.ReadUInt64(), cancellationToken)
             : [];
-        IReadOnlyList<SqpackIndex2EntryKey> index2Entries = fileInfo.IndexType == 2
-            ? ReadIndex2Entries(reader, fileInfo, indexId, cancellationToken)
+        uint[] index2Hashes = indexId >= 0 && fileInfo.index_type == 2
+            ? ReadHashes(reader, fileInfo, uint.MaxValue, static r => r.ReadUInt32(), cancellationToken)
             : [];
-        IReadOnlyList<SqpackNamedPath> namedPaths = fileInfo.IndexType is 0 or 2
-            ? ReadNamedPaths(reader, fileInfo, cancellationToken)
-            : [];
+        IReadOnlyList<string> namedPaths = ReadNamedPaths(reader, fileInfo, cancellationToken);
 
         cancellationToken.ThrowIfCancellationRequested();
-        return new SqpackIndexFile(indexId, index1Entries, index2Entries, namedPaths);
+        return new SqpackIndexFile(indexId, index1Hashes, index2Hashes, namedPaths);
     }
 
-    private static SqpackByteOrder ResolveByteOrder(Stream stream)
+    private static T[] ReadHashes<T>(SqpackBinaryReader reader, in SqPackIndexHeader header, T sentinel,
+        Func<SqpackBinaryReader, T> readWord, CancellationToken cancellationToken) where T : unmanaged, IEquatable<T>
     {
-        if (stream.Length <= 8)
-        {
-            throw new InvalidDataException("sqpack index file is too short to read platform id");
-        }
-
-        stream.Position = 8;
-        int platformId = stream.ReadByte();
-        if (platformId < 0)
-        {
-            throw new EndOfStreamException("failed to read sqpack platform id");
-        }
-
-        stream.Position = 0;
-        return platformId == 1
-            ? SqpackByteOrder.BigEndian
-            : SqpackByteOrder.LittleEndian;
-    }
-
-    private static IReadOnlyList<SqpackIndex1EntryKey> ReadIndex1Entries(
-        SqpackBinaryReader reader,
-        HeaderFileInfo fileInfo,
-        int indexId,
-        CancellationToken cancellationToken)
-    {
-        int entryCount = checked((int)(fileInfo.IndexDataSize / Index1EntrySize));
-        List<SqpackIndex1EntryKey> entries = new(entryCount);
-
-        reader.BaseStream.Seek(fileInfo.IndexDataOffset, SeekOrigin.Begin);
-        for (int i = 0; i < entryCount; i++)
+        int records = checked((int)(header.index_data_size / (2 * Unsafe.SizeOf<T>())));
+        T[] hashes = new T[records];
+        reader.Position = header.index_data_offset;
+        int count = 0;
+        for (int i = 0; i < records; ++i)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            ulong hash = reader.ReadUInt64();
-            _ = reader.ReadUInt32();
-            _ = reader.ReadUInt32();
-            if (hash == ulong.MaxValue || indexId < 0)
-            {
-                continue;
-            }
-
-            entries.Add(new SqpackIndex1EntryKey(
-                indexId,
-                (uint)(hash >> 32),
-                (uint)hash));
+            T hash = readWord(reader);
+            _ = readWord(reader);
+            if (!hash.Equals(sentinel))
+                hashes[count++] = hash;
         }
 
-        return entries;
+        if (count != records)
+            Array.Resize(ref hashes, count);
+        return hashes;
     }
 
-    private static IReadOnlyList<SqpackIndex2EntryKey> ReadIndex2Entries(
+    private static IReadOnlyList<string> ReadNamedPaths(
         SqpackBinaryReader reader,
-        HeaderFileInfo fileInfo,
-        int indexId,
+        in SqPackIndexHeader fileInfo,
         CancellationToken cancellationToken)
     {
-        int entryCount = checked((int)(fileInfo.IndexDataSize / Index2EntrySize));
-        List<SqpackIndex2EntryKey> entries = new(entryCount);
-
-        reader.BaseStream.Seek(fileInfo.IndexDataOffset, SeekOrigin.Begin);
-        for (int i = 0; i < entryCount; i++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            uint hash = reader.ReadUInt32();
-            _ = reader.ReadUInt32();
-            if (hash == uint.MaxValue || indexId < 0)
-            {
-                continue;
-            }
-
-            entries.Add(new SqpackIndex2EntryKey(indexId, hash));
-        }
-
-        return entries;
-    }
-
-    private static IReadOnlyList<SqpackNamedPath> ReadNamedPaths(
-        SqpackBinaryReader reader,
-        HeaderFileInfo fileInfo,
-        CancellationToken cancellationToken)
-    {
-        int namedPathCount = checked((int)(fileInfo.CollisionSize / NamedPathRecordSize));
-        List<SqpackNamedPath> namedPaths = new(namedPathCount);
-        bool index2 = fileInfo.IndexType == 2;
+        int namedPathCount = checked((int)(fileInfo.synonym_data_size / NamedPathRecordSize));
+        List<string> namedPaths = new(namedPathCount);
+        bool index2 = fileInfo.index_type == 2;
         ulong sentinel = index2 ? uint.MaxValue : ulong.MaxValue;
-        reader.BaseStream.Seek(fileInfo.CollisionOffset, SeekOrigin.Begin);
+        Span<byte> pathBytes = stackalloc byte[NamedPathLength];
+        reader.BaseStream.Seek(fileInfo.synonym_data_offset, SeekOrigin.Begin);
         for (int i = 0; i < namedPathCount; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -210,211 +138,83 @@ internal sealed class SqpackIndexFile
 
             _ = reader.ReadUInt32(); // data
             _ = reader.ReadUInt32(); // index
-            string path = ReadPath(reader);
-
-            if (hash != sentinel && !string.IsNullOrWhiteSpace(path))
+            reader.BaseStream.ReadExactly(pathBytes);
+            if (hash == sentinel)
             {
-                namedPaths.Add(new SqpackNamedPath(path));
+                continue;
+            }
+
+            int terminator = pathBytes.IndexOf((byte)0);
+            string path = Encoding.ASCII.GetString(terminator < 0 ? pathBytes : pathBytes[..terminator]);
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                namedPaths.Add(path);
             }
         }
 
         return namedPaths;
     }
 
-    private readonly record struct VersionInfo(
-        byte PlatformId,
-        uint FileSize,
-        uint Version,
-        uint Type)
+    private static void ValidateSections(in SqPackIndexHeader fileInfo, long streamLength, long metadataEnd)
     {
-        public static VersionInfo Read(SqpackBinaryReader reader)
+        if (fileInfo.index_type is not 0 and not 2)
         {
-            byte[] magic = ReadExactBytes(reader, 6);
-            if (!magic.AsSpan().SequenceEqual("SqPack"u8))
-            {
-                throw new InvalidDataException($"invalid sqpack signature {Convert.ToHexString(magic)} (file length {reader.BaseStream.Length})");
-            }
-
-            reader.BaseStream.Seek(2, SeekOrigin.Current);
-            byte platformId = reader.ReadByte();
-            reader.BaseStream.Seek(3, SeekOrigin.Current);
-
-            uint fileSize = reader.ReadUInt32();
-            ValidateHeader(0, fileSize, reader.BaseStream.Length, "version");
-            uint version = reader.ReadUInt32();
-            uint type = reader.ReadUInt32();
-
-            _ = reader.ReadUInt32(); // date
-            _ = reader.ReadUInt32(); // time
-            _ = reader.ReadUInt32(); // region id
-            _ = reader.ReadUInt32(); // language id
-            _ = ReadExactBytes(reader, 920);
-            _ = ReadExactBytes(reader, SectionHashLength);
-            _ = ReadExactBytes(reader, SectionPaddingLength);
-
-            if (reader.BaseStream.Position != SqpackHeaderSize)
-            {
-                throw new InvalidDataException("sqpack version header did not end at the expected offset");
-            }
-
-            reader.BaseStream.Position = fileSize;
-            return new VersionInfo(platformId, fileSize, version, type);
-        }
-    }
-
-    private readonly record struct HeaderFileInfo(
-        uint Size,
-        uint Version,
-        uint IndexDataOffset,
-        uint IndexDataSize,
-        uint DataFileCount,
-        uint CollisionOffset,
-        uint CollisionSize,
-        uint EmptyBlockOffset,
-        uint EmptyBlockSize,
-        uint DirectoryOffset,
-        uint DirectorySize,
-        uint IndexType)
-    {
-        public static HeaderFileInfo Read(SqpackBinaryReader reader)
-        {
-            long headerStart = reader.BaseStream.Position;
-            uint size = reader.ReadUInt32();
-            ValidateHeader(headerStart, size, reader.BaseStream.Length, "file info");
-            uint version = reader.ReadUInt32();
-            uint indexDataOffset = reader.ReadUInt32();
-            uint indexDataSize = reader.ReadUInt32();
-            _ = ReadExactBytes(reader, SectionHashLength);
-            _ = ReadExactBytes(reader, SectionPaddingLength);
-
-            uint dataFileCount = reader.ReadUInt32();
-            uint collisionOffset = reader.ReadUInt32();
-            uint collisionSize = reader.ReadUInt32();
-            _ = ReadExactBytes(reader, SectionHashLength);
-            _ = ReadExactBytes(reader, SectionPaddingLength);
-
-            uint emptyBlockOffset = reader.ReadUInt32(); // empty block offset
-            uint emptyBlockSize = reader.ReadUInt32(); // empty block size
-            _ = ReadExactBytes(reader, SectionHashLength);
-            _ = ReadExactBytes(reader, SectionPaddingLength);
-
-            uint directoryOffset = reader.ReadUInt32();
-            uint directorySize = reader.ReadUInt32();
-            _ = ReadExactBytes(reader, SectionHashLength);
-            _ = ReadExactBytes(reader, SectionPaddingLength);
-
-            uint indexType = reader.ReadUInt32();
-            _ = ReadExactBytes(reader, FileInfoUnknownDataLength);
-            _ = ReadExactBytes(reader, SectionHashLength);
-            _ = ReadExactBytes(reader, SectionPaddingLength);
-
-            reader.BaseStream.Position = headerStart + size;
-            return new HeaderFileInfo(
-                size,
-                version,
-                indexDataOffset,
-                indexDataSize,
-                dataFileCount,
-                collisionOffset,
-                collisionSize,
-                emptyBlockOffset,
-                emptyBlockSize,
-                directoryOffset,
-                directorySize,
-                indexType);
+            throw new InvalidDataException($"unsupported sqpack index type {fileInfo.index_type}");
         }
 
-        public void Validate(long streamLength, long metadataEnd)
+        (uint Offset, uint Size, string Name)[] sections =
+        [
+            (fileInfo.index_data_offset, fileInfo.index_data_size, "index data"),
+            (fileInfo.synonym_data_offset, fileInfo.synonym_data_size, "named path data"),
+            (fileInfo.empty_block_data_offset, fileInfo.empty_block_data_size, "empty block data"),
+            (fileInfo.dir_index_data_offset, fileInfo.dir_index_data_size, "directory data"),
+        ];
+        for (int i = 0; i < sections.Length; i++)
         {
-            if (IndexType is not 0 and not 2)
+            (uint offset, uint size, string name) = sections[i];
+            ValidateSection(streamLength, metadataEnd, offset, size, name);
+
+            if (size == 0)
             {
-                throw new InvalidDataException($"unsupported sqpack index type {IndexType}");
+                continue;
             }
 
-            (uint Offset, uint Size, string Name)[] sections =
-            [
-                (IndexDataOffset, IndexDataSize, "index data"),
-                (CollisionOffset, CollisionSize, "named path data"),
-                (EmptyBlockOffset, EmptyBlockSize, "empty block data"),
-                (DirectoryOffset, DirectorySize, "directory data"),
-            ];
-            for (int i = 0; i < sections.Length; i++)
+            for (int j = 0; j < i; j++)
             {
-                (uint offset, uint size, string name) = sections[i];
-                ValidateSection(streamLength, metadataEnd, offset, size, name);
+                (uint previousOffset, uint previousSize, string previousName) = sections[j];
 
-                if (size == 0)
+                if (previousSize != 0
+                 && (ulong)offset < (ulong)previousOffset + previousSize
+                 && (ulong)previousOffset < (ulong)offset + size)
                 {
-                    continue;
-                }
-
-                for (int j = 0; j < i; j++)
-                {
-                    (uint previousOffset, uint previousSize, string previousName) = sections[j];
-
-                    if (previousSize != 0
-                     && (ulong)offset < (ulong)previousOffset + previousSize
-                     && (ulong)previousOffset < (ulong)offset + size)
-                    {
-                        throw new InvalidDataException($"sqpack {name} section overlaps {previousName}");
-                    }
+                    throw new InvalidDataException($"sqpack {name} section overlaps {previousName}");
                 }
             }
-
-            if (IndexDataSize % (IndexType == 0 ? Index1EntrySize : Index2EntrySize) != 0)
-            {
-                throw new InvalidDataException("sqpack index data size is not aligned to the record size");
-            }
-
-            if (CollisionSize % NamedPathRecordSize != 0)
-            {
-                throw new InvalidDataException("sqpack named path section size is not aligned to the record size");
-            }
         }
 
-        private static void ValidateSection(long streamLength, long metadataEnd, uint offset, uint size, string sectionName)
+        if (fileInfo.index_data_size % (fileInfo.index_type == 0 ? Index1EntrySize : Index2EntrySize) != 0)
         {
-            if (offset == 0 && size == 0)
-            {
-                return;
-            }
+            throw new InvalidDataException("sqpack index data size is not aligned to the record size");
+        }
 
-            ulong sectionEnd = (ulong)offset + size;
-
-            if (offset < metadataEnd || sectionEnd > (ulong)streamLength)
-            {
-                throw new InvalidDataException($"sqpack {sectionName} section is outside the file bounds");
-            }
+        if (fileInfo.synonym_data_size % NamedPathRecordSize != 0)
+        {
+            throw new InvalidDataException("sqpack named path section size is not aligned to the record size");
         }
     }
 
-    private static void ValidateHeader(long offset, uint size, long streamLength, string name)
+    private static void ValidateSection(long streamLength, long metadataEnd, uint offset, uint size, string sectionName)
     {
-        long headerEnd = offset + size;
-
-        if (size < SqpackHeaderSize || headerEnd < offset || headerEnd > streamLength)
+        if (offset == 0 && size == 0)
         {
-            throw new InvalidDataException($"sqpack {name} header is outside the file bounds");
-        }
-    }
-
-    private static string ReadPath(SqpackBinaryReader reader)
-    {
-        string rawPath = Encoding.ASCII.GetString(ReadExactBytes(reader, NamedPathLength));
-        int terminatorIndex = rawPath.IndexOf('\0');
-        return terminatorIndex >= 0
-            ? rawPath[..terminatorIndex]
-            : rawPath;
-    }
-
-    private static byte[] ReadExactBytes(SqpackBinaryReader reader, int count)
-    {
-        byte[] bytes = reader.ReadBytes(count);
-        if (bytes.Length != count)
-        {
-            throw new EndOfStreamException($"expected {count} bytes but only read {bytes.Length}");
+            return;
         }
 
-        return bytes;
+        ulong sectionEnd = (ulong)offset + size;
+
+        if (offset < metadataEnd || sectionEnd > (ulong)streamLength)
+        {
+            throw new InvalidDataException($"sqpack {sectionName} section is outside the file bounds");
+        }
     }
 }

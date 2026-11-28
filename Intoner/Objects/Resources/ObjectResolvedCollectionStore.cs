@@ -38,10 +38,6 @@ internal sealed record ObjectCollectionResolveData
         return false;
     }
 
-    public ObjectResourceRevision? GetResourceRevision(ObjectResourceRoots roots)
-        => GetResourceRevision(roots.Primary) is { } primary && GetResourceRevision(roots.Collision) is { } collision
-            ? new(primary, collision) : null;
-
     public long? GetResourceRevision(string rootPath)
     {
         if (rootPath.Length == 0)
@@ -401,13 +397,13 @@ internal sealed class ObjectResolvedCollectionStore : IObjectResolvedCollectionS
 
     public ObjectResourceRevision? GetCollectionRevision(string collectionId, ObjectResourceRoots roots)
     {
-        if (collectionId.Length == 0 || roots.Primary.Length == 0 && roots.Collision.Length == 0)
+        if (collectionId.Length == 0 || roots.IsEmpty)
         {
-            return default(ObjectResourceRevision);
+            return ObjectResourceRevision.GameResources;
         }
 
         return TryGetCollection(collectionId, out ObjectCollectionResolveData? snapshot)
-            ? snapshot.GetResourceRevision(roots) : null;
+            ? roots.GetLoadedRevision(collectionId, snapshot, out _) : null;
     }
 
     public bool TryGetCollectionResourceRevision(string collectionId, string rootResourcePath, out long revision)

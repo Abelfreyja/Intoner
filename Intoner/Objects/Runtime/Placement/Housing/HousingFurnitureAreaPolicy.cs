@@ -6,12 +6,7 @@ namespace Intoner.Objects.Runtime;
 internal static class HousingFurnitureAreaPolicy
 {
     public static bool AllowsArea(HousingFurnitureMetadata metadata, ObjectHousingArea area)
-        => area switch
-        {
-            ObjectHousingArea.Indoor  => metadata.IsIndoor,
-            ObjectHousingArea.Outdoor => metadata.IsOutdoor,
-            _                         => false,
-        };
+        => area is ObjectHousingArea.Indoor or ObjectHousingArea.Outdoor && metadata.Area == area;
 
     public static string FormatArea(ObjectHousingArea? area)
         => area switch
@@ -19,14 +14,6 @@ internal static class HousingFurnitureAreaPolicy
             ObjectHousingArea.Indoor  => "indoor",
             ObjectHousingArea.Outdoor => "outdoor",
             _                         => "unknown",
-        };
-
-    public static string FormatArea(HousingFurnitureMetadata metadata)
-        => metadata.Area switch
-        {
-            HousingFurnitureArea.Indoor  => "indoor",
-            HousingFurnitureArea.Outdoor => "outdoor",
-            _                            => "unknown",
         };
 
     public static string FormatSize(ObjectHousingSize? size)

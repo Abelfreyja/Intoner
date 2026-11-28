@@ -11,6 +11,7 @@ namespace Intoner.Objects.Assets;
 internal static class ModelPreviewGeometryReader
 {
     private const int MaxStreams = 3;
+    private const int CancellationCheckMask = 1023;
 
     [StructLayout(LayoutKind.Auto)]
     private readonly record struct PreviewVertexFormat(
@@ -53,9 +54,10 @@ internal static class ModelPreviewGeometryReader
             Vector2[] texCoords,
             int[] indices,
             int[] triangleMaterialIndices,
-            PreviewMaterial[] materials)
+            PreviewMaterial[] materials,
+            CancellationToken cancellationToken = default)
             : this(positions, texCoords, indices, triangleMaterialIndices, materials,
-                BuildPreviewBounds(positions), EstimatePreviewGeometryByteCount(positions, texCoords, indices, triangleMaterialIndices))
+                BuildPreviewBounds(positions, cancellationToken), EstimatePreviewGeometryByteCount(positions, texCoords, indices, triangleMaterialIndices))
         { }
 
         private PreviewGeometry(
@@ -86,20 +88,36 @@ internal static class ModelPreviewGeometryReader
         public int TriangleCount => Math.Min(Indices.Length / 3, TriangleMaterialIndices.Length);
         public long EstimatedByteCount { get; }
 
-        public PreviewGeometry CreateRenderSnapshot()
-            => new(Positions, TexCoords, Indices, TriangleMaterialIndices,
-                Array.ConvertAll(Materials, static material => new PreviewMaterial(
-                    material.Name, material.DiffuseTexturePath, material.DiffuseTexture,
-                    material.ApplyAlphaClip, material.EnableTransparency, material.Transparency)),
-                Bounds, EstimatedByteCount) { BgChangeMaterialIndex = BgChangeMaterialIndex };
-
-        private static PreviewBounds BuildPreviewBounds(IReadOnlyList<Vector3> positions)
+        public PreviewGeometry CreateRenderSnapshot(CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            PreviewMaterial[] materials = new PreviewMaterial[Materials.Length];
+
+            for (int index = 0; index < materials.Length; ++index)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                PreviewMaterial material = Materials[index];
+                materials[index] = new PreviewMaterial(material.Name, material.DiffuseTexturePath, material.DiffuseTexture,
+                    material.ApplyAlphaClip, material.EnableTransparency, material.Transparency);
+            }
+
+            return new PreviewGeometry(Positions, TexCoords, Indices, TriangleMaterialIndices, materials,
+                Bounds, EstimatedByteCount) { BgChangeMaterialIndex = BgChangeMaterialIndex };
+        }
+
+        private static PreviewBounds BuildPreviewBounds(IReadOnlyList<Vector3> positions, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             var min = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
             var max = new Vector3(float.MinValue, float.MinValue, float.MinValue);
 
-            for (var i = 0; i < positions.Count; i++)
+            for (int i = 0; i < positions.Count; ++i)
             {
+                if ((i & CancellationCheckMask) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 min = Vector3.Min(min, positions[i]);
                 max = Vector3.Max(max, positions[i]);
             }
@@ -109,8 +127,13 @@ internal static class ModelPreviewGeometryReader
                 (float)(((double)min.Y + max.Y) * 0.5),
                 (float)(((double)min.Z + max.Z) * 0.5));
             double radiusSquared = 0;
-            for (var i = 0; i < positions.Count; i++)
+            for (int i = 0; i < positions.Count; ++i)
             {
+                if ((i & CancellationCheckMask) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 Vector3 position = positions[i];
                 double x = (double)position.X - center.X;
                 double y = (double)position.Y - center.Y;
@@ -136,12 +159,15 @@ internal static class ModelPreviewGeometryReader
     public static bool TryLoad(
         byte[] data,
         out PreviewGeometry geometry,
-        out string? reason)
+        out string? reason,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         geometry = null!;
         reason = null;
 
         MdlFile? mdl = ModelFileReader.Read(data);
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (mdl is null)
         {
@@ -185,9 +211,10 @@ internal static class ModelPreviewGeometryReader
         var materials = Array.ConvertAll(mdl.Materials, static name => new PreviewMaterial(name, null, null, false, false, 1f));
         string? firstReason = null;
 
-        for (var meshIndex = lodMeshStart; meshIndex < lodMeshEnd; meshIndex++)
+        for (int meshIndex = lodMeshStart; meshIndex < lodMeshEnd; ++meshIndex)
         {
-            var mesh = meshes[meshIndex];
+            cancellationToken.ThrowIfCancellationRequested();
+            MeshStruct mesh = meshes[meshIndex];
             if (mesh.VertexCount == 0 || mesh.IndexCount == 0)
             {
                 firstReason ??= "Mesh does not contain indexed geometry.";
@@ -214,6 +241,7 @@ internal static class ModelPreviewGeometryReader
                     mesh,
                     format,
                     meshSubMeshes,
+                    cancellationToken,
                     out var previewPositions,
                     out var previewTexCoords,
                     out var subMeshIndices,
@@ -230,10 +258,15 @@ internal static class ModelPreviewGeometryReader
             texCoords.AddRange(previewTexCoords);
 
             var materialIndex = format.UvElement.HasValue && mesh.MaterialIndex < materials.Length ? mesh.MaterialIndex : -1;
-            foreach (var subMesh in subMeshIndices)
+            foreach (int[] subMesh in subMeshIndices)
             {
-                for (var index = 0; index + 2 < subMesh.Length; index += 3)
+                for (int index = 0; index + 2 < subMesh.Length; index += 3)
                 {
+                    if ((index & CancellationCheckMask) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
                     indices.Add(baseVertexIndex + subMesh[index]);
                     indices.Add(baseVertexIndex + subMesh[index + 1]);
                     indices.Add(baseVertexIndex + subMesh[index + 2]);
@@ -241,6 +274,8 @@ internal static class ModelPreviewGeometryReader
                 }
             }
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (positions.Count == 0 || indices.Count < 3)
         {
@@ -253,7 +288,8 @@ internal static class ModelPreviewGeometryReader
             texCoords.ToArray(),
             indices.ToArray(),
             triangleMaterialIndices.ToArray(),
-            materials) { BgChangeMaterialIndex = mdl.BgChangeMaterialIndex };
+            materials,
+            cancellationToken) { BgChangeMaterialIndex = mdl.BgChangeMaterialIndex };
 
         if (!NumericsUtility.IsFinite(previewGeometry.Bounds.Center) || !float.IsFinite(previewGeometry.Bounds.Radius))
         {
@@ -316,6 +352,7 @@ internal static class ModelPreviewGeometryReader
         MeshStruct mesh,
         PreviewVertexFormat format,
         ReadOnlySpan<MdlStructs.SubmeshStruct> meshSubMeshes,
+        CancellationToken cancellationToken,
         out Vector3[] positions,
         out Vector2[] texCoords,
         out int[][] subMeshIndices,
@@ -359,6 +396,11 @@ internal static class ModelPreviewGeometryReader
 
         for (int index = 0; index < meshIndices.Length; ++index)
         {
+            if ((index & CancellationCheckMask) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             int vertexIndex = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice((int)indexStart + index * sizeof(ushort)));
 
             if (vertexIndex >= mesh.VertexCount)
@@ -374,6 +416,7 @@ internal static class ModelPreviewGeometryReader
 
         for (int subMeshIndex = 0; subMeshIndex < meshSubMeshes.Length; ++subMeshIndex)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             MdlStructs.SubmeshStruct subMesh = meshSubMeshes[subMeshIndex];
             long relativeOffset = (long)subMesh.IndexOffset - mesh.StartIndex;
 
@@ -391,6 +434,11 @@ internal static class ModelPreviewGeometryReader
 
         for (int vertexIndex = 0; vertexIndex < mesh.VertexCount; ++vertexIndex)
         {
+            if ((vertexIndex & CancellationCheckMask) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             Vector4 position = ReadPreviewVertex((MdlFile.VertexType)format.PositionElement.Type,
                 data.Slice(positionStart + vertexIndex * positionStride));
 

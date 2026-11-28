@@ -1,133 +1,190 @@
 using Intoner.Objects.Assets.Cache;
 using Intoner.Objects.Resources;
+using Intoner.Services.Loading;
 using Microsoft.Extensions.Logging;
 
 namespace Intoner.Objects.Assets;
 
 internal sealed class ObjectAssetStaticDiscovery
 {
+    // THESE ARE NOT ARTIFICIAL WAITS, JUST "LOADING BAR" PROGRESS ESTIMATES !!!
+    private const double IndexMilliseconds = 550d;
     private readonly ILogger<ObjectAssetStaticDiscovery> _logger;
     private readonly IObjectAssetGameData _gameData;
-    private readonly SqpackIndexStore _sqpackIndexStore;
-    private readonly GameDataLayoutAssetResolver _gameDataLayoutAssetResolver;
-    private readonly GameDataVfxResolver _gameDataVfxResolver;
-    private readonly RootExlResolver _rootExlResolver;
-    private readonly RootExlVfxFamilyResolver _rootExlVfxFamilyResolver;
-    private readonly NativeVfxFamilyResolver _nativeVfxFamilyResolver;
+    private readonly ISqpackIndexLoader _sqpackIndexLoader;
+    private readonly IGameDataLayoutAssetResolver _gameDataLayoutAssetResolver;
+    private readonly StaticVfxDiscovery _vfxDiscovery;
 
     public ObjectAssetStaticDiscovery(
         ILogger<ObjectAssetStaticDiscovery> logger,
         IObjectAssetGameData gameData,
-        SqpackIndexStore sqpackIndexStore,
-        GameDataLayoutAssetResolver gameDataLayoutAssetResolver,
-        GameDataVfxResolver gameDataVfxResolver,
-        RootExlResolver rootExlResolver,
-        RootExlVfxFamilyResolver rootExlVfxFamilyResolver,
-        NativeVfxFamilyResolver nativeVfxFamilyResolver)
+        ISqpackIndexLoader sqpackIndexLoader,
+        IGameDataLayoutAssetResolver gameDataLayoutAssetResolver,
+        StaticVfxDiscovery vfxDiscovery)
     {
         _logger = logger;
         _gameData = gameData;
-        _sqpackIndexStore = sqpackIndexStore;
+        _sqpackIndexLoader = sqpackIndexLoader;
         _gameDataLayoutAssetResolver = gameDataLayoutAssetResolver;
-        _gameDataVfxResolver = gameDataVfxResolver;
-        _rootExlResolver = rootExlResolver;
-        _rootExlVfxFamilyResolver = rootExlVfxFamilyResolver;
-        _nativeVfxFamilyResolver = nativeVfxFamilyResolver;
+        _vfxDiscovery = vfxDiscovery;
     }
 
-    public StaticAssetDiscoverySnapshot Discover(
-        string gameVersion,
-        StaticAssetDiscoveryReuseInput? reuseInput = null,
-        CancellationToken cancellationToken = default)
+    internal readonly record struct PreparedDiscovery(ObjectAssetCacheSnapshot? Snapshot, AssetDependencyPaths? NativePaths)
+    {
+        public ObjectAssetCacheSnapshot Cache => Snapshot ?? ObjectAssetCacheSnapshot.Empty;
+        public ObjectAssetCacheSectionSet Sections => (ObjectAssetCacheSectionSet.AllStatic & ~Cache.Sections)
+            | (NativePaths is { IsComplete: true } ? Cache.AwaitingNativePaths : ObjectAssetCacheSectionSet.None);
+
+        public double EstimatedMilliseconds => EstimateMilliseconds(Sections);
+    }
+
+    internal static double EstimateMilliseconds(ObjectAssetCacheSectionSet sections)
+    {
+        if (sections == ObjectAssetCacheSectionSet.None)
+        {
+            return 0d;
+        }
+
+        double vfx = sections.HasAny(ObjectAssetCacheSectionSet.StaticResolvedVfx) ? StaticVfxDiscovery.EstimatedMilliseconds : 0d;
+        return IndexMilliseconds + EstimateLayoutMilliseconds(sections) + vfx;
+    }
+
+    private static double EstimateLayoutMilliseconds(ObjectAssetCacheSectionSet sections)
+    {
+        if (sections.HasAny(ObjectAssetCacheSectionSet.StaticBgObjects))
+        {
+            return 15_500d;
+        }
+
+        return sections.HasAny(ObjectAssetCacheSectionSet.StaticResolvedVfx) ? 12_500d : 0d;
+    }
+
+    public PreparedDiscovery Prepare(ObjectAssetCacheSnapshot cache, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        SqpackIndexSnapshot? indexSnapshot = null;
-        if (reuseInput?.CollisionPaths is null || reuseInput.ResolvedVfxPaths is null)
-        {
-            indexSnapshot = _sqpackIndexStore.Load(cancellationToken);
-        }
-
-        IReadOnlyList<string> resolvedCollisionPaths = BuildStaticCollisionPaths(
-            reuseInput?.CollisionPaths
-            ?? indexSnapshot!.NamedPaths.Select(static path => path.Path),
-            cancellationToken);
-
-        GameDataLayoutAssetResolver.Snapshot? layoutSnapshot = reuseInput?.GameDataBgObjects is null || reuseInput.ResolvedVfxPaths is null
-            ? _gameDataLayoutAssetResolver.Resolve(cancellationToken)
+        AssetDependencyPaths? nativePaths = cache.AwaitingNativePaths != ObjectAssetCacheSectionSet.None
+            ? NativeAssetPathReader.TryRead(_gameData, _logger, cancellationToken)
             : null;
-        ObjectAssetCacheSectionSet completeSections = ObjectAssetCacheSectionSet.AllStatic;
-        IReadOnlyDictionary<string, BgObjectAsset> resolvedBgObjectAssets = BuildStaticGameDataBgObjects(
-            reuseInput?.GameDataBgObjects ?? layoutSnapshot!.BgObjects,
-            cancellationToken);
+        return new PreparedDiscovery(cache, nativePaths);
+    }
 
-        if (reuseInput?.GameDataBgObjects is null && !layoutSnapshot!.BgObjectsComplete)
+    public StaticAssetDiscoverySnapshot Discover(string gameVersion, PreparedDiscovery prepared = default, LoadProgress progress = default)
+    {
+        CancellationToken cancellationToken = progress.CancellationToken;
+        cancellationToken.ThrowIfCancellationRequested();
+        ObjectAssetCacheSnapshot cache = prepared.Cache;
+        ObjectAssetCacheSectionSet work = prepared.Sections;
+
+        if (work == ObjectAssetCacheSectionSet.None)
         {
-            completeSections &= ~ObjectAssetCacheSectionSet.StaticBgObjects;
+            _logger.LogInformation(
+                "loaded static object asset discovery snapshot from cache with {CollisionPathCount} sqpack named paths, {GameDataBgObjectCount} game data bgobject models, and {ResolvedVfxCount} resolved vfx paths",
+                cache.StaticCollisionPaths.Count, cache.StaticGameDataBgObjects.Count, cache.StaticResolvedVfxEntries.Count);
+            progress.Report(1d);
+            return StaticAssetDiscoverySnapshot.FromCache(gameVersion, cache);
         }
 
-        IReadOnlyDictionary<string, ResolvedVfxPath> resolvedVfxAssets = BuildStaticResolvedVfxPaths(
-            reuseInput?.ResolvedVfxPaths ?? [],
-            cancellationToken);
-        if (reuseInput?.ResolvedVfxPaths is null)
-        {
-            resolvedVfxAssets = ResolveDiscoveredVfxPaths(indexSnapshot!, layoutSnapshot!, out bool isComplete, cancellationToken);
+        ObjectAssetCacheSectionSet awaiting = cache.AwaitingNativePaths;
+        IReadOnlyCollection<BgObjectAsset> resolvedBgObjectAssets = cache.StaticGameDataBgObjects;
+        IReadOnlyCollection<ResolvedVfxPath> resolvedVfxAssets = cache.StaticResolvedVfxEntries;
+        bool discoverModels = work.HasAny(ObjectAssetCacheSectionSet.StaticBgObjects);
+        bool discoverVfx = work.HasAny(ObjectAssetCacheSectionSet.StaticResolvedVfx);
 
-            if (!isComplete)
+        LoadProgressPlan progressPlan = progress.CreatePlan(prepared.EstimatedMilliseconds);
+        SqpackIndexSnapshot indexSnapshot = _sqpackIndexLoader.Load(cancellationToken);
+        bool discoverCollisionPaths = work.HasAny(ObjectAssetCacheSectionSet.StaticCollisionPaths);
+        IReadOnlyList<string> resolvedCollisionPaths = discoverCollisionPaths
+            ? BuildStaticCollisionPaths(indexSnapshot.NamedPaths, cancellationToken)
+            : cache.StaticCollisionPaths;
+        progressPlan.Next(IndexMilliseconds).Report(1d);
+
+        ObjectAssetCacheSectionSet cacheableSections = ObjectAssetCacheSectionSet.AllStatic;
+
+        if (discoverCollisionPaths && !indexSnapshot.IsAvailable)
+        {
+            cacheableSections &= ~ObjectAssetCacheSectionSet.StaticCollisionPaths;
+        }
+
+        HashSet<string>? unreadableVfxPaths = null;
+
+        if (discoverModels || discoverVfx)
+        {
+            TmbVfxReferenceReader timelineReader = new(_gameData, cacheParsedFiles: true);
+            LoadProgress layoutProgress = progressPlan.Next(EstimateLayoutMilliseconds(work));
+            LayoutDiscoveryMode mode = (discoverModels, discoverVfx) switch
             {
-                completeSections &= ~ObjectAssetCacheSectionSet.StaticResolvedVfx;
+                (true, true) => LayoutDiscoveryMode.ModelsAndVfx,
+                (true, false) => LayoutDiscoveryMode.ModelsOnly,
+                _ => LayoutDiscoveryMode.VfxOnly,
+            };
+            LayoutAssetDiscoveryResult layout = _gameDataLayoutAssetResolver.Resolve(indexSnapshot, layoutProgress,
+                prepared.NativePaths, mode, timelineReader);
+            layoutProgress.Report(1d);
+            bool nativePathsComplete = layout.NativePathsComplete;
+
+            if (discoverModels)
+            {
+                resolvedBgObjectAssets = SelectAssets(ObjectAssetCacheSectionSet.StaticBgObjects, resolvedBgObjectAssets,
+                    layout.BgObjects, layout.BgObjectsComplete);
+            }
+
+            if (layout.VfxPaths is { } vfxPaths)
+            {
+                ResolvedVfxDiscoverySnapshot vfx = _vfxDiscovery.Resolve(vfxPaths, layout.VfxComplete, timelineReader,
+                    progressPlan.Next(StaticVfxDiscovery.EstimatedMilliseconds));
+                foreach (ResolvedVfxPath path in vfx.ResolvedVfxPaths.Where(static asset => asset.Analysis is null))
+                {
+                    (unreadableVfxPaths ??= new(StringComparer.OrdinalIgnoreCase)).Add(path.Path);
+                }
+
+                resolvedVfxAssets = SelectAssets(ObjectAssetCacheSectionSet.StaticResolvedVfx, resolvedVfxAssets,
+                    vfx.ResolvedVfxPaths, vfx.IsComplete);
+            }
+
+            IReadOnlyCollection<T> SelectAssets<T>(ObjectAssetCacheSectionSet section, IReadOnlyCollection<T> cached,
+                IReadOnlyCollection<T> discovered, bool complete)
+            {
+                if (!complete)
+                {
+                    if (cache.Sections.HasAny(section))
+                    {
+                        return cached;
+                    }
+
+                    cacheableSections &= ~section;
+                }
+                else if (nativePathsComplete)
+                {
+                    awaiting &= ~section;
+                }
+                else
+                {
+                    awaiting |= section;
+                }
+
+                return discovered;
             }
         }
 
         string resolvedGameVersion = !string.IsNullOrWhiteSpace(gameVersion)
             ? gameVersion
-            : indexSnapshot?.GameVersion ?? string.Empty;
+            : indexSnapshot.GameVersion;
 
         cancellationToken.ThrowIfCancellationRequested();
-        int analyzedVfxCount = resolvedVfxAssets.Values.Count(static asset => asset.Analysis is not null);
 
         _logger.LogInformation(
-            "built static asset discovery snapshot with {CollisionPathCount} sqpack named paths, {GameDataBgObjectCount} game data bgobject models, {ResolvedVfxCount} resolved vfx paths, and {AnalyzedVfxCount} analyzed vfx paths",
+            "built static asset discovery snapshot with {CollisionPathCount} sqpack named paths, {GameDataBgObjectCount} game data bgobject models, and {ResolvedVfxCount} resolved vfx paths",
             resolvedCollisionPaths.Count,
             resolvedBgObjectAssets.Count,
-            resolvedVfxAssets.Count,
-            analyzedVfxCount);
+            resolvedVfxAssets.Count);
 
+        progress.Report(1d);
         return new StaticAssetDiscoverySnapshot(
             resolvedGameVersion,
             resolvedCollisionPaths,
             resolvedBgObjectAssets,
             resolvedVfxAssets,
-            completeSections);
-    }
-
-    private IReadOnlyDictionary<string, ResolvedVfxPath> ResolveDiscoveredVfxPaths(
-        SqpackIndexSnapshot indexSnapshot,
-        GameDataLayoutAssetResolver.Snapshot layoutSnapshot,
-        out bool isComplete,
-        CancellationToken cancellationToken)
-    {
-        ResolvedVfxDiscoverySnapshot gameDataVfxSnapshot = _gameDataVfxResolver.Resolve(indexSnapshot, layoutSnapshot, cancellationToken);
-        isComplete = gameDataVfxSnapshot.IsComplete;
-        List<ResolvedVfxPath> staticResolvedVfxPaths = [.. gameDataVfxSnapshot.ResolvedVfxPaths];
-
-        cancellationToken.ThrowIfCancellationRequested();
-        RootExlDatasetIndex? rootExlDatasetIndex = _rootExlResolver.Load(cancellationToken);
-        if (rootExlDatasetIndex is not null)
-        {
-            ResolvedVfxDiscoverySnapshot rootExlVfxSnapshot = _rootExlVfxFamilyResolver.Resolve(rootExlDatasetIndex, indexSnapshot, cancellationToken);
-            isComplete &= rootExlVfxSnapshot.IsComplete;
-            staticResolvedVfxPaths.AddRange(rootExlVfxSnapshot.ResolvedVfxPaths);
-        }
-        else
-        {
-            isComplete = false;
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        ResolvedVfxDiscoverySnapshot nativeVfxSnapshot = _nativeVfxFamilyResolver.Resolve(indexSnapshot, cancellationToken);
-        isComplete &= nativeVfxSnapshot.IsComplete;
-        staticResolvedVfxPaths.AddRange(nativeVfxSnapshot.ResolvedVfxPaths);
-        return BuildStaticResolvedVfxPaths(staticResolvedVfxPaths, cancellationToken);
+            cacheableSections) { AwaitingNativePaths = awaiting, UnreadableVfxPaths = unreadableVfxPaths };
     }
 
     private static IReadOnlyList<string> BuildStaticCollisionPaths(
@@ -148,67 +205,5 @@ internal sealed class ObjectAssetStaticDiscovery
         return collisionPaths
             .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)
             .ToArray();
-    }
-
-    private static IReadOnlyDictionary<string, BgObjectAsset> BuildStaticGameDataBgObjects(
-        IReadOnlyList<BgObjectAsset> assets,
-        CancellationToken cancellationToken)
-    {
-        Dictionary<string, BgObjectAsset> gameDataAssets = new(StringComparer.OrdinalIgnoreCase);
-        foreach (BgObjectAsset asset in assets)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            string normalizedPath = ObjectResolvedPath.FromGamePath(asset.ModelPath).Path;
-            if (!ObjectAssetPathRules.IsCatalogModelPath(normalizedPath))
-            {
-                continue;
-            }
-
-            gameDataAssets[normalizedPath] = string.Equals(normalizedPath, asset.ModelPath, StringComparison.OrdinalIgnoreCase)
-                ? asset
-                : asset with { ModelPath = normalizedPath };
-        }
-
-        return gameDataAssets;
-    }
-
-    private IReadOnlyDictionary<string, ResolvedVfxPath> BuildStaticResolvedVfxPaths(
-        IReadOnlyList<ResolvedVfxPath> assets,
-        CancellationToken cancellationToken)
-    {
-        Dictionary<string, ResolvedVfxPathAccumulator> resolvedVfxPaths = new(StringComparer.OrdinalIgnoreCase);
-        foreach (ResolvedVfxPath asset in assets)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            _ = VfxResolvedPathUtility.TryMergeResolvedPath(
-                resolvedVfxPaths,
-                _gameData,
-                asset);
-        }
-
-        foreach (ResolvedVfxPathAccumulator resolvedVfxPath in resolvedVfxPaths.Values)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (resolvedVfxPath.Analysis is not null
-             || !GameAssetPathRules.IsFileKind(resolvedVfxPath.Path, GameAssetFileKind.Avfx)
-             || !_gameData.FileExists(resolvedVfxPath.Path))
-            {
-                continue;
-            }
-
-            if (VfxAssetAnalyzer.TryAnalyzeAvfx(_gameData, resolvedVfxPath.Path, out VfxAnalysis analysis))
-            {
-                resolvedVfxPath.Merge(
-                    KnownVfxFamily.None,
-                    RuntimeVfxEvidence.None,
-                    AssetPathSource.None,
-                    AssetPathContract.None,
-                    [],
-                    analysis);
-            }
-        }
-
-        return ResolvedVfxPathAccumulator.BuildSnapshot(resolvedVfxPaths.Values)
-            .ToDictionary(static asset => asset.Path, static asset => asset, StringComparer.OrdinalIgnoreCase);
     }
 }

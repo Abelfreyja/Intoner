@@ -5,28 +5,41 @@ namespace Intoner.Objects.Assets;
 internal sealed class VfxTimelineReferenceCache
 {
     private readonly Dictionary<string, TmbVfxReferenceCollection> _references = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _absent = new(StringComparer.OrdinalIgnoreCase);
 
-    public TmbVfxReferenceCollection Get(IObjectAssetGameData gameData, string timelinePath, CancellationToken cancellationToken = default)
+    public IReadOnlyCollection<string> LoadedPaths => _references.Keys;
+
+    public TmbVfxReferenceCollection GetLoadedReferences(string path) => _references[path];
+
+    public TmbVfxReferenceCollection Get(TmbVfxReferenceReader timelineReader, string timelinePath, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string normalizedTimelinePath = ObjectResolvedPath.FromGamePath(timelinePath).Path;
-        if (_references.TryGetValue(normalizedTimelinePath, out TmbVfxReferenceCollection references))
+        ObjectResolvedPath normalizedPath = ObjectResolvedPath.FromGamePath(timelinePath);
+        string path = normalizedPath.Path;
+
+        if (_references.TryGetValue(path, out TmbVfxReferenceCollection references))
         {
             return references;
         }
 
-        if (!GameAssetPathRules.IsFileKind(normalizedTimelinePath, GameAssetFileKind.Tmb))
+        if (_absent.Contains(path))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            return new([], false);
+            return new([], true);
         }
 
-        references = TmbVfxReferenceReader.CollectReferences(gameData, normalizedTimelinePath, cancellationToken);
+        references = timelineReader.CollectReferences(normalizedPath, out bool parsedRoot, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
 
         if (references.IsComplete)
         {
-            _references.Add(normalizedTimelinePath, references);
+            if (parsedRoot)
+            {
+                _references.Add(path, references);
+            }
+            else
+            {
+                _absent.Add(path);
+            }
         }
 
         return references;

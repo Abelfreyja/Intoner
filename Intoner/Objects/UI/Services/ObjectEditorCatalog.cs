@@ -24,12 +24,8 @@ internal sealed class ObjectEditorCatalog
         _objectCatalog = objectCatalog;
     }
 
-    internal bool IsReady => _objectCatalog.TryGetCatalog(out _);
-
-    internal IReadOnlyList<ObjectCatalogFurnitureResult> FindFurnitureByModel(string modelPath)
-        => _objectCatalog.TryGetCatalog(out ObjectCatalogData? catalog)
-            ? catalog.Furniture.FindFurnitureByModel(modelPath)
-            : [];
+    internal ObjectCatalogData? ReadyCatalog
+        => _objectCatalog.TryGetCatalog(out ObjectCatalogData? catalog) ? catalog : null;
 
     internal static string ResolveLightTypeName(LightType type)
         => FindLightCatalogEntry(type)?.Name ?? type.ToString();
@@ -93,7 +89,7 @@ internal sealed class ObjectEditorCatalog
         => SearchTermUtility.BuildSearchText(
         [
             entry.Name,
-            GetObjectKindLabel(entry.Preset.Kind),
+            entry.Preset.Kind.GetDisplayName(),
             BuildLibraryEntryDetail(entry),
         ]);
 
@@ -104,7 +100,7 @@ internal sealed class ObjectEditorCatalog
             FurnitureModel furniture => furniture.SharedGroupPath,
             VfxModel vfx => vfx.VfxPath,
             LightModel light => FindLightCatalogEntry(light.LightType)?.Description ?? ResolveLightTypeName(light.LightType),
-            _ => GetObjectKindLabel(entry.Preset.Kind),
+            _ => entry.Preset.Kind.GetDisplayName(),
         };
 
     internal static string BuildSavedObjectCountLabel(int count)
@@ -129,38 +125,8 @@ internal sealed class ObjectEditorCatalog
         return $"{BuildFolderCountLabel(folderCount)} and {prefabLabel}";
     }
 
-    internal static string GetObjectKindLabel(ObjectKind kind)
-        => kind switch
-        {
-            ObjectKind.BgObject => "BgObject",
-            ObjectKind.Furniture => "Furniture",
-            ObjectKind.Vfx => "VFX",
-            ObjectKind.Light => "Light",
-            _ => kind.ToString(),
-        };
-
-    internal static string GetDraftKindLabel(DraftKind kind)
-        => GetObjectKindLabel(ToObjectKind(kind));
-
-    internal static ObjectKind ToObjectKind(DraftKind kind)
-        => kind switch
-        {
-            DraftKind.BgObject => ObjectKind.BgObject,
-            DraftKind.Furniture => ObjectKind.Furniture,
-            DraftKind.Vfx => ObjectKind.Vfx,
-            DraftKind.Light => ObjectKind.Light,
-            _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
-        };
-
-    internal static string ResolveCreateObjectHistoryTitle(ObjectKind kind)
-        => kind switch
-        {
-            ObjectKind.BgObject  => "Create BgObject",
-            ObjectKind.Furniture => "Create Furniture",
-            ObjectKind.Vfx       => "Create VFX",
-            ObjectKind.Light     => "Create Light",
-            _                    => "Create Object",
-        };
+    internal static string ResolveCreateObjectTitle(ObjectKind kind)
+        => Enum.IsDefined(kind) ? $"Create {kind.GetDisplayName()}" : "Create Object";
 
     internal static string ResolvePlacementActionLabel(ObjectKind kind)
         => kind switch
@@ -183,12 +149,7 @@ internal sealed class ObjectEditorCatalog
 
     internal FurnitureModel ResolveFurnitureCatalogVariant(FurnitureModel model)
     {
-        if (!_objectCatalog.TryResolveFurnitureVariant(
-                model.SharedGroupPath,
-                model.HousingRowId,
-                model.ItemRowId,
-                out _,
-                out ObjectCatalogFurnitureVariant? variant))
+        if (FindFurnitureCatalogVariant(model) is not { } variant)
         {
             return model with
             {
@@ -204,6 +165,9 @@ internal sealed class ObjectEditorCatalog
         };
     }
 
+    internal ObjectCatalogFurnitureVariant? FindFurnitureCatalogVariant(FurnitureModel model)
+        => _objectCatalog.TryResolveFurnitureVariant(model, out ObjectCatalogFurnitureResult result) ? result.Variant : null;
+
     internal ObjectCatalogVfxInfo? ResolveVfxCatalogInfo(string vfxPath)
         => _objectCatalog.TryResolveEntry(ObjectCatalogKind.Vfx, vfxPath, out ObjectCatalogEntry? entry)
         && entry.VfxInfo is { } vfxInfo
@@ -214,9 +178,17 @@ internal sealed class ObjectEditorCatalog
         => _objectCatalog.TryResolveEntry(ObjectCatalogKind.BgObject, modelPath, out ObjectCatalogEntry? entry)
             ? entry.BgObjectInfo : null;
 
+    internal BgObjectModel ReplaceBgObjectPath(BgObjectModel model, string modelPath)
+        => ApplyBgObjectDefaults(model with { ModelPath = modelPath, ColliderDefinition = null });
+
     internal BgObjectModel ApplyBgObjectDefaults(BgObjectModel model)
+        => model.ColliderDefinition is null
+            ? ApplyBgObjectDefaults(model, ResolveBgObjectCatalogInfo(model.ModelPath))
+            : model;
+
+    internal static BgObjectModel ApplyBgObjectDefaults(BgObjectModel model, ObjectCatalogBgObjectInfo? info)
     {
-        if (model.ColliderDefinition is null && ResolveBgObjectCatalogInfo(model.ModelPath)?.DefaultColliderDefinition is { } definition)
+        if (model.ColliderDefinition is null && info?.DefaultColliderDefinition is { } definition)
         {
             return model with { ColliderDefinition = definition };
         }
@@ -228,7 +200,7 @@ internal sealed class ObjectEditorCatalog
         => model switch
         {
             BgObjectModel bgObject => ResolveCatalogName(ObjectCatalogKind.BgObject, bgObject.ModelPath, "Background Object"),
-            FurnitureModel furniture => ResolveFurnitureCatalogName(furniture.SharedGroupPath, furniture.HousingRowId, furniture.ItemRowId),
+            FurnitureModel furniture => ResolveFurnitureCatalogName(furniture),
             VfxModel vfx => ResolveCatalogName(ObjectCatalogKind.Vfx, vfx.VfxPath, "VFX"),
             LightModel light => ResolveLightTypeName(light.LightType),
             _ => throw new ArgumentOutOfRangeException(nameof(model)),
@@ -247,14 +219,13 @@ internal sealed class ObjectEditorCatalog
         return string.IsNullOrWhiteSpace(fileName) ? fallback : fileName;
     }
 
-    internal string ResolveFurnitureCatalogName(string path, uint housingRowId, uint itemRowId)
+    internal string ResolveFurnitureCatalogName(FurnitureModel model)
     {
-        if (_objectCatalog.TryResolveFurnitureVariant(path, housingRowId, itemRowId, out _, out ObjectCatalogFurnitureVariant? variant)
-         && !string.IsNullOrWhiteSpace(variant.Name))
+        if (FindFurnitureCatalogVariant(model) is { } variant && !string.IsNullOrWhiteSpace(variant.Name))
         {
             return variant.Name;
         }
 
-        return ResolveCatalogName(ObjectCatalogKind.Furniture, path, "Furniture");
+        return ResolveCatalogName(ObjectCatalogKind.Furniture, model.SharedGroupPath, "Furniture");
     }
 }

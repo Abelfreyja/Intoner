@@ -11,29 +11,114 @@ using VfxResourceInstance = FFXIVClientStructs.FFXIV.Client.Graphics.Vfx.VfxReso
 
 namespace Intoner.Objects.Interop;
 
+internal enum FurnitureCreateResult
+{
+    Failed,
+    Created,
+    CapacityExhausted,
+}
+
 internal sealed unsafe class ObjectNativeBindings
 {
-    [StructLayout(LayoutKind.Auto)]
-    public readonly struct FurnitureBinding
+    public sealed class FurnitureBinding(nint createAddress, nint destroyAddress)
     {
         private const int HelperSubtype = 0x0C;
-        private readonly delegate* unmanaged<short, uint, Transform*, byte*, byte*, byte, uint, int, nint, nint, SharedGroupLayoutInstance*> _create;
-        private readonly delegate* unmanaged<SharedGroupLayoutInstance**, nint, void> _destroy;
+        // upper half of the furniture helper slots, outside the game's object table indices
+        private const uint FirstKey = 0xFFF00000u | (HelperSubtype << 16) | 0x8000;
+        private const uint LastKey = FirstKey | 0x7FFF;
+        private readonly HashSet<uint> _liveKeys = [];
+        private uint _nextKey = FirstKey;
+        private readonly delegate* unmanaged<short, uint, Transform*, byte*, byte*, byte, uint, int, nint, nint, SharedGroupLayoutInstance*> _create
+            = (delegate* unmanaged<short, uint, Transform*, byte*, byte*, byte, uint, int, nint, nint, SharedGroupLayoutInstance*>)createAddress;
+        private readonly delegate* unmanaged<SharedGroupLayoutInstance**, nint, void> _destroy
+            = (delegate* unmanaged<SharedGroupLayoutInstance**, nint, void>)destroyAddress;
 
-        public FurnitureBinding(nint createAddress, nint destroyAddress)
+        public bool IsAvailable => _create != null && _destroy != null;
+        public long SlotReleaseRevision { get; private set; }
+
+        public FurnitureCreateResult Create(Transform* transform, byte* path, out SharedGroupLayoutInstance* instance)
         {
-            _create = (delegate* unmanaged<short, uint, Transform*, byte*, byte*, byte, uint, int, nint, nint, SharedGroupLayoutInstance*>)createAddress;
-            _destroy = (delegate* unmanaged<SharedGroupLayoutInstance**, nint, void>)destroyAddress;
+            instance = null;
+            LayoutWorld* world = LayoutWorld.Addresses.Instance.Value != 0 ? LayoutWorld.Instance() : null;
+
+            if (world == null || world->GlobalLayout == null)
+            {
+                return FurnitureCreateResult.Failed;
+            }
+
+            uint key = ReserveKey(world->GlobalLayout);
+
+            if (key == 0)
+            {
+                return FurnitureCreateResult.CapacityExhausted;
+            }
+
+            try
+            {
+                instance = _create(-1, key, transform, path, null, 1, 0, HelperSubtype, 0, 0);
+                return instance == null ? FurnitureCreateResult.Failed : FurnitureCreateResult.Created;
+            }
+            finally
+            {
+                if (instance == null)
+                {
+                    _liveKeys.Remove(key);
+                }
+            }
         }
 
-        public bool IsAvailable
-            => _create != null && _destroy != null;
+        private uint ReserveKey(LayoutManager* layout)
+        {
+            if (_liveKeys.Count == LastKey - FirstKey + 1)
+            {
+                return 0;
+            }
 
-        public SharedGroupLayoutInstance* Create(Transform* transform, byte* path)
-            => _create(-1, uint.MaxValue, transform, path, null, 1, 0, HelperSubtype, 0, 0);
+            uint first = _nextKey;
+            do
+            {
+                uint key = _nextKey;
+                _nextKey = key == LastKey ? FirstKey : key + 1;
+                if (!_liveKeys.Contains(key) && !HasInstanceKey(layout, key))
+                {
+                    _liveKeys.Add(key);
+                    return key;
+                }
+            }
+            while (_nextKey != first);
+
+            return 0;
+        }
+
+        private static bool HasInstanceKey(LayoutManager* layout, uint key)
+        {
+            foreach (var instances in layout->InstancesByType.Values)
+            {
+                if (instances.IsNull)
+                {
+                    continue;
+                }
+
+                var node = instances.Value->WithOps.Tree.FindLowerBound((ulong)key << 32).Bound;
+                if (node != null && !node->_Isnil && (uint)(node->_Myval.Item1 >> 32) == key)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
 
         public void Destroy(SharedGroupLayoutInstance* instance)
-            => _destroy(&instance, 0);
+        {
+            uint key = ((ILayoutInstance*)instance)->Id.InstanceKey;
+            _destroy(&instance, 0);
+
+            if (_liveKeys.Remove(key))
+            {
+                ++SlotReleaseRevision;
+            }
+        }
     }
 
     [StructLayout(LayoutKind.Auto)]
@@ -127,11 +212,6 @@ internal sealed unsafe class ObjectNativeBindings
             _logger,
             sigScanner,
             IntonerSignatures.NativeFurnitureDestroy);
-
-        if (createAddress == nint.Zero || destroyAddress == nint.Zero)
-        {
-            return default;
-        }
 
         return new FurnitureBinding(createAddress, destroyAddress);
     }

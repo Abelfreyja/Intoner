@@ -56,8 +56,8 @@ internal interface IPluginFileSystem
 
     /// <summary> writes bytes to a file with an atomic replace step </summary>
     /// <param name="path">the final file path</param>
-    /// <param name="contents">the bytes to write</param>
-    void WriteAllBytesAtomic(string path, ReadOnlyMemory<byte> contents);
+    /// <param name="chunks">the byte ranges in file order</param>
+    void WriteAllBytesAtomic(string path, IReadOnlyList<ReadOnlyMemory<byte>> chunks);
 
     /// <summary> writes text to a file with an atomic replace step </summary>
     /// <param name="path">the final file path</param>
@@ -101,28 +101,10 @@ internal sealed class PluginFileSystem : IPluginFileSystem
 
     public byte[] ReadBytes(string path, long offset, int length)
     {
-        byte[] buffer = new byte[length];
-        using FileStream stream = new(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            4096,
-            FileOptions.SequentialScan);
+        using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         stream.Position = offset;
-
-        int bytesRead = 0;
-        while (bytesRead < length)
-        {
-            int read = stream.Read(buffer, bytesRead, length - bytesRead);
-            if (read == 0)
-            {
-                throw new EndOfStreamException($"failed to read {length} bytes from {path} at offset {offset}");
-            }
-
-            bytesRead += read;
-        }
-
+        byte[] buffer = GC.AllocateUninitializedArray<byte>(length);
+        stream.ReadExactly(buffer);
         return buffer;
     }
 
@@ -146,32 +128,26 @@ internal sealed class PluginFileSystem : IPluginFileSystem
     public long GetFileLength(string path)
         => new FileInfo(path).Length;
 
-    public void WriteAllBytesAtomic(string path, ReadOnlyMemory<byte> contents)
+    public void WriteAllBytesAtomic(string path, IReadOnlyList<ReadOnlyMemory<byte>> chunks)
     {
-        EnsureParentDirectory(path);
-        string tempPath = $"{path}.tmp";
-
-        using (FileStream stream = new(
-                   tempPath,
-                   FileMode.Create,
-                   FileAccess.Write,
-                   FileShare.None,
-                   4096,
-                   FileOptions.SequentialScan))
+        WriteAtomic(path, chunks, static (stream, data) =>
         {
-            stream.Write(contents.Span);
-            stream.Flush(flushToDisk: true);
-        }
+            foreach (ReadOnlyMemory<byte> chunk in data)
+            {
+                stream.Write(chunk.Span);
+            }
 
-        File.Move(tempPath, path, overwrite: true);
+            stream.Flush(flushToDisk: true);
+        });
     }
 
     public void WriteAllTextAtomic(string path, string contents)
     {
-        EnsureParentDirectory(path);
-        string tempPath = $"{path}.tmp";
-        File.WriteAllText(tempPath, contents);
-        File.Move(tempPath, path, overwrite: true);
+        WriteAtomic(path, contents, static (stream, text) =>
+        {
+            using StreamWriter writer = new(stream, leaveOpen: true);
+            writer.Write(text);
+        });
     }
 
     public void DeleteFile(string path)
@@ -190,12 +166,39 @@ internal sealed class PluginFileSystem : IPluginFileSystem
         }
     }
 
-    private static void EnsureParentDirectory(string path)
+    private static void WriteAtomic<T>(string path, T contents, Action<FileStream, T> write)
     {
-        string? directoryPath = Path.GetDirectoryName(path);
-        if (!string.IsNullOrWhiteSpace(directoryPath))
+        string fullPath = Path.GetFullPath(path);
+        string directoryPath = Path.GetDirectoryName(fullPath) ?? fullPath;
+        Directory.CreateDirectory(directoryPath);
+        string tempPath = Path.Combine(directoryPath, $"{Guid.NewGuid():N}.tmp");
+        FileStream stream = new(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.SequentialScan);
+
+        try
         {
-            Directory.CreateDirectory(directoryPath);
+            write(stream, contents);
+            stream.Dispose();
+            File.Move(tempPath, fullPath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                try
+                {
+                    stream.Dispose();
+                }
+                finally
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // preserve the write or replacement failure if cleanup also fails
+            }
+
+            throw;
         }
     }
 }

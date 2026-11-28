@@ -12,6 +12,58 @@ internal enum PrefabPlacementContainer
 
 internal sealed partial class SceneEditorCommands
 {
+    internal bool TryGetPrefabSaveContext(int objectCount, out SceneCreationContext context)
+    {
+        context = _sceneView.GetCurrentLocationContext();
+        return objectCount > 0 && context.IsAssigned;
+    }
+
+    internal bool TrySavePlacedGroupToLibrary(Guid groupId, string name, SceneCreationContext expectedContext)
+    {
+        SceneCreationContext context = _sceneView.GetCurrentLocationContext();
+        SceneGroupSnapshot? group = _sceneView.GetPlacedGroups().FirstOrDefault(snapshot => snapshot.Id == groupId);
+
+        if (!context.HasSameLocation(expectedContext) || group is null)
+        {
+            return false;
+        }
+
+        ObjectSnapshot[] members = _sceneView.GetPlacedObjectSnapshots().Where(snapshot => snapshot.GroupId == groupId).ToArray();
+        return members.Length > 0 && _objectLibrary.TryCreatePrefab(name, string.Empty, context, members, parentFolderId: null, out _);
+    }
+
+    internal bool TrySavePlacedFolderToLibrary(Guid? layoutId, string folderPath, string name, SceneCreationContext expectedContext)
+    {
+        SceneCreationContext context = _sceneView.GetCurrentLocationContext();
+
+        if (!context.HasSameLocation(expectedContext))
+        {
+            return false;
+        }
+
+        string normalizedFolderPath = ObjectFolderUtility.SanitizeFolderPath(folderPath);
+        IReadOnlyList<ObjectSnapshot> snapshots = _sceneView.GetPlacedObjectSnapshots()
+            .Where(snapshot => snapshot.LayoutId == layoutId && ObjectFolderUtility.IsSameOrDescendant(snapshot.FolderPath, normalizedFolderPath))
+            .ToArray();
+
+        if (snapshots.Count == 0)
+        {
+            return false;
+        }
+
+        ObjectFolderSceneState folderState = _objectFolderService.CaptureSceneState();
+        IReadOnlyList<ObjectFolderSnapshot> folders = ObjectFolderSceneStateUtility.GetFolders(folderState, layoutId);
+        string color = folders.FirstOrDefault(folder => string.Equals(
+            folder.Path, normalizedFolderPath, StringComparison.OrdinalIgnoreCase))?.Color ?? string.Empty;
+        return _objectLibrary.TryCreatePrefab(
+            name,
+            color,
+            context,
+            snapshots,
+            parentFolderId: null,
+            out _);
+    }
+
     internal bool TryPlacePrefab(string name, IReadOnlyList<ObjectSnapshot> objects,
         PrefabPlacementContainer container, string folderColor = "")
     {

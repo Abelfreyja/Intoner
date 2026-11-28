@@ -71,7 +71,7 @@ namespace Intoner.Objects.Runtime
                 return;
             }
 
-            _isTransitioning = _location.IsTransitioning;
+            _isTransitioning = _location.RefreshTransition();
             _started = true;
             _framework.Update += HandleFrameworkUpdate;
             _clientState.Logout += HandleLogout;

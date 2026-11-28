@@ -4,9 +4,11 @@ using FFXIVClientStructs.FFXIV.Client.System.Resource;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using InteropGenerator.Runtime;
 using Intoner.Objects.Resources;
+using Intoner.Scene;
 using Intoner.Services.Interop;
 using Intoner.Utils;
 using Microsoft.Extensions.Logging;
+using Penumbra.Api.Enums;
 using System.Collections.Concurrent;
 using SceneVfxObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.VfxObject;
 
@@ -19,13 +21,14 @@ internal enum ObjectAssetObservationKind
     ActorVfxCreate,
 }
 
-internal readonly record struct ObjectAssetObservation(ObjectAssetObservationKind Kind, string Path);
+internal readonly record struct ObjectAssetObservation(ObjectAssetObservationKind Kind, string Path, uint TerritoryId = 0);
 
 internal sealed unsafe class ObjectAssetObserver : IDisposable
 {
     private delegate nint ActorVfxCreateDelegate(byte* path, nint a2, nint a3, float a4, byte a5, ushort a6, byte a7);
 
     private readonly ILogger<ObjectAssetObserver> _logger;
+    private readonly ISceneLocationService _locations;
     private readonly ConcurrentQueue<ObjectAssetObservation> _queue = [];
     private readonly Action<IReadOnlyList<ObjectAssetObservation>> _observeBatch;
 
@@ -37,16 +40,20 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
     private readonly Hook<ActorVfxCreateDelegate>? _actorVfxCreateHook;
 
     private readonly DisposalState _disposeState = new();
-    private int _drainScheduled;
+    private readonly Lock _drainLock = new();
+    private Task? _drainTask;
+    private volatile bool _dispatchEnabled;
 
     public ObjectAssetObserver(
         ILogger<ObjectAssetObserver> logger,
         IGameInteropProvider gameInteropProvider,
         ISigScanner sigScanner,
+        ISceneLocationService locations,
         Action<IReadOnlyList<ObjectAssetObservation>> observeBatch)
     {
         _logger = logger;
         _observeBatch = observeBatch;
+        _locations = locations;
 
         _hooks = new InteropHookCollection(logger);
         try
@@ -72,7 +79,17 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
                 sigScanner,
                 IntonerSignatures.AssetActorVfxCreate,
                 ActorVfxCreateDetour));
-            _hooks.Enable();
+            if (!_hooks.Enable())
+            {
+                throw new InvalidOperationException("asset observer hooks could not be enabled");
+            }
+
+            _dispatchEnabled = true;
+
+            if (!_queue.IsEmpty)
+            {
+                ScheduleDrain();
+            }
         }
         catch
         {
@@ -88,34 +105,57 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
             return;
         }
 
-        _hooks.Dispose();
+        _dispatchEnabled = false;
+        try
+        {
+            _hooks.Dispose();
+        }
+        finally
+        {
+            Task? drainTask;
+            lock (_drainLock)
+            {
+                drainTask = _drainTask;
+            }
+
+            try
+            {
+                drainTask?.GetAwaiter().GetResult();
+            }
+            finally
+            {
+                _queue.Clear();
+            }
+        }
     }
 
     private ResourceHandle* GetResourceSyncDetour(ResourceManager* resourceManager, ResourceHandleType* handleType, uint* type, uint* hash, byte* pathPointer, ObjectGetResourceParameters* getResourceParameters, byte* file, uint line)
     {
         using InteropHookCollection.CallbackScope callback = _hooks.EnterCallback();
-        if (!callback.IsActive || IsDisposing)
+        if (!callback.IsActive || IsDisposing || !CanCaptureResource(type))
         {
             return _getResourceSyncHook!.OriginalDisposeSafe(resourceManager, handleType, type, hash, pathPointer, getResourceParameters, file, line);
         }
 
+        uint observedTerritoryId = _locations.ObservedTerritoryId;
         var path = ReadNativePath(pathPointer);
         var result = _getResourceSyncHook!.OriginalDisposeSafe(resourceManager, handleType, type, hash, pathPointer, getResourceParameters, file, line);
-        Enqueue(ObjectAssetObservationKind.ResourceLoad, path);
+        Observe((nint)result, ObjectAssetObservationKind.ResourceLoad, path, observedTerritoryId);
         return result;
     }
 
     private ResourceHandle* GetResourceAsyncDetour(ResourceManager* resourceManager, ResourceHandleType* handleType, uint* type, uint* hash, byte* pathPointer, ObjectGetResourceParameters* getResourceParameters, byte hasHandleLock, byte* file, uint line)
     {
         using InteropHookCollection.CallbackScope callback = _hooks.EnterCallback();
-        if (!callback.IsActive || IsDisposing)
+        if (!callback.IsActive || IsDisposing || !CanCaptureResource(type))
         {
             return _getResourceAsyncHook!.OriginalDisposeSafe(resourceManager, handleType, type, hash, pathPointer, getResourceParameters, hasHandleLock, file, line);
         }
 
+        uint observedTerritoryId = _locations.ObservedTerritoryId;
         var path = ReadNativePath(pathPointer);
         var result = _getResourceAsyncHook!.OriginalDisposeSafe(resourceManager, handleType, type, hash, pathPointer, getResourceParameters, hasHandleLock, file, line);
-        Enqueue(ObjectAssetObservationKind.ResourceLoad, path);
+        Observe((nint)result, ObjectAssetObservationKind.ResourceLoad, path, observedTerritoryId);
         return result;
     }
 
@@ -129,7 +169,7 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
 
         var normalizedPath = ReadNativePath(path);
         var result = _staticVfxCreateHook!.OriginalDisposeSafe(path, pool);
-        ObserveCreatedVfx((nint)result, normalizedPath, ObjectAssetObservationKind.StaticVfxCreate);
+        Observe((nint)result, ObjectAssetObservationKind.StaticVfxCreate, normalizedPath);
         return result;
     }
 
@@ -143,72 +183,92 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
 
         var normalizedPath = ReadNativePath(path);
         var result = _actorVfxCreateHook!.OriginalDisposeSafe(path, a2, a3, a4, a5, a6, a7);
-        ObserveCreatedVfx(result, normalizedPath, ObjectAssetObservationKind.ActorVfxCreate);
+        Observe(result, ObjectAssetObservationKind.ActorVfxCreate, normalizedPath);
         return result;
     }
 
-    private void ObserveCreatedVfx(nint vfx, string path, ObjectAssetObservationKind kind)
-    {
-        if (vfx == nint.Zero)
-        {
-            return;
-        }
+    private static bool CanCaptureResource(uint* type)
+        => type == null || (ResourceType)(*type) is ResourceType.Unknown or ResourceType.Mdl or ResourceType.Sgb
+            or ResourceType.Avfx or ResourceType.Tmb;
 
-        Enqueue(kind, path);
-    }
-
-    private void Enqueue(ObjectAssetObservationKind kind, string rawPath)
+    private void Observe(nint handle, ObjectAssetObservationKind kind, string rawPath, uint observedTerritoryId = 0)
     {
-        if (IsDisposing)
+        if (handle == 0 || IsDisposing)
         {
             return;
         }
 
         string path = NormalizeObservedPath(rawPath);
-        if (string.IsNullOrWhiteSpace(path)
-         || (kind == ObjectAssetObservationKind.ResourceLoad
-          && !ObjectAssetPathRules.IsRelevantRuntimeCapturePath(path)))
+        if (string.IsNullOrWhiteSpace(path))
         {
             return;
         }
 
-        _queue.Enqueue(new ObjectAssetObservation(kind, path));
+        uint territoryId = 0;
+        if (kind == ObjectAssetObservationKind.ResourceLoad)
+        {
+            AssetPathKind pathKind = ObjectAssetPathRules.ClassifyKnownAssetPath(path);
+            if (!ObjectAssetPathRules.IsRuntimeCaptureKind(pathKind))
+            {
+                return;
+            }
+
+            if (pathKind is AssetPathKind.Model or AssetPathKind.SharedGroup)
+            {
+                territoryId = observedTerritoryId;
+            }
+        }
+
+        _queue.Enqueue(new ObjectAssetObservation(kind, path, territoryId));
         ScheduleDrain();
     }
 
     private void ScheduleDrain()
     {
-        if (Interlocked.CompareExchange(ref _drainScheduled, 1, 0) != 0)
+        if (!_dispatchEnabled || Volatile.Read(ref _drainTask) is { IsCompleted: false })
         {
             return;
         }
 
-        _ = Task.Run(DrainQueue);
+        lock (_drainLock)
+        {
+            if (IsDisposing || _drainTask is { IsCompleted: false })
+            {
+                return;
+            }
+
+            _drainTask = Task.Run(DrainQueue);
+        }
     }
 
     private void DrainQueue()
     {
         try
         {
-            while (!IsDisposing)
+            while (!IsDisposing && _queue.TryDequeue(out var observation))
             {
                 var batch = new List<ObjectAssetObservation>();
                 var seenObservations = new HashSet<ObjectAssetObservation>(ObjectAssetObservationComparer.Instance);
-                while (_queue.TryDequeue(out var observation))
+                do
                 {
+                    if (IsDisposing)
+                    {
+                        return;
+                    }
+
                     if (seenObservations.Add(observation))
                     {
                         batch.Add(observation);
                     }
                 }
-
-                if (batch.Count == 0)
-                {
-                    break;
-                }
+                while (_queue.TryDequeue(out observation));
 
                 _observeBatch(batch);
             }
+        }
+        catch (OperationCanceledException ex) when (ex.CancellationToken.IsCancellationRequested)
+        {
+            // canceled during disposal
         }
         catch (Exception ex)
         {
@@ -216,10 +276,14 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
         }
         finally
         {
-            Interlocked.Exchange(ref _drainScheduled, 0);
-            if (!_queue.IsEmpty && !IsDisposing)
+            lock (_drainLock)
             {
-                ScheduleDrain();
+                _drainTask = null;
+
+                if (!_queue.IsEmpty && !IsDisposing)
+                {
+                    _drainTask = Task.Run(DrainQueue);
+                }
             }
         }
     }
@@ -241,12 +305,12 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
         public static ObjectAssetObservationComparer Instance { get; } = new();
 
         public bool Equals(ObjectAssetObservation left, ObjectAssetObservation right)
-            => left.Kind == right.Kind
+            => left.Kind == right.Kind && left.TerritoryId == right.TerritoryId
             && string.Equals(left.Path, right.Path, StringComparison.OrdinalIgnoreCase);
 
         public int GetHashCode(ObjectAssetObservation observation)
             => HashCode.Combine(
-                observation.Kind,
+                observation.Kind, observation.TerritoryId,
                 StringComparer.OrdinalIgnoreCase.GetHashCode(observation.Path));
     }
 }

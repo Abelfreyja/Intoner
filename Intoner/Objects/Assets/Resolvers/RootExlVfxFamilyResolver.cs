@@ -4,20 +4,13 @@ using Microsoft.Extensions.Logging;
 
 namespace Intoner.Objects.Assets;
 
-internal sealed class RootExlVfxFamilyResolver
+internal sealed class RootExlVfxFamilyResolver(ILogger<RootExlVfxFamilyResolver> logger, IObjectAssetGameData gameData, RootExlResolver rootExl)
 {
     private const uint VfxDatasetId = 0x76;
     private const uint OmenDatasetId = 0xEE;
     private const uint ChannelingDatasetId = 0x10A;
     private const uint LockonDatasetId = 0x126;
     private const uint EventVfxDatasetId = 0x23D;
-
-    private const string CommonVfxPrefix = "vfx/common/eff";
-    private const string OmenVfxPrefix = "vfx/omen/eff";
-    private const string ChannelingVfxPrefix = "vfx/channeling/eff";
-    private const string LockonVfxPrefix = "vfx/lockon/eff";
-    private const string CutEventVfxPrefix = "vfx/cut/general/eff";
-    private const string GroupPoseVfxPrefix = "vfx/grouppose/eff";
 
     private enum EventVfxPathType : byte
     {
@@ -26,309 +19,112 @@ internal sealed class RootExlVfxFamilyResolver
         GroupPose = 2,
     }
 
-    private readonly ILogger<RootExlVfxFamilyResolver> _logger;
-    private readonly IObjectAssetGameData _gameData;
-
-    public RootExlVfxFamilyResolver(ILogger<RootExlVfxFamilyResolver> logger, IObjectAssetGameData gameData)
-    {
-        _logger = logger;
-        _gameData = gameData;
-    }
-
-    public ResolvedVfxDiscoverySnapshot Resolve(
-        RootExlDatasetIndex rootExlDatasetIndex,
-        SqpackIndexSnapshot sqpackIndexSnapshot,
+    public bool Collect(
+        ResolvedVfxPaths resolvedPaths,
         CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        Dictionary<string, ResolvedVfxPathAccumulator> resolvedPaths = new(StringComparer.OrdinalIgnoreCase);
-
-        bool isComplete = ResolveCommon(rootExlDatasetIndex, sqpackIndexSnapshot, resolvedPaths, cancellationToken);
-        isComplete &= ResolveOmen(rootExlDatasetIndex, sqpackIndexSnapshot, resolvedPaths, cancellationToken);
-        isComplete &= ResolveChanneling(rootExlDatasetIndex, sqpackIndexSnapshot, resolvedPaths, cancellationToken);
-        isComplete &= ResolveLockon(rootExlDatasetIndex, sqpackIndexSnapshot, resolvedPaths, cancellationToken);
-        isComplete &= ResolveEvent(rootExlDatasetIndex, sqpackIndexSnapshot, resolvedPaths, cancellationToken);
-
-        cancellationToken.ThrowIfCancellationRequested();
-        IReadOnlyList<ResolvedVfxPath> snapshot = ResolvedVfxPathAccumulator.BuildSnapshot(resolvedPaths.Values);
-
-        _logger.LogInformation("resolved {VfxCount} static vfx paths from root.exl-backed family resolvers", snapshot.Count);
-        return new ResolvedVfxDiscoverySnapshot(snapshot, isComplete);
-    }
-
-    private bool TryRequireDataset(RootExlDatasetIndex rootExlDatasetIndex, string datasetName, uint expectedDatasetId)
-    {
-        if (!rootExlDatasetIndex.TryGetDatasetId(datasetName, out uint actualDatasetId))
+        IReadOnlyDictionary<string, uint>? datasetIds = rootExl.Load(cancellationToken);
+        AssetSheetReader sheets = new(cancellationToken);
+        bool datasetsComplete = datasetIds is not null;
+        ReadSheet<VFX>("VFX", VfxDatasetId, row =>
         {
-            _logger.LogWarning("root.exl is missing dataset {DatasetName}", datasetName);
-            return false;
-        }
-
-        if (actualDatasetId != expectedDatasetId)
-        {
-            _logger.LogWarning(
-                "root.exl dataset id changed for {DatasetName}: expected 0x{ExpectedId:x}, got 0x{ActualId:x}; continuing with live root.exl data",
-                datasetName,
-                expectedDatasetId,
-                actualDatasetId);
-        }
-
-        return true;
-    }
-
-    private bool ResolveCommon(
-        RootExlDatasetIndex rootExlDatasetIndex,
-        SqpackIndexSnapshot sqpackIndexSnapshot,
-        IDictionary<string, ResolvedVfxPathAccumulator> resolvedPaths,
-        CancellationToken cancellationToken)
-    {
-        if (!TryRequireDataset(rootExlDatasetIndex, "VFX", VfxDatasetId))
-        {
-            return false;
-        }
-
-        ExcelSheet<VFX>? sheet = _gameData.GetExcelSheet<VFX>();
-        if (sheet is null)
-        {
-            return false;
-        }
-
-        foreach (VFX row in sheet)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
             string token = row.Location.ExtractText();
-            TryAddTokenResolvedPath(
-                sqpackIndexSnapshot,
-                resolvedPaths,
-                CommonVfxPrefix,
-                token,
-                KnownVfxFamily.Common,
-                RuntimeVfxEvidence.Common,
-                ["common effect", "VFX", token]);
+            AddPath(GameDataAssetPathUtility.CommonEffectFolder, token, KnownVfxFamily.Common, RuntimeVfxEvidence.Common, ["VFX", token]);
+        });
+        bool discoverOmens = HasDataset("Omen", OmenDatasetId);
+        if (discoverOmens || resolvedPaths.SourceNames.HasOmenActions)
+        {
+            sheets.Visit(gameData.GetExcelSheet<Omen>(), row =>
+            {
+                AddOmen(row.RowId, row.Path.ExtractText(), ally: false);
+                AddOmen(row.RowId, row.PathAlly.ExtractText(), ally: true);
+            });
         }
 
-        return true;
-    }
-
-    private bool ResolveOmen(
-        RootExlDatasetIndex rootExlDatasetIndex,
-        SqpackIndexSnapshot sqpackIndexSnapshot,
-        IDictionary<string, ResolvedVfxPathAccumulator> resolvedPaths,
-        CancellationToken cancellationToken)
-    {
-        if (!TryRequireDataset(rootExlDatasetIndex, "Omen", OmenDatasetId))
+        ReadSheet<Channeling>("Channeling", ChannelingDatasetId, row =>
         {
-            return false;
-        }
-
-        ExcelSheet<Omen>? sheet = _gameData.GetExcelSheet<Omen>();
-        if (sheet is null)
-        {
-            return false;
-        }
-
-        foreach (Omen row in sheet)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            string token = row.Path.ExtractText();
-            TryAddTokenResolvedPath(
-                sqpackIndexSnapshot,
-                resolvedPaths,
-                OmenVfxPrefix,
-                token,
-                KnownVfxFamily.Omen,
-                RuntimeVfxEvidence.Omen,
-                ["omen", "Omen", token]);
-
-            string allyToken = row.PathAlly.ExtractText();
-            TryAddTokenResolvedPath(
-                sqpackIndexSnapshot,
-                resolvedPaths,
-                OmenVfxPrefix,
-                allyToken,
-                KnownVfxFamily.Omen,
-                RuntimeVfxEvidence.Omen,
-                ["omen", "Omen", "ally", allyToken]);
-        }
-
-        return true;
-    }
-
-    private bool ResolveChanneling(
-        RootExlDatasetIndex rootExlDatasetIndex,
-        SqpackIndexSnapshot sqpackIndexSnapshot,
-        IDictionary<string, ResolvedVfxPathAccumulator> resolvedPaths,
-        CancellationToken cancellationToken)
-    {
-        if (!TryRequireDataset(rootExlDatasetIndex, "Channeling", ChannelingDatasetId))
-        {
-            return false;
-        }
-
-        ExcelSheet<Channeling>? sheet = _gameData.GetExcelSheet<Channeling>();
-        if (sheet is null)
-        {
-            return false;
-        }
-
-        foreach (Channeling row in sheet)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
             string token = row.File.ExtractText();
-            TryAddTokenResolvedPath(
-                sqpackIndexSnapshot,
-                resolvedPaths,
-                ChannelingVfxPrefix,
-                token,
-                KnownVfxFamily.Channeling,
-                RuntimeVfxEvidence.Channeling,
-                ["channeling", "Channeling", token]);
-        }
-
-        return true;
-    }
-
-    private bool ResolveLockon(
-        RootExlDatasetIndex rootExlDatasetIndex,
-        SqpackIndexSnapshot sqpackIndexSnapshot,
-        IDictionary<string, ResolvedVfxPathAccumulator> resolvedPaths,
-        CancellationToken cancellationToken)
-    {
-        if (!TryRequireDataset(rootExlDatasetIndex, "Lockon", LockonDatasetId))
+            AddPath(GameDataAssetPathUtility.ChannelingEffectFolder, token, KnownVfxFamily.Channeling, RuntimeVfxEvidence.Channeling, ["channeling", "Channeling", token]);
+        });
+        ReadSheet<Lockon>("Lockon", LockonDatasetId, row =>
         {
-            return false;
-        }
-
-        ExcelSheet<Lockon>? sheet = _gameData.GetExcelSheet<Lockon>();
-        if (sheet is null)
-        {
-            return false;
-        }
-
-        foreach (Lockon row in sheet)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
             string token = row.IconName.ExtractText();
-            TryAddTokenResolvedPath(
-                sqpackIndexSnapshot,
-                resolvedPaths,
-                LockonVfxPrefix,
-                token,
-                KnownVfxFamily.Lockon,
-                RuntimeVfxEvidence.Lockon,
-                ["lockon", "Lockon", token]);
-        }
-
-        return true;
-    }
-
-    private bool ResolveEvent(
-        RootExlDatasetIndex rootExlDatasetIndex,
-        SqpackIndexSnapshot sqpackIndexSnapshot,
-        IDictionary<string, ResolvedVfxPathAccumulator> resolvedPaths,
-        CancellationToken cancellationToken)
-    {
-        if (!TryRequireDataset(rootExlDatasetIndex, "EventVfx", EventVfxDatasetId))
+            AddPath(GameDataAssetPathUtility.LockonEffectFolder, token, KnownVfxFamily.Lockon, RuntimeVfxEvidence.Lockon, ["lockon", "Lockon", token]);
+        });
+        ReadSheet<EventVfx>("EventVfx", EventVfxDatasetId, row =>
         {
-            return false;
-        }
-
-        ExcelSheet<EventVfx>? sheet = _gameData.GetExcelSheet<EventVfx>();
-        if (sheet is null)
-        {
-            return false;
-        }
-
-        foreach (EventVfx row in sheet)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
             string token = row.Unknown1.ExtractText();
             string label = row.Unknown0.ExtractText();
-            EventVfxPathType eventType = (EventVfxPathType)row.Unknown2;
-            if (!TryResolveEventPathPrefix(eventType, out string pathPrefix))
+            switch ((EventVfxPathType)row.Unknown2)
             {
-                continue;
+                case EventVfxPathType.Cut:
+                    AddPath(GameDataAssetPathUtility.CutEventEffectFolder, token, KnownVfxFamily.Event, RuntimeVfxEvidence.Event,
+                        ["event vfx", "EventVfx", token, label, "cut"]);
+                    break;
+                case EventVfxPathType.GroupPose:
+                    AddPath(GameDataAssetPathUtility.GroupPoseEffectFolder, token, KnownVfxFamily.Event | KnownVfxFamily.GroupPose, RuntimeVfxEvidence.Event,
+                        ["event vfx", "EventVfx", token, label, "grouppose"]);
+                    break;
+            }
+        });
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return datasetsComplete && sheets.IsComplete;
+
+        void ReadSheet<T>(string name, uint datasetId, System.Action<T> collect)
+            where T : struct, IExcelRow<T>
+        {
+            if (HasDataset(name, datasetId))
+            {
+                sheets.Visit(gameData.GetExcelSheet<T>(), collect);
+            }
+        }
+
+        bool HasDataset(string name, uint datasetId)
+        {
+            if (datasetIds is null)
+            {
+                return false;
             }
 
-            TryAddTokenResolvedPath(
-                sqpackIndexSnapshot,
-                resolvedPaths,
-                pathPrefix,
-                token,
-                ResolveEventFamily(eventType),
-                RuntimeVfxEvidence.Event,
-                BuildEventSearchTerms(label, token, eventType));
+            if (!datasetIds.TryGetValue(name, out uint actualId))
+            {
+                logger.LogWarning("root.exl is missing dataset {DatasetName}", name);
+                datasetsComplete = false;
+                return false;
+            }
+
+            if (actualId != datasetId)
+            {
+                logger.LogWarning(
+                    "root.exl dataset id changed for {DatasetName}: expected 0x{ExpectedId:x}, got 0x{ActualId:x}; continuing with live root.exl data",
+                    name, datasetId, actualId);
+            }
+
+            return true;
         }
 
-        return true;
+        void AddOmen(uint id, string token, bool ally)
+        {
+            if (GameDataAssetPathUtility.TryBuildVfxFamilyPath(GameDataAssetPathUtility.OmenEffectFolder, token, out string path))
+            {
+                resolvedPaths.SourceNames.RecordOmen(id, path);
+                if (discoverOmens)
+                {
+                    Merge(path, KnownVfxFamily.Omen, RuntimeVfxEvidence.Omen, ally ? ["omen", "Omen", "ally", token] : ["omen", "Omen", token]);
+                }
+            }
+        }
+
+        void AddPath(string prefix, string token, KnownVfxFamily family, RuntimeVfxEvidence evidence, string[] terms)
+        {
+            if (GameDataAssetPathUtility.TryBuildVfxFamilyPath(prefix, token, out string path))
+            {
+                Merge(path, family, evidence, terms);
+            }
+        }
+
+        void Merge(string path, KnownVfxFamily family, RuntimeVfxEvidence evidence, string[] terms)
+            => resolvedPaths.TryMerge(path, AssetPathSource.RootExl, AssetPathContract.DeterministicBuilder, terms, family, evidence);
     }
-
-    private void TryAddTokenResolvedPath(
-        SqpackIndexSnapshot sqpackIndexSnapshot,
-        IDictionary<string, ResolvedVfxPathAccumulator> resolvedPaths,
-        string pathPrefix,
-        string token,
-        KnownVfxFamily family,
-        RuntimeVfxEvidence evidence,
-        IEnumerable<string> searchTerms)
-    {
-        if (!GameDataAssetPathUtility.TryBuildVfxFamilyPath(pathPrefix, token, out string path))
-        {
-            return;
-        }
-
-        _ = VfxResolvedPathUtility.TryMergeResolvedPath(
-            resolvedPaths,
-            _gameData,
-            path,
-            sqpackIndexSnapshot,
-            family,
-            evidence,
-            AssetPathSource.RootExl,
-            AssetPathContract.DeterministicBuilder,
-            searchTerms);
-    }
-
-    private static IReadOnlyList<string> BuildEventSearchTerms(string label, string token, EventVfxPathType eventType)
-    {
-        List<string> searchTerms =
-        [
-            "event vfx",
-            "EventVfx",
-            token,
-        ];
-
-        if (!string.IsNullOrWhiteSpace(label))
-        {
-            searchTerms.Add(label);
-        }
-
-        if (eventType == EventVfxPathType.Cut)
-        {
-            searchTerms.Add("cut");
-        }
-        else if (eventType == EventVfxPathType.GroupPose)
-        {
-            searchTerms.Add("grouppose");
-        }
-
-        return searchTerms;
-    }
-
-    private static bool TryResolveEventPathPrefix(EventVfxPathType eventType, out string pathPrefix)
-    {
-        pathPrefix = eventType switch
-        {
-            EventVfxPathType.Cut       => CutEventVfxPrefix,
-            EventVfxPathType.GroupPose => GroupPoseVfxPrefix,
-            _                          => string.Empty,
-        };
-
-        return !string.IsNullOrWhiteSpace(pathPrefix);
-    }
-
-    private static KnownVfxFamily ResolveEventFamily(EventVfxPathType eventType)
-        => eventType == EventVfxPathType.GroupPose
-            ? KnownVfxFamily.Event | KnownVfxFamily.GroupPose
-            : KnownVfxFamily.Event;
 }

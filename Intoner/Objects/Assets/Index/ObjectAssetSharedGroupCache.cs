@@ -2,12 +2,40 @@ using Intoner.Objects.Resources;
 
 namespace Intoner.Objects.Assets;
 
-internal sealed class ObjectAssetSharedGroupCache(IObjectAssetGameData gameData)
+/// <summary> resolves shared group assets and reuses completed reads </summary>
+internal interface IObjectAssetSharedGroupCache
 {
-    private readonly IObjectAssetGameData _gameData = gameData;
+    /// <summary> reads the group on demand, returning null for an invalid path </summary>
+    SharedGroupAssetInfo? GetOrAnalyze(string sharedGroupPath, CancellationToken cancellationToken = default);
+}
 
-    public SharedGroupAssetInfo? GetOrAnalyzeThreadSafe(Dictionary<string, SharedGroupAssetInfo> sharedGroups, Lock stateLock, string sharedGroupPath)
+internal sealed class ObjectAssetSharedGroupCache : IObjectAssetSharedGroupCache
+{
+    private readonly SharedGroupAssetResolver _resolver;
+    private readonly Dictionary<string, SharedGroupAssetInfo> _sharedGroups = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock _lock = new();
+
+    public ObjectAssetSharedGroupCache(IObjectAssetFiles gameData)
+        : this(new SharedGroupAssetResolver(gameData))
+    { }
+
+    private ObjectAssetSharedGroupCache(SharedGroupAssetResolver resolver)
+        => _resolver = resolver;
+
+    public static ObjectAssetSharedGroupCache ForDiscovery(IObjectAssetFiles gameData, LayoutDiscoveryMode mode = LayoutDiscoveryMode.ModelsAndVfx)
+        => new(new SharedGroupAssetResolver(gameData, mode));
+
+    public IReadOnlySet<string> GetLoadedPaths()
     {
+        lock (_lock)
+        {
+            return _resolver.LoadedPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    public SharedGroupAssetInfo? GetOrAnalyze(string sharedGroupPath, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         string path = ObjectResolvedPath.FromGamePath(sharedGroupPath).Path;
 
         if (!ObjectAssetPathRules.IsCatalogSharedGroupPath(path))
@@ -15,54 +43,24 @@ internal sealed class ObjectAssetSharedGroupCache(IObjectAssetGameData gameData)
             return null;
         }
 
-        lock (stateLock)
+        lock (_lock)
         {
-            if (sharedGroups.TryGetValue(path, out SharedGroupAssetInfo? cached))
-            {
-                return cached;
-            }
-        }
+            cancellationToken.ThrowIfCancellationRequested();
 
-        SharedGroupAssetInfo analyzed = SharedGroupAssetResolver.AnalyzeSharedGroup(_gameData, path);
-        lock (stateLock)
-        {
-            if (sharedGroups.TryGetValue(path, out SharedGroupAssetInfo? cached))
+            if (_sharedGroups.TryGetValue(path, out SharedGroupAssetInfo? cached))
             {
                 return cached;
             }
+
+            SharedGroupAssetInfo analyzed = _resolver.AnalyzeNormalizedSharedGroup(path, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
 
             if (analyzed.IsComplete)
             {
-                sharedGroups[path] = analyzed;
+                _sharedGroups.Add(path, analyzed);
             }
 
             return analyzed;
         }
-    }
-
-    public SharedGroupAssetInfo? GetOrAnalyze(Dictionary<string, SharedGroupAssetInfo> sharedGroups, string sharedGroupPath, CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        string path = ObjectResolvedPath.FromGamePath(sharedGroupPath).Path;
-
-        if (!ObjectAssetPathRules.IsCatalogSharedGroupPath(path))
-        {
-            return null;
-        }
-
-        if (sharedGroups.TryGetValue(path, out SharedGroupAssetInfo? cached))
-        {
-            return cached;
-        }
-
-        SharedGroupAssetInfo analyzed = SharedGroupAssetResolver.AnalyzeSharedGroup(_gameData, path, cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (analyzed.IsComplete)
-        {
-            sharedGroups[path] = analyzed;
-        }
-
-        return analyzed;
     }
 }

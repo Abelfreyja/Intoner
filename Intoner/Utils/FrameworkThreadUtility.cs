@@ -21,18 +21,10 @@ internal static class FrameworkThreadUtility
 
     public static void Run(IFramework framework, Action action)
     {
-        if (FrameworkUnloadUtility.IsGameFrameworkDestroying())
+        if (!TryRun(framework, action))
         {
             throw new InvalidOperationException("cannot run framework work while the game framework is destroying");
         }
-
-        if (framework.IsInFrameworkUpdateThread)
-        {
-            action();
-            return;
-        }
-
-        framework.RunOnFrameworkThread(action).GetAwaiter().GetResult();
     }
 
     public static bool TryRun(IFramework framework, Action action)
@@ -52,6 +44,22 @@ internal static class FrameworkThreadUtility
         return true;
     }
 
+    public static Task RunOnTickAsync(IFramework framework, Action action, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled(cancellationToken);
+        }
+
+        if (!framework.IsInFrameworkUpdateThread)
+        {
+            return framework.RunOnTick(action, cancellationToken: cancellationToken);
+        }
+
+        action();
+        return Task.CompletedTask;
+    }
+
     public static Task RunDuringShutdownAsync(IFramework framework, Action action)
     {
         if (framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsGameFrameworkDestroying())
@@ -64,13 +72,5 @@ internal static class FrameworkThreadUtility
     }
 
     public static void RunDuringShutdown(IFramework framework, Action action)
-    {
-        if (framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsGameFrameworkDestroying())
-        {
-            action();
-            return;
-        }
-
-        framework.RunOnFrameworkThread(action).GetAwaiter().GetResult();
-    }
+        => RunDuringShutdownAsync(framework, action).GetAwaiter().GetResult();
 }

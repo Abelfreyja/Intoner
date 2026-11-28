@@ -1,6 +1,7 @@
 using Dalamud.Game.Command;
 using Dalamud.Interface;
 using Intoner.Services.Interop;
+using Intoner.Utils;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -10,16 +11,20 @@ internal sealed class IntonerPluginHost : IAsyncDisposable
 {
     private readonly IntonerDalamudServices _dalamudServices;
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
+    private readonly Lock _sessionStateLock = new();
 
     private ServiceProvider? _provider;
     private IntonerSessionHost? _sessionHost;
+    private CancellationTokenSource? _sessionStartup;
+    private long _logoutGeneration;
+    private long _sessionHostGeneration;
     private CancellationTokenSource? _lifecycleCts;
     private CancellationToken _lifecycleToken;
     private bool _loaded;
     private bool _commandRegistered;
     private bool _uiEventsRegistered;
     private bool _clientEventsRegistered;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public IntonerPluginHost(IntonerDalamudServices dalamudServices)
     {
@@ -71,7 +76,7 @@ internal sealed class IntonerPluginHost : IAsyncDisposable
             _loaded = true;
 
             using CancellationTokenSource loadCts = CancellationTokenSource.CreateLinkedTokenSource(_lifecycleToken, cancellationToken);
-            await UpdateSessionHostAsync(loadCts.Token).ConfigureAwait(false);
+            await UpdateSessionHostAsync(0, loadCts.Token).ConfigureAwait(false);
         }
         catch
         {
@@ -82,12 +87,16 @@ internal sealed class IntonerPluginHost : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        lock (_sessionStateLock)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
         }
 
-        _disposed = true;
         using CancellationTokenSource? lifecycleCts = _lifecycleCts;
         if (lifecycleCts is not null)
         {
@@ -112,7 +121,7 @@ internal sealed class IntonerPluginHost : IAsyncDisposable
             _dalamudServices.CommandManager.RemoveHandler(IntonerCommand.Name);
         }
 
-        await _lifecycleLock.WaitAsync().ConfigureAwait(false);
+        await _lifecycleLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
             await DisposeServicesAsync(TakeSessionHost(), _provider).ConfigureAwait(false);
@@ -145,33 +154,88 @@ internal sealed class IntonerPluginHost : IAsyncDisposable
     private bool IsGameSessionActive
         => !_disposed && _dalamudServices.ClientState.IsLoggedIn;
 
-    private async Task UpdateSessionHostAsync(CancellationToken cancellationToken, bool resetSession = false)
+    private bool IsCurrentSession(long generation)
+        => generation == Volatile.Read(ref _logoutGeneration) && IsGameSessionActive;
+
+    private async Task UpdateSessionHostAsync(long generation, CancellationToken cancellationToken, bool startSession = true)
     {
         await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (resetSession || !IsGameSessionActive)
+            if (_sessionHost is not null && _sessionHostGeneration < generation)
             {
                 await DisposeServicesAsync(TakeSessionHost(), null).ConfigureAwait(false);
             }
 
-            if (!IsGameSessionActive || _sessionHost is not null)
+            if (!startSession || _sessionHost is not null)
             {
                 return;
             }
 
-            IntonerSessionHost host = await IntonerSessionHost.CreateAsync(_provider!).ConfigureAwait(false);
-            if (!IsGameSessionActive)
+            using CancellationTokenSource startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            lock (_sessionStateLock)
             {
-                await host.DisposeAsync().ConfigureAwait(false);
-                return;
+                if (!IsCurrentSession(generation))
+                {
+                    return;
+                }
+
+                _sessionStartup = startup;
             }
 
-            _sessionHost = host;
+            try
+            {
+                await StartSessionAsync(generation, startup.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (startup.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                // logout cancelled this session while the plugin stays loaded
+            }
+            finally
+            {
+                lock (_sessionStateLock)
+                {
+                    _sessionStartup = null;
+                }
+            }
         }
         finally
         {
             _lifecycleLock.Release();
+        }
+    }
+
+    private async Task StartSessionAsync(long generation, CancellationToken cancellationToken)
+    {
+        IntonerSessionHost host = await IntonerSessionHost.PrepareAsync(_provider!, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await FrameworkThreadUtility.RunOnTickAsync(_dalamudServices.Framework,
+                () => ActivateSession(host, generation, cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (!ReferenceEquals(_sessionHost, host))
+            {
+                await host.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private void ActivateSession(IntonerSessionHost host, long generation, CancellationToken cancellationToken)
+    {
+        lock (_sessionStateLock)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!IsCurrentSession(generation) || _dalamudServices.Framework.IsFrameworkUnloading)
+            {
+                return;
+            }
+
+            host.Session.Start();
+            _sessionHostGeneration = generation;
+            _sessionHost = host;
         }
     }
 
@@ -183,13 +247,24 @@ internal sealed class IntonerPluginHost : IAsyncDisposable
     }
 
     private void HandleClientLogin()
-        => RunLifecycleTask(() => UpdateSessionHostAsync(_lifecycleToken));
+    {
+        long generation = Volatile.Read(ref _logoutGeneration);
+        RunLifecycleTask(() => UpdateSessionHostAsync(generation, _lifecycleToken));
+    }
 
     private void HandleClientLogout(int type, int code)
     {
         _ = type;
         _ = code;
-        RunLifecycleTask(() => UpdateSessionHostAsync(CancellationToken.None, resetSession: true));
+
+        long generation;
+        lock (_sessionStateLock)
+        {
+            generation = Interlocked.Increment(ref _logoutGeneration);
+            _sessionStartup?.Cancel();
+        }
+
+        RunLifecycleTask(() => UpdateSessionHostAsync(generation, CancellationToken.None, startSession: false));
     }
 
     internal void RunLifecycleTask(Func<Task> taskFactory)
@@ -199,7 +274,7 @@ internal sealed class IntonerPluginHost : IAsyncDisposable
             return;
         }
 
-        _ = Task.Run(() => RunLifecycleTaskAsync(taskFactory));
+        _ = Task.Run(() => RunLifecycleTaskAsync(taskFactory), CancellationToken.None);
     }
 
     private async Task RunLifecycleTaskAsync(Func<Task> taskFactory)
@@ -246,15 +321,8 @@ internal sealed class IntonerPluginHost : IAsyncDisposable
 
         try
         {
-            if (_dalamudServices.Framework.IsInFrameworkUpdateThread)
-            {
-                ExecuteSessionCommand(command, session);
-            }
-            else
-            {
-                await _dalamudServices.Framework.RunOnTick(() => ExecuteSessionCommand(command, session),
-                    cancellationToken: _lifecycleToken).ConfigureAwait(false);
-            }
+            await FrameworkThreadUtility.RunOnTickAsync(_dalamudServices.Framework,
+                () => ExecuteSessionCommand(command, session), _lifecycleToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_lifecycleToken.IsCancellationRequested || _dalamudServices.Framework.IsFrameworkUnloading)
         {
@@ -282,7 +350,7 @@ internal sealed class IntonerPluginHost : IAsyncDisposable
 
         try
         {
-            if (!IsGameSessionActive || session is null || !ReferenceEquals(_sessionHost, session))
+            if (!IsCurrentSession(_sessionHostGeneration) || session is null || !ReferenceEquals(_sessionHost, session))
             {
                 _dalamudServices.ChatGui.PrintIntonerError("Intoner is not ready. Log in and wait for it to finish loading.");
                 return;

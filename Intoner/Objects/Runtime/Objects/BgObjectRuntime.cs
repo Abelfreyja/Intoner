@@ -17,7 +17,6 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
     private readonly BgCollisionInstance _collision;
     private readonly IObjectResourceLoader _resourceLoader;
     private readonly string _collectionId;
-    private readonly long? _primaryRevision;
     private BgColliderDefinition? _requestedColliderDefinition;
     private DeferredVisualState _deferredVisualState;
     private readonly ObjectResourceTracker _resourceTracker;
@@ -52,7 +51,7 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
         ObjectResolvedRootPath resource,
         IObjectResourceLoader resourceLoader,
         CameraCollisionService cameraCollision,
-        ObjectCollectionResolveData? collection)
+        long? collisionRevision)
         : base(framework, logger, snapshot)
     {
         _bgObject = bgObject;
@@ -61,11 +60,9 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
         _resourceCollectionId = resource.ResourceCollectionId;
         _resourceLoader = resourceLoader;
         _collectionId = snapshot.CollectionId;
-        _primaryRevision = GetPrimaryRevision(snapshot, collection);
         BgObjectModel model = (BgObjectModel)snapshot.Model;
         _requestedColliderDefinition = model.ColliderDefinition;
-        _collision = cameraCollision.CreateBg(GetAvailableColliderDefinition(snapshot, collection),
-            snapshot.Transform, snapshot.Visible, model.CameraCollision);
+        _collision = cameraCollision.CreateBg(model, collisionRevision.HasValue ? model.ColliderDefinition : null, snapshot.Transform, snapshot.Visible);
         _deferredVisualState = new DeferredVisualState();
     }
 
@@ -73,7 +70,6 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
     {
         LogModelLoadState();
         UpdateRegisteredRootHandle();
-        UpdateCollision(Snapshot);
     }
 
     protected override void FrameworkUpdateUnsafe()
@@ -114,6 +110,11 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
 
     protected override ObjectRuntimeUpdateResult ApplySnapshotUnsafe(ObjectSnapshot snapshot, ObjectSnapshot previousSnapshot)
     {
+        if (!TryUpdateCollision(snapshot))
+        {
+            return ObjectRuntimeUpdateResult.Rejected;
+        }
+
         var applyResult = _deferredVisualState.Apply<BgObjectModel>(
             snapshot,
             previousSnapshot,
@@ -127,20 +128,26 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
     protected override ObjectRuntimeUpdateResult RefreshResourcesUnsafe(ObjectSnapshot snapshot)
     {
         using ObjectResourceLoadScopeToken scope = _resourceLoader.EnterRootLoadScope(snapshot.CollectionId);
-        long? currentPrimary = GetPrimaryRevision(snapshot, scope.Collection);
+        ObjectResourceRevision? revision = ObjectResourceRoots.FromModel(snapshot.Model).GetLoadedRevision(
+            snapshot.CollectionId, scope.Collection, out _);
 
         if (!string.Equals(_collectionId, snapshot.CollectionId, StringComparison.OrdinalIgnoreCase)
-         || !_primaryRevision.HasValue || currentPrimary != _primaryRevision)
+         || (_resourceCollectionId.Length != 0) != (scope.Collection is { Redirects.Count: > 0 })
+         || ResourceRevision is not { } loaded || revision is not { } current || current.Primary != loaded.Primary)
         {
             return ObjectRuntimeUpdateResult.RequiresRecreate;
         }
 
-        _collision.Replace(GetAvailableColliderDefinition(snapshot, scope.Collection), snapshot.Transform,
-            snapshot.Visible, ((BgObjectModel)snapshot.Model).CameraCollision);
-        _requestedColliderDefinition = ((BgObjectModel)snapshot.Model).ColliderDefinition;
-        ResourceRevision = scope.Collection is { } collection
-            ? collection.GetResourceRevision(ObjectResourceRoots.FromModel(snapshot.Model))
-            : default(ObjectResourceRevision);
+        BgObjectModel model = (BgObjectModel)snapshot.Model;
+        BgColliderDefinition? definition = current.Collision.HasValue ? model.ColliderDefinition : null;
+
+        if (!_collision.TryApply(model, definition, snapshot.Transform, snapshot.Visible, replace: true))
+        {
+            return ObjectRuntimeUpdateResult.Rejected;
+        }
+
+        _requestedColliderDefinition = model.ColliderDefinition;
+        ResourceRevision = current;
         return ObjectRuntimeUpdateResult.Applied;
     }
 
@@ -239,53 +246,36 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
     }
 
     private void ApplyRuntimeStateUnsafe(ObjectSnapshot snapshot)
-    {
-        UpdateCollision(snapshot);
-        BgObjectSceneInterop.ApplyRuntimeState(_bgObject, snapshot);
-    }
+        => BgObjectSceneInterop.ApplyRuntimeState(_bgObject, snapshot);
 
-    private static long? GetPrimaryRevision(ObjectSnapshot snapshot, ObjectCollectionResolveData? collection)
-    {
-        if (snapshot.CollectionId.Length == 0)
-        {
-            return 0;
-        }
-
-        return collection is not null && collection.TryGetResourceRevision(
-            ((BgObjectModel)snapshot.Model).ModelPath, out long revision) ? revision : null;
-    }
-
-    private static BgColliderDefinition? GetAvailableColliderDefinition(ObjectSnapshot snapshot, ObjectCollectionResolveData? collection)
-    {
-        BgColliderDefinition? definition = ((BgObjectModel)snapshot.Model).ColliderDefinition;
-        if (definition is { Kind: BgCollisionKind.Mesh } && snapshot.CollectionId.Length > 0
-         && collection?.GetResourceRevision(definition.PcbPath) is null)
-        {
-            return null;
-        }
-
-        return definition;
-    }
-
-    private void UpdateCollision(ObjectSnapshot snapshot)
+    private bool TryUpdateCollision(ObjectSnapshot snapshot)
     {
         BgObjectModel model = (BgObjectModel)snapshot.Model;
         bool resolveDefinition = model.ColliderDefinition != _requestedColliderDefinition
             || model.CameraCollision && !_collision.CameraCollision;
         using ObjectResourceLoadScopeToken scope = resolveDefinition
             ? _resourceLoader.EnterRootLoadScope(snapshot.CollectionId) : default;
-        _collision.Apply(resolveDefinition ? GetAvailableColliderDefinition(snapshot, scope.Collection) : _collision.Definition,
-            snapshot.Transform, snapshot.Visible, model.CameraCollision);
+        long? collisionRevision = 0;
+        BgColliderDefinition? definition = _collision.Definition;
 
         if (resolveDefinition)
         {
-            ObjectResourceRevision? revision = snapshot.CollectionId.Length == 0
-                ? default(ObjectResourceRevision)
-                : scope.Collection?.GetResourceRevision(ObjectResourceRoots.FromModel(model));
-            ResourceRevision = ResourceRevision is { } current && revision is { } applied
-                ? current with { Collision = applied.Collision } : null;
+            collisionRevision = snapshot.CollectionId.Length == 0 ? 0 : ObjectResourceRoots.FromModel(model).GetCollectionCollisionRevision(scope.Collection);
+            definition = collisionRevision.HasValue ? model.ColliderDefinition : null;
+        }
+
+        if (!_collision.TryApply(model, definition, snapshot.Transform, snapshot.Visible))
+        {
+            return false;
+        }
+
+        if (resolveDefinition)
+        {
+            ResourceRevision = ResourceRevision is { } current ? current with { Collision = collisionRevision } : null;
             _requestedColliderDefinition = model.ColliderDefinition;
         }
+
+        return true;
     }
 
     private bool TryApplyVisualStateUnsafe(BgObjectModel bgObjectModel)

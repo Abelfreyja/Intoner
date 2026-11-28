@@ -20,6 +20,61 @@ internal readonly record struct ObjectHousingModeState(
 
     public bool FloatingPlacementProtectionEnabled
         => IsHousingMode;
+
+    public bool AllowsKind(ObjectKind kind)
+        => !IsHousingMode || kind == ObjectKind.Furniture;
+
+    public bool AllowsFurniturePath(string sharedGroupPath)
+    {
+        if (!IsHousingMode)
+        {
+            return true;
+        }
+
+        string normalizedPath = GameAssetPathRules.NormalizeGamePath(sharedGroupPath);
+        return Area switch
+        {
+            ObjectHousingArea.Indoor  => normalizedPath.StartsWith(GameAssetPathRules.IndoorHousingPrefix, StringComparison.OrdinalIgnoreCase),
+            ObjectHousingArea.Outdoor => normalizedPath.StartsWith(GameAssetPathRules.OutdoorHousingPrefix, StringComparison.OrdinalIgnoreCase),
+            _                         => false,
+        };
+    }
+
+    public bool AllowsFurnitureCount(int currentCount, int additionalCount = 0)
+        => !IsHousingMode || additionalCount <= FurnitureLimit - currentCount;
+
+    public bool TryValidateModel(ObjectData? model, out string errorMessage)
+    {
+        if (!IsHousingMode)
+        {
+            errorMessage = string.Empty;
+            return true;
+        }
+
+        if (model is null || !AllowsKind(model.Kind))
+        {
+            errorMessage = "Housing mode only allows furniture objects.";
+            return false;
+        }
+
+        if (model is not FurnitureModel furnitureModel
+            || string.IsNullOrWhiteSpace(furnitureModel.SharedGroupPath))
+        {
+            errorMessage = "Housing mode requires a valid housing furniture .sgb path.";
+            return false;
+        }
+
+        if (!AllowsFurniturePath(furnitureModel.SharedGroupPath))
+        {
+            errorMessage = Area == ObjectHousingArea.Indoor
+                ? "Housing mode is set to indoor furniture only."
+                : "Housing mode is set to outdoor furniture only.";
+            return false;
+        }
+
+        errorMessage = string.Empty;
+        return true;
+    }
 }
 
 /// <summary>
@@ -75,9 +130,6 @@ internal interface IObjectHousingModePolicy
 
 internal sealed class ObjectHousingModePolicy(IIntonerConfigurationService configurationService) : IObjectHousingModePolicy
 {
-    private const string IndoorFurniturePrefix = "bgcommon/hou/indoor/";
-    private const string OutdoorFurniturePrefix = "bgcommon/hou/outdoor/";
-
     public ObjectHousingModeState GetState()
     {
         HousingModeConfiguration configuration = configurationService.Current.HousingMode;
@@ -89,50 +141,44 @@ internal sealed class ObjectHousingModePolicy(IIntonerConfigurationService confi
     }
 
     public bool AllowsKind(ObjectKind kind)
-        => !GetState().IsHousingMode || kind == ObjectKind.Furniture;
+        => GetState().AllowsKind(kind);
 
     public bool AllowsFurniturePath(string sharedGroupPath)
-    {
-        ObjectHousingModeState state = GetState();
-        return !state.IsHousingMode || AllowsFurniturePath(state, sharedGroupPath);
-    }
+        => GetState().AllowsFurniturePath(sharedGroupPath);
 
     public bool TryValidateSnapshot(ObjectSnapshot snapshot, out string errorMessage)
-    {
-        ObjectHousingModeState state = GetState();
-        return TryValidateSnapshot(snapshot, state, out errorMessage);
-    }
+        => GetState().TryValidateModel(snapshot.Model, out errorMessage);
 
     public bool TryValidateCreate(ObjectSnapshot snapshot, IReadOnlyList<ObjectSnapshot> currentSnapshots, out string errorMessage)
     {
         ObjectHousingModeState state = GetState();
-        if (!TryValidateSnapshot(snapshot, state, out errorMessage))
+
+        if (!state.TryValidateModel(snapshot.Model, out errorMessage))
         {
             return false;
         }
 
-        if (!state.IsHousingMode || snapshot.Kind != ObjectKind.Furniture)
+        if (!state.IsHousingMode)
         {
             return true;
         }
 
         int currentFurnitureCount = HousingFurnitureCounter.CountAndContains(currentSnapshots, snapshot.Id, out bool snapshotAlreadyCounted);
-        int nextFurnitureCount = snapshotAlreadyCounted
-            ? currentFurnitureCount
-            : currentFurnitureCount + 1;
-        if (nextFurnitureCount > state.FurnitureLimit)
+        int additionalCount = snapshotAlreadyCounted ? 0 : 1;
+
+        if (!state.AllowsFurnitureCount(currentFurnitureCount, additionalCount))
         {
             errorMessage = $"Housing mode furniture limit reached ({state.FurnitureLimit}).";
             return false;
         }
 
-        errorMessage = string.Empty;
         return true;
     }
 
     public bool TryValidateLayout(IReadOnlyList<ObjectSnapshot> snapshots, out string errorMessage)
     {
         ObjectHousingModeState state = GetState();
+
         if (!state.IsHousingMode)
         {
             errorMessage = string.Empty;
@@ -141,60 +187,17 @@ internal sealed class ObjectHousingModePolicy(IIntonerConfigurationService confi
 
         foreach (ObjectSnapshot snapshot in snapshots)
         {
-            if (!TryValidateSnapshot(snapshot, state, out errorMessage))
+            if (!state.TryValidateModel(snapshot.Model, out errorMessage))
             {
                 return false;
             }
         }
 
         int furnitureCount = HousingFurnitureCounter.Count(snapshots);
-        if (furnitureCount > state.FurnitureLimit)
+
+        if (!state.AllowsFurnitureCount(furnitureCount))
         {
             errorMessage = $"Housing mode layout exceeds the selected furniture limit ({furnitureCount}/{state.FurnitureLimit}).";
-            return false;
-        }
-
-        errorMessage = string.Empty;
-        return true;
-    }
-
-    private static bool AllowsFurniturePath(ObjectHousingModeState state, string sharedGroupPath)
-    {
-        string normalizedPath = GameAssetPathRules.NormalizeGamePath(sharedGroupPath);
-        return state.Area switch
-        {
-            ObjectHousingArea.Indoor  => normalizedPath.StartsWith(IndoorFurniturePrefix, StringComparison.OrdinalIgnoreCase),
-            ObjectHousingArea.Outdoor => normalizedPath.StartsWith(OutdoorFurniturePrefix, StringComparison.OrdinalIgnoreCase),
-            _                         => false,
-        };
-    }
-
-    private static bool TryValidateSnapshot(ObjectSnapshot snapshot, ObjectHousingModeState state, out string errorMessage)
-    {
-        if (!state.IsHousingMode)
-        {
-            errorMessage = string.Empty;
-            return true;
-        }
-
-        if (snapshot.Kind != ObjectKind.Furniture)
-        {
-            errorMessage = "Housing mode only allows furniture objects.";
-            return false;
-        }
-
-        if (snapshot.Model is not FurnitureModel furnitureModel
-            || string.IsNullOrWhiteSpace(furnitureModel.SharedGroupPath))
-        {
-            errorMessage = "Housing mode requires a valid housing furniture .sgb path.";
-            return false;
-        }
-
-        if (!AllowsFurniturePath(state, furnitureModel.SharedGroupPath))
-        {
-            errorMessage = state.Area == ObjectHousingArea.Indoor
-                ? "Housing mode is set to indoor furniture only."
-                : "Housing mode is set to outdoor furniture only.";
             return false;
         }
 

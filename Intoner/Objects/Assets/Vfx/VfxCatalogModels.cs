@@ -2,55 +2,62 @@ using Intoner.Objects.Utils;
 
 namespace Intoner.Objects.Assets;
 
-internal sealed record RuntimeVfxAsset(
+internal readonly record struct RuntimeVfxAsset(
     string Path,
-    string Source,
     IReadOnlyList<string> SearchTerms,
-    VfxLoopFacts LoopFacts);
+    VfxLoopFacts LoopFacts)
+{
+    public IReadOnlyList<string> ActionNames { get; init; } = [];
+}
 
 internal static class VfxCatalogSearchTerms
 {
-    private static readonly string[] PermanentLoopSearchTerms =
+    private readonly record struct LabelRule(KnownVfxFamily Family, string Label);
+
+    private static readonly LabelRule[] LabelRules =
     [
-        "loop",
-        "looping vfx",
-        "permanent loop",
+        new(KnownVfxFamily.Omen, "omen"),
+        new(KnownVfxFamily.Channeling, "channeling"),
+        new(KnownVfxFamily.Lockon, "lockon"),
+        new(KnownVfxFamily.GroupPose, "grouppose vfx"),
+        new(KnownVfxFamily.Event, "event vfx"),
+        new(KnownVfxFamily.LoVM, "lovm effect"),
     ];
 
+    private static readonly KnownVfxFamily LabeledFamilies = LabelRules.Aggregate(KnownVfxFamily.None, (mask, rule) => mask | rule.Family);
+
     public static IReadOnlyList<string> Build(
-        string path,
-        string catalogSource,
         KnownVfxFamily familyHint,
-        VfxTimelineReferenceInfo timelineReference,
         VfxLoopFacts loopFacts,
-        IEnumerable<string> knownSearchTerms)
+        IReadOnlyList<string> knownSearchTerms)
     {
-        HashSet<string> searchTerms = SearchTermUtility.CreateSet(path, catalogSource);
-        _ = SearchTermUtility.AddPathSegments(searchTerms, path);
-        _ = SearchTermUtility.AddTerms(searchTerms, knownSearchTerms);
-        foreach (string familyLabel in familyHint.EnumerateSearchLabels())
+        if (!familyHint.HasAny(LabeledFamilies) && !loopFacts.IsPermanent)
         {
-            _ = SearchTermUtility.AddTerm(searchTerms, familyLabel);
+            return knownSearchTerms;
         }
 
-        if (timelineReference.HasEvidence)
+        using var lease = SearchTermUtility.RentSet(out HashSet<string> searchTerms);
+        _ = SearchTermUtility.AddTerms(searchTerms, knownSearchTerms);
+        foreach (LabelRule rule in LabelRules.AsSpan())
         {
-            _ = SearchTermUtility.AddTerms(searchTerms, timelineReference.BuildSearchTerms());
+            if (familyHint.HasAny(rule.Family))
+            {
+                searchTerms.Add(rule.Label);
+            }
         }
 
         if (loopFacts.IsPermanent)
         {
-            _ = SearchTermUtility.AddTerms(searchTerms, PermanentLoopSearchTerms);
+            searchTerms.Add("permanent loop");
         }
 
-        return SearchTermUtility.BuildStableTerms(searchTerms);
+        return searchTerms.Count == knownSearchTerms.Count ? knownSearchTerms : DistinctStringSet.ToSortedArray(searchTerms);
     }
 }
 
 /// <summary> describes classification for one vfx path </summary>
 internal sealed record VfxStandaloneReport(
     string Path,
-    string CatalogSource,
     KnownVfxFamily FamilyHint,
     AssetPathContract PathContracts,
     RuntimeVfxEvidence SourceEvidence,
@@ -61,6 +68,8 @@ internal sealed record VfxStandaloneReport(
     VfxStandaloneSupportClass SupportClass,
     bool SeenFromRuntime)
 {
+    public IReadOnlyList<string> ActionNames { get; init; } = [];
+
     public bool IsSupportedStandalone
         => SupportClass == VfxStandaloneSupportClass.SupportedStandalone;
 
@@ -87,7 +96,7 @@ internal sealed record VfxStandaloneReport(
 
     private static bool HasSameCatalogData(VfxStandaloneReport left, VfxStandaloneReport right)
         => HasSamePath(left, right)
-        && string.Equals(left.CatalogSource, right.CatalogSource, StringComparison.OrdinalIgnoreCase)
+        && (ReferenceEquals(left.ActionNames, right.ActionNames) || left.ActionNames.SequenceEqual(right.ActionNames, StringComparer.OrdinalIgnoreCase))
         && left.SearchTerms.SequenceEqual(right.SearchTerms, StringComparer.OrdinalIgnoreCase);
 
     private static bool HasSamePath(VfxStandaloneReport left, VfxStandaloneReport right)

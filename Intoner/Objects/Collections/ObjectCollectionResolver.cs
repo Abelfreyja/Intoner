@@ -1,8 +1,7 @@
-using Intoner.Objects.Models;
-using Intoner.Objects.Catalog;
-using Intoner.Objects.Resources;
 using Intoner.Objects.Assets;
-using Intoner.Objects.Utils;
+using Intoner.Objects.Catalog;
+using Intoner.Objects.Models;
+using Intoner.Objects.Resources;
 using System.Collections.Immutable;
 
 namespace Intoner.Objects.Collections;
@@ -48,7 +47,13 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
         GameAssetFileKind FileKind,
         ObjectResolvedPathKind PathKind,
         string Path,
-        string ModelPath);
+        string ModelPath)
+    {
+        public DependencySource(GameAssetFileKind fileKind, string requestedPath, ObjectResolvedPath effectivePath)
+            : this(fileKind, effectivePath.Kind, effectivePath.Path.ToLowerInvariant(),
+                fileKind == GameAssetFileKind.Mdl && effectivePath.IsLocalFile ? requestedPath.ToLowerInvariant() : string.Empty)
+        { }
+    }
 
     private readonly IObjectModDataSource _modDataSource;
     private readonly ObjectAssetDependencyResolver _dependencyResolver;
@@ -79,14 +84,17 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
 
         Dictionary<string, ObjectPathRedirection> redirectsByPath = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, IReadOnlyList<string>> dependenciesByPath = new(StringComparer.OrdinalIgnoreCase);
-        Dictionary<DependencySource, AssetDependencyPaths> dependenciesBySource = [];
+        HashSet<string> rootPaths = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, HashSet<ushort>> variantsByRoot = new(StringComparer.OrdinalIgnoreCase);
-        Dictionary<string, HashSet<ushort>> variantsByModel = new(StringComparer.OrdinalIgnoreCase);
-        foreach (ObjectSnapshot snapshot in usageSnapshots)
+        foreach (ObjectData model in usageSnapshots.Select(static snapshot => snapshot.Model))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (snapshot.Model is not FurnitureModel furniture)
+            ObjectResourceRoots roots = ObjectResourceRoots.FromModel(model);
+            AddRoot(roots.Primary);
+            AddRoot(roots.Collision);
+
+            if (model is not FurnitureModel furniture)
             {
                 continue;
             }
@@ -103,11 +111,7 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
             }
         }
 
-        HashSet<string> rootPaths = CreateUsageRootPaths(usageSnapshots, cancellationToken);
-        HashSet<string> reachablePaths = new(rootPaths, StringComparer.OrdinalIgnoreCase);
-        Queue<string> pendingPaths = new(rootPaths);
-
-        if (reachablePaths.Count == 0)
+        if (rootPaths.Count == 0)
         {
             return new ObjectCollectionResolveResult
             {
@@ -133,86 +137,81 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
             };
         }
 
+        Dictionary<DependencySource, (AssetDependencyPaths Dependencies, string WallpaperModelPath)> dependenciesBySource = [];
+        Dictionary<string, HashSet<ushort>> variantsByModel = new(StringComparer.OrdinalIgnoreCase);
         foreach ((string path, HashSet<ushort> variants) in variantsByRoot)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            ObjectResolvedPath effective = modResult.Redirects.TryResolvePath(path, out ObjectResolvedPath replacement, cancellationToken)
-                ? replacement : ObjectResolvedPath.FromGamePath(path);
-            string modelPath;
-            try
+            ObjectResolvedPath effectivePath = ResolvePath(path);
+            DependencySource source = new(GameAssetFileKind.Sgb, path, effectivePath);
+
+            if (!dependenciesBySource.TryGetValue(source, out (AssetDependencyPaths Dependencies, string WallpaperModelPath) sharedGroup))
             {
-                modelPath = _dependencyResolver.GetWallpaperModelPath(path, effective, cancellationToken);
-            }
-            catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
-            {
-                modelPath = string.Empty;
+                sharedGroup = _dependencyResolver.GetWallpaperDependencies(path, effectivePath, cancellationToken);
+                dependenciesBySource.Add(source, sharedGroup);
             }
 
-            if (modelPath.Length == 0)
+            modResult.Redirects.ThrowIfChanged(cancellationToken);
+
+            if (!sharedGroup.Dependencies.IsComplete)
+            {
+                return ObjectCollectionResolveResult.Failed($"could not read dependencies for {path}", modResult.Warnings);
+            }
+
+            if (sharedGroup.WallpaperModelPath.Length == 0)
             {
                 string message = $"could not resolve the wallpaper surface for {path}";
                 return ObjectCollectionResolveResult.Failed(message, modResult.Warnings);
             }
 
+            dependenciesByPath.Add(path, sharedGroup.Dependencies.Paths);
             foreach (ushort variant in variants)
             {
-                AddMaterialVariant(variantsByModel, modelPath, variant);
+                AddMaterialVariant(variantsByModel, sharedGroup.WallpaperModelPath, variant);
             }
         }
 
+        HashSet<string> reachablePaths = new(rootPaths, StringComparer.OrdinalIgnoreCase);
+        Queue<string> pendingPaths = new(rootPaths);
         while (pendingPaths.Count > 0)
         {
             string requestedPath = pendingPaths.Dequeue();
-            ObjectResolvedPath effectivePath;
 
-            if (modResult.Redirects.TryResolvePath(requestedPath, out ObjectResolvedPath resolvedPath, cancellationToken))
+            if (dependenciesByPath.TryGetValue(requestedPath, out IReadOnlyList<string>? paths))
             {
-                effectivePath = resolvedPath;
-
-                if (ObjectPathRedirectionUtility.TryCreate(requestedPath, resolvedPath, out ObjectPathRedirection redirect))
-                {
-                    redirectsByPath[requestedPath] = redirect;
-                }
+                modResult.Redirects.ThrowIfChanged(cancellationToken);
             }
             else
             {
-                effectivePath = ObjectResolvedPath.FromGamePath(requestedPath);
+                ObjectResolvedPath effectivePath = ResolvePath(requestedPath);
+                DependencySource source = new(GameAssetPathRules.ClassifyNormalizedFilePath(requestedPath), requestedPath, effectivePath);
+
+                variantsByModel.TryGetValue(requestedPath, out HashSet<ushort>? materialVariants);
+                AssetDependencyPaths dependencies;
+
+                if (materialVariants is not null)
+                {
+                    dependencies = _dependencyResolver.GetCollectionPathDependencies(requestedPath, effectivePath, cancellationToken, materialVariants);
+                }
+                else if (dependenciesBySource.TryGetValue(source, out (AssetDependencyPaths Dependencies, string WallpaperModelPath) cached))
+                {
+                    dependencies = cached.Dependencies;
+                }
+                else
+                {
+                    dependencies = _dependencyResolver.GetCollectionPathDependencies(requestedPath, effectivePath, cancellationToken);
+                    dependenciesBySource.Add(source, (dependencies, string.Empty));
+                }
+
+                if (!dependencies.IsComplete)
+                {
+                    return ObjectCollectionResolveResult.Failed($"could not read dependencies for {requestedPath}", modResult.Warnings);
+                }
+
+                paths = dependencies.Paths;
+                dependenciesByPath.Add(requestedPath, paths);
             }
 
-            GameAssetFileKind fileKind = GameAssetPathRules.ClassifyNormalizedFilePath(requestedPath);
-            DependencySource source = new(
-                fileKind,
-                effectivePath.Kind,
-                effectivePath.Path.ToLowerInvariant(),
-                fileKind == GameAssetFileKind.Mdl && effectivePath.IsLocalFile
-                    ? requestedPath.ToLowerInvariant()
-                    : string.Empty);
-
-            variantsByModel.TryGetValue(requestedPath, out HashSet<ushort>? materialVariants);
-            AssetDependencyPaths dependencies;
-            if (materialVariants is not null)
-            {
-                dependencies = _dependencyResolver.GetCollectionPathDependencies(requestedPath, effectivePath, cancellationToken, materialVariants);
-            }
-            else if (!dependenciesBySource.TryGetValue(source, out dependencies))
-            {
-                dependencies = _dependencyResolver.GetCollectionPathDependencies(requestedPath, effectivePath, cancellationToken);
-                dependenciesBySource.Add(source, dependencies);
-            }
-
-            if (!dependencies.IsComplete)
-            {
-                string message = $"could not read dependencies for {requestedPath}";
-                return ObjectCollectionResolveResult.Failed(message, modResult.Warnings);
-            }
-
-            dependenciesByPath[requestedPath] = dependencies.Paths;
-
-            foreach (string dependencyPath in dependencies.Paths)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                AddReachablePath(reachablePaths, pendingPaths, dependencyPath);
-            }
+            EnqueueDependencies(paths, reachablePaths, pendingPaths, cancellationToken);
         }
 
         IReadOnlyList<CollectionResourceView> resourceViews = BuildResourceViews(rootPaths, redirectsByPath, dependenciesByPath, cancellationToken);
@@ -236,9 +235,32 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
                 ? "assigned Penumbra mods expose no redirects used by the active objects in this collection"
                 : $"resolved {redirectBuilder.Count} redirected object resource paths used by {usageSnapshots.Count} objects",
             Warnings = modResult.Warnings,
-            Redirects = redirectBuilder.ToImmutable(),
+            Redirects = redirectBuilder.MoveToImmutable(),
             ResourceViews = resourceViews,
         };
+
+        void AddRoot(string path)
+        {
+            if (ObjectResourcePathUtility.TryNormalizeSupportedGamePath(path, out string normalized))
+            {
+                rootPaths.Add(normalized);
+            }
+        }
+
+        ObjectResolvedPath ResolvePath(string requestedPath)
+        {
+            if (!modResult.Redirects.TryResolvePath(requestedPath, out ObjectResolvedPath resolvedPath, cancellationToken))
+            {
+                return ObjectResolvedPath.FromGamePath(requestedPath);
+            }
+
+            if (ObjectPathRedirectionUtility.TryCreate(requestedPath, resolvedPath, out ObjectPathRedirection redirect))
+            {
+                redirectsByPath[requestedPath] = redirect;
+            }
+
+            return resolvedPath;
+        }
     }
 
     private static void AddMaterialVariant(Dictionary<string, HashSet<ushort>> variants, string path, ushort variant)
@@ -258,42 +280,18 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
         values.Add(variant);
     }
 
-    private static HashSet<string> CreateUsageRootPaths(
-        IReadOnlyList<ObjectSnapshot> usageSnapshots,
+    private static void EnqueueDependencies(IReadOnlyList<string> paths, HashSet<string> visited, Queue<string> pending,
         CancellationToken cancellationToken)
     {
-        HashSet<string> rootPaths = new(StringComparer.OrdinalIgnoreCase);
-        foreach (ObjectSnapshot snapshot in usageSnapshots)
+        foreach (string path in paths)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            ObjectResourceRoots roots = ObjectResourceRoots.FromModel(snapshot.Model);
 
-            if (ObjectAssetPathRules.IsSupportedResourcePath(roots.Primary))
+            if (visited.Add(path))
             {
-                rootPaths.Add(roots.Primary);
-            }
-
-            if (ObjectAssetPathRules.IsSupportedResourcePath(roots.Collision))
-            {
-                rootPaths.Add(roots.Collision);
+                pending.Enqueue(path);
             }
         }
-
-        return rootPaths;
-    }
-
-    private static void AddReachablePath(
-        ISet<string> reachablePaths,
-        Queue<string> pendingPaths,
-        string path)
-    {
-        if (!ObjectResourcePathUtility.TryNormalizeSupportedGamePath(path, out string normalizedPath)
-            || !reachablePaths.Add(normalizedPath))
-        {
-            return;
-        }
-
-        pendingPaths.Enqueue(normalizedPath);
     }
 
     private static IReadOnlyList<CollectionResourceView> BuildResourceViews(
@@ -325,11 +323,11 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
         IReadOnlyDictionary<string, IReadOnlyList<string>> dependenciesByPath,
         CancellationToken cancellationToken)
     {
-        HashSet<string> reachablePaths = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> reachablePaths = new(StringComparer.OrdinalIgnoreCase) { rootPath };
         Queue<string> pendingPaths = new();
         List<ObjectPathRedirection> viewRedirects = [];
 
-        AddReachablePath(reachablePaths, pendingPaths, rootPath);
+        pendingPaths.Enqueue(rootPath);
         while (pendingPaths.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -342,11 +340,7 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
 
             if (dependenciesByPath.TryGetValue(requestedPath, out IReadOnlyList<string>? dependencies))
             {
-                foreach (string dependencyPath in dependencies)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    AddReachablePath(reachablePaths, pendingPaths, dependencyPath);
-                }
+                EnqueueDependencies(dependencies, reachablePaths, pendingPaths, cancellationToken);
             }
         }
 

@@ -1,33 +1,31 @@
 using Dalamud.Interface.Textures;
 using Dalamud.Plugin.Services;
 using Intoner.Logging;
+using Intoner.Objects.Preview.Assets;
 using Microsoft.Extensions.Logging;
 
 namespace Intoner.Objects.Preview;
 
 internal sealed class ThumbnailTextureUploader(
     ILogger logger,
-    ITextureProvider textureProvider)
+    ITextureProvider textureProvider,
+    PreviewAssetService assets)
 {
     private readonly UploadBudget _uploadBudget = new();
 
     public void ApplyPendingTexture(
-        PreviewCacheState.Render renderState,
+        PreviewCacheState.Asset state,
         PreviewRender.Request request,
         long now)
     {
-        if (renderState.PendingTexture is null)
+        PreviewCacheState.Render renderState = state.ThumbnailRenderState;
+        if (renderState.PendingTexture is not { } pendingTexture)
         {
             return;
         }
 
-        if (PreviewCachePolicy.IsThumbnailWorkExpired(renderState.LastAccessAtMs, now))
-        {
-            renderState.PendingTexture = null;
-            return;
-        }
-
-        if (renderState.PendingTexture.Request != request)
+        if (pendingTexture.Request != request || PreviewCachePolicy.IsThumbnailWorkExpired(renderState.LastAccessAtMs, now)
+         || state.GeometryEntry is not { } geometry || !CanPublish(geometry))
         {
             renderState.PendingTexture = null;
             return;
@@ -40,32 +38,40 @@ internal sealed class ThumbnailTextureUploader(
 
         try
         {
-            PreviewCacheState.PendingThumbnailTexture pendingTexture = renderState.PendingTexture;
             var nextTexture = textureProvider.CreateFromRaw(
                 RawImageSpecification.Rgba32(pendingTexture.Request.Width, pendingTexture.Request.Height),
                 pendingTexture.Pixels,
                 pendingTexture.TextureName);
+            if (!CanPublish(geometry))
+            {
+                nextTexture.Dispose();
+                return;
+            }
+
             renderState.ReleaseTexture();
             renderState.Texture = nextTexture;
             renderState.TextureByteCount = pendingTexture.ByteCount;
             renderState.LastRenderedRequest = request;
-            renderState.HasRenderedRequest = true;
             renderState.LastRenderSucceeded = true;
-            renderState.RenderFailureCount = 0;
-            renderState.NextRenderRetryAtMs = 0;
             renderState.NextAssetRetryAtMs = pendingTexture.NextAssetRetryAtMs;
-            renderState.Error = null;
+            renderState.ClearFailure();
         }
         catch (Exception ex)
         {
             DiagnosticLog.Write(logger, LogLevel.Warning, ex, "Failed to create thumbnail preview texture");
-            PreviewCachePolicy.RecordRenderFailure(renderState, request, now, "Failed to create preview texture.");
+            if (CanPublish(geometry))
+            {
+                PreviewCachePolicy.RecordRenderFailure(renderState, request, now, "Failed to create preview texture.");
+            }
         }
         finally
         {
             renderState.PendingTexture = null;
         }
     }
+
+    private bool CanPublish(PreviewAssetState.GeometryEntry geometry)
+        => geometry.Models.Error is null && assets.IsCurrentGeometry(geometry);
 
     private sealed class UploadBudget
     {

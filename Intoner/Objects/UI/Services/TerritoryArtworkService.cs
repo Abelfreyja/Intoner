@@ -51,7 +51,7 @@ internal sealed class TerritoryArtworkService
             return null;
         }
 
-        ObjectTerritoryMetadata metadata = ObjectTerritoryMetadataUtility.BuildFromTerritory(territory, _placeNames);
+        ObjectTerritoryMetadata metadata = ObjectTerritoryMetadata.FromTerritory(territory, _placeNames);
         string fileName = territory.LoadingImage.ValueNullable?.FileName.ToString() ?? string.Empty;
         string texturePath = ResolveTexturePath(fileName);
         return new TerritoryArtwork(
@@ -69,11 +69,12 @@ internal sealed class TerritoryArtworkService
         }
 
         string path = $"ui/loadingimage/{fileName}_hr1.tex";
-        if (!_gameData.FileExists(path))
+        if (_gameData.FileExists(path))
         {
-            path = $"ui/loadingimage/{fileName}.tex";
+            return path;
         }
 
+        path = $"ui/loadingimage/{fileName}.tex";
         return _gameData.FileExists(path) ? path : string.Empty;
     }
 }

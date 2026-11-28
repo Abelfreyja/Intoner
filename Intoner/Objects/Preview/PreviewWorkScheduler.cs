@@ -2,22 +2,16 @@ using System.Collections.Concurrent;
 
 namespace Intoner.Objects.Preview;
 
-internal sealed class PreviewWorkScheduler : IDisposable
+internal sealed class PreviewWorkScheduler : IAsyncDisposable
 {
-    private const int WorkerShutdownWaitMilliseconds = 2000;
-
     private readonly ConcurrentQueue<string> _loadQueue = new();
     private readonly ConcurrentQueue<string> _thumbnailRenderQueue = new();
     private readonly SemaphoreSlim           _loadSignal = new(0);
     private readonly SemaphoreSlim           _renderSignal = new(0);
     private readonly CancellationTokenSource _cancellation = new();
-    private readonly Action<string>          _processLoad;
-    private readonly Action<string>          _processRender;
-    private readonly Task[]                  _loadWorkers;
-    private readonly Task[]                  _renderWorkers;
-
-    private int _disposed;
-    private int _workerResourcesDisposed;
+    private readonly Lock                    _lifecycleLock = new();
+    private readonly Task[]                  _workers;
+    private Task? _disposalTask;
 
     public PreviewWorkScheduler(
         int loadWorkerCount,
@@ -25,23 +19,21 @@ internal sealed class PreviewWorkScheduler : IDisposable
         Action<string> processLoad,
         Action<string> processRender)
     {
-        _processLoad   = processLoad;
-        _processRender = processRender;
+        CancellationToken = _cancellation.Token;
+        _workers = new Task[loadWorkerCount + renderWorkerCount];
 
-        _loadWorkers   = Enumerable.Range(0, loadWorkerCount)
-            .Select(_ => Task.Factory.StartNew(
-                RunLoadWorker,
+        for (int index = 0; index < _workers.Length; ++index)
+        {
+            bool load = index < loadWorkerCount;
+            ConcurrentQueue<string> queue = load ? _loadQueue : _thumbnailRenderQueue;
+            SemaphoreSlim signal = load ? _loadSignal : _renderSignal;
+            Action<string> process = load ? processLoad : processRender;
+            _workers[index] = Task.Factory.StartNew(
+                () => RunWorker(queue, signal, process),
                 CancellationToken.None,
                 TaskCreationOptions.LongRunning,
-                TaskScheduler.Default))
-            .ToArray();
-        _renderWorkers = Enumerable.Range(0, renderWorkerCount)
-            .Select(_ => Task.Factory.StartNew(
-                RunRenderWorker,
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default))
-            .ToArray();
+                TaskScheduler.Default);
+        }
     }
 
     public int LoadQueueDepth
@@ -51,167 +43,74 @@ internal sealed class PreviewWorkScheduler : IDisposable
         => _thumbnailRenderQueue.Count;
 
     public bool IsCancellationRequested
-        => _cancellation.IsCancellationRequested;
+        => CancellationToken.IsCancellationRequested;
 
-    public CancellationToken CancellationToken
-        => _cancellation.Token;
+    public CancellationToken CancellationToken { get; }
 
     public void EnqueueLoad(string assetKey)
-    {
-        if (IsDisposed)
-        {
-            return;
-        }
-
-        _loadQueue.Enqueue(assetKey);
-        _loadSignal.Release();
-    }
+        => Enqueue(_loadQueue, _loadSignal, assetKey);
 
     public void EnqueueRender(string assetKey)
-    {
-        if (IsDisposed)
-        {
-            return;
-        }
+        => Enqueue(_thumbnailRenderQueue, _renderSignal, assetKey);
 
-        _thumbnailRenderQueue.Enqueue(assetKey);
-        _renderSignal.Release();
+    public ValueTask DisposeAsync()
+    {
+        lock (_lifecycleLock)
+        {
+            return new ValueTask(_disposalTask ??= DisposeWorkersAsync());
+        }
     }
 
-    public void Dispose()
+    private void Enqueue(ConcurrentQueue<string> queue, SemaphoreSlim signal, string assetKey)
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        lock (_lifecycleLock)
         {
-            return;
-        }
+            if (_disposalTask is not null)
+            {
+                return;
+            }
 
-        _cancellation.Cancel();
-        ReleaseWorkers(_loadSignal, _loadWorkers.Length);
-        ReleaseWorkers(_renderSignal, _renderWorkers.Length);
-
-        var workers = _loadWorkers.Concat(_renderWorkers).ToArray();
-        WaitForWorkers(workers, WorkerShutdownWaitMilliseconds);
-        if (workers.All(static worker => worker.IsCompleted))
-        {
-            DisposeWorkerResources();
-            return;
-        }
-
-        _ = Task.Run(() => DisposeWorkerResourcesAfterExit(workers));
-    }
-
-    private bool IsDisposed
-        => Volatile.Read(ref _disposed) != 0;
-
-    private static void ReleaseWorkers(SemaphoreSlim signal, int workerCount)
-    {
-        for (var i = 0; i < workerCount; i++)
-        {
+            queue.Enqueue(assetKey);
             signal.Release();
         }
     }
 
-    private static void WaitForWorkers(Task[] workers, int millisecondsTimeout)
+    private void RunWorker(ConcurrentQueue<string> queue, SemaphoreSlim signal, Action<string> process)
     {
         try
         {
-            Task.WaitAll(workers, millisecondsTimeout);
-        }
-        catch (AggregateException)
-        {
-            // ignored during shutdown
-        }
-        catch (OperationCanceledException)
-        {
-            // ignored during shutdown
-        }
-    }
-
-    private void RunLoadWorker()
-    {
-        try
-        {
-            while (!_cancellation.IsCancellationRequested)
+            while (true)
             {
-                _loadSignal.Wait(_cancellation.Token);
-                while (_loadQueue.TryDequeue(out string? assetKey))
-                {
-                    if (_cancellation.IsCancellationRequested)
-                    {
-                        return;
-                    }
+                signal.Wait(CancellationToken);
+                CancellationToken.ThrowIfCancellationRequested();
 
-                    _processLoad(assetKey);
+                if (queue.TryDequeue(out string? assetKey))
+                {
+                    process(assetKey);
                 }
             }
         }
-        catch (OperationCanceledException)
-        {
-            // ignored during shutdown
-        }
-        catch (ObjectDisposedException) when (IsDisposed)
+        catch (OperationCanceledException) when (IsCancellationRequested)
         {
             // ignored during shutdown
         }
     }
 
-    private void RunRenderWorker()
+    private async Task DisposeWorkersAsync()
     {
+        Task cancellation = _cancellation.CancelAsync();
+
         try
         {
-            while (!_cancellation.IsCancellationRequested)
-            {
-                _renderSignal.Wait(_cancellation.Token);
-                while (_thumbnailRenderQueue.TryDequeue(out string? assetKey))
-                {
-                    if (_cancellation.IsCancellationRequested)
-                    {
-                        return;
-                    }
-
-                    _processRender(assetKey);
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // ignored during shutdown
-        }
-        catch (ObjectDisposedException) when (IsDisposed)
-        {
-            // ignored during shutdown
-        }
-    }
-
-    private void DisposeWorkerResourcesAfterExit(Task[] workers)
-    {
-        try
-        {
-            Task.WaitAll(workers);
-        }
-        catch (AggregateException)
-        {
-            // ignored during shutdown
-        }
-        catch (OperationCanceledException)
-        {
-            // ignored during shutdown
+            await Task.WhenAll([.. _workers, cancellation]).ConfigureAwait(false);
         }
         finally
         {
-            DisposeWorkerResources();
+            _loadQueue.Clear();
+            _thumbnailRenderQueue.Clear();
+            _loadSignal.Dispose();
+            _renderSignal.Dispose();
+            _cancellation.Dispose();
         }
-    }
-
-    private void DisposeWorkerResources()
-    {
-        if (Interlocked.Exchange(ref _workerResourcesDisposed, 1) != 0)
-        {
-            return;
-        }
-
-        _loadSignal.Dispose();
-        _renderSignal.Dispose();
-        _cancellation.Dispose();
     }
 }

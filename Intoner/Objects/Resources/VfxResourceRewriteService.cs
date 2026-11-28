@@ -168,23 +168,10 @@ internal sealed unsafe class VfxResourceRewriteService : IVfxResourceRewriteServ
         Span<byte> avfxBytes = new(avfxData, checked((int)dataSize));
         try
         {
-            if (!AvfxStandaloneRewriter.HasRewritableTimelineBindPoints(avfxBytes))
-            {
-                return;
-            }
-
-            byte[] rewrittenAvfx = avfxBytes.ToArray();
-
-            if (!VfxAssetAnalyzer.TryAnalyzeAvfx(activePath.GamePath, rewrittenAvfx, out VfxAnalysis analysis)
-             || !AvfxRewritePolicy.CanRewriteForStandaloneSpawn(analysis))
-            {
-                return;
-            }
-
-            AvfxStandaloneRewriter.RewriteResult rewriteResult = AvfxStandaloneRewriter.RewriteForStandaloneSpawn(rewrittenAvfx);
+            AvfxStandaloneRewriter.RewriteResult rewriteResult =
+                AvfxStandaloneRewriter.RewriteForStandaloneSpawn(avfxBytes);
             if (rewriteResult.TotalCount > 0)
             {
-                rewrittenAvfx.CopyTo(avfxBytes);
                 ObjectResourceLog.Write(() => _logger.LogDebug(
                     "rewrote avfx for standalone spawn: capabilities={RewriteCapabilities}, timelineBindPoints={TimelineBindPointCount}, timelineBinders={TimelineBinderCount}, binderProperties={BinderPropertyCount}, path={Path}",
                     rewriteResult.AppliedCapabilities,
@@ -204,7 +191,8 @@ internal sealed unsafe class VfxResourceRewriteService : IVfxResourceRewriteServ
     {
         activePath = null;
 
-        if (_disposeState.IsDisposing || resourceHandle == null || resourceHandle->FileType != (uint)ResourceType.Avfx)
+        if (_disposeState.IsDisposing || resourceHandle == null || resourceHandle->FileType != (uint)ResourceType.Avfx
+         || !_activePaths.HasRegistrations(resourceHandle->Id))
         {
             return false;
         }
@@ -314,6 +302,14 @@ internal sealed unsafe class VfxResourceRewriteService : IVfxResourceRewriteServ
     {
         private readonly Lock _lock = new();
         private readonly Dictionary<uint, List<ActiveRewritePath>> _paths = [];
+
+        public bool HasRegistrations(uint resourceHash)
+        {
+            lock (_lock)
+            {
+                return _paths.ContainsKey(resourceHash);
+            }
+        }
 
         public ActiveRewritePath Add(VfxResourceIdentity identity, IReadOnlyList<string> paths, string gamePath)
         {

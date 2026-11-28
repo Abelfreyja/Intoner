@@ -4,6 +4,7 @@
   "Punchline": "little plugin that could.",
   "Description": "Versatile housing designer & object manager for FFXIV",
   "ApplicableVersion": "any",
+  "RepoUrl": "https://github.com/Abelfreyja/Intoner",
   "IconUrl": "https://raw.githubusercontent.com/Abelfreyja/Intoner/main/Intoner/images/intoner.png",
   "Tags": [
     "objects",

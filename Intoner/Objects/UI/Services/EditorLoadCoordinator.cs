@@ -17,8 +17,8 @@ internal sealed class EditorLoadCoordinator(
     private static readonly LoadStatus ReadyStatus = new(LoadPhase.Ready, string.Empty, 1d);
 
     private readonly LoadGroup _loading = new(
-        (catalogService, 98d),
-        (stainService, 2d));
+        (catalogService, 3050d),
+        (stainService, 60d));
 
     private EditorLoadData? _data;
 
