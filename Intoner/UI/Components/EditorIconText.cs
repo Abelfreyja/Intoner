@@ -24,8 +24,11 @@ internal readonly record struct EditorIconTextOptions
 
 internal static class EditorIconText
 {
-    public static void DrawComboPreview(ImDrawListPtr drawList, Vector2 min, Vector2 max, string text, ImTextureID? itemIcon)
+    public static void DrawComboPreview(string text, ImTextureID? itemIcon)
     {
+        ImDrawListPtr drawList = ImGui.GetWindowDrawList();
+        Vector2 min = ImGui.GetItemRectMin();
+        Vector2 max = ImGui.GetItemRectMax();
         float height = max.Y - min.Y;
         float padding = ImGui.GetStyle().FramePadding.X;
         float contentX = min.X + padding;

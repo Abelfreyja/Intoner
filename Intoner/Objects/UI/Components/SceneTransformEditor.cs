@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility.Raii;
 using Intoner.Displays;
 using Intoner.Objects.Api;
 using Intoner.Objects.Models;
@@ -14,6 +15,7 @@ internal sealed class SceneTransformEditor
     private readonly IHistoryCoordinator     _historyCoordinator;
     private readonly IObjectClipboardService _objectClipboard;
     private readonly Gizmo                   _gizmo;
+    private (InspectorTransformTargets? Targets, SceneEditSession? Edit, SceneScaleEdit[]? ScaleEdits) _preview;
     private SceneItemSnapshot? _scaleStart;
     private SceneScaleEdit? _scaleEdit;
 
@@ -36,14 +38,60 @@ internal sealed class SceneTransformEditor
         _gizmo              = gizmo;
     }
 
-    private bool DrawPositionClipboardRow(string id, ref Vector3 value)
-        => DrawTransformClipboardRow(id, "Position", ObjectTransformPart.Position, ref value, 0.05f, -10000f, 10000f, "%.3f");
+    private sealed record TransformField(ObjectTransformPart Part, float Speed, float Min, float Max, string Format, Func<SceneItemSnapshot, Vector3> Read)
+    {
+        public string Label { get; } = Part.ToString();
 
-    private bool DrawRotationClipboardRow(string id, ref Vector3 value)
-        => DrawTransformClipboardRow(id, "Rotation", ObjectTransformPart.Rotation, ref value, 0.5f, -360f, 360f, "%.1f");
+        public string Title { get; } = $"Set {Part}";
+        public string PivotTitle { get; } = $"Set Pivot {Part}";
 
-    internal bool DrawScaleClipboardRow(string id, ref Vector3 value, Action<int>? onActivated = null)
-        => DrawTransformClipboardRow(id, "Scale", ObjectTransformPart.Scale, ref value, 0.01f, 0.01f, 100f, "%.3f", onActivated);
+        public SceneHistoryKind HistoryKind => Part == ObjectTransformPart.Position ? SceneHistoryKind.Move : SceneHistoryKind.Transform;
+
+        public float SnapStep(SceneTransformSnapSettings settings)
+        {
+            (bool enabled, float step) = Part switch
+            {
+                ObjectTransformPart.Position => (settings.PositionEnabled, settings.PositionStep),
+                ObjectTransformPart.Rotation => (settings.RotationEnabled, settings.RotationStepDegrees),
+                _ => (settings.ScaleEnabled, settings.ScaleStep),
+            };
+            return GizmoInputUtility.IsTransformSnapActive(enabled) ? step : 0;
+        }
+
+        public Vector3 Snap(Vector3 value, SceneTransformSnapSettings settings)
+            => SceneTransformSnapUtility.SnapVector(value, SnapStep(settings));
+
+        public SceneTransform SetPositionOrRotation(SceneTransform transform, Vector3 value)
+            => Part == ObjectTransformPart.Position
+                ? transform with { Position = value }
+                : transform with { RotationDegrees = value };
+
+        public (float Min, float Max) GetDragRange(InspectorSelection<ObjectSceneItemSnapshot> selection, int axis, bool uniformScale)
+        {
+            // limit the shared drag so objects keep their offsets at the edge of the allowed range
+            float minimum = float.NegativeInfinity;
+            float maximum = float.PositiveInfinity;
+            foreach (ObjectSceneItemSnapshot item in selection.Items)
+            {
+                Vector3 start = Read(item);
+                float original = start[axis];
+                float lower = uniformScale && !SceneTransformMath.IsUniformScale(start)
+                    ? SceneTransformMath.MinimumUniformScaleDelta(original, SceneTransformMath.MinimumUniformScaleFactor(start))
+                    : MathF.Min(0f, Min - original);
+                minimum = float.MaxNumber(minimum, lower);
+                maximum = float.MinNumber(maximum, MathF.Max(0f, Max - original));
+            }
+
+            return (minimum, maximum);
+        }
+    }
+
+    private static readonly TransformField Position = new(ObjectTransformPart.Position, .05f, -10000, 10000, "%.3f", static item => item.Transform.Position);
+    private static readonly TransformField Rotation = new(ObjectTransformPart.Rotation, .5f, -360, 360, "%.1f", static item => item.Transform.RotationDegrees);
+    private static readonly TransformField Scale = new(ObjectTransformPart.Scale, .01f, SceneTransformMath.MinimumScale, 100, "%.3f", static item => item.Transform.Scale);
+
+    internal void DrawScaleClipboardRow(string id, ref Vector3 value)
+        => DrawTransformClipboardRow(id, Scale, ref value);
 
     internal SceneTransform DrawInspectorRows(SceneItemSnapshot snapshot, bool editGroupPivot = false)
     {
@@ -60,63 +108,27 @@ internal sealed class SceneTransformEditor
             DisplaySnapshot => "Display",
             _ => "Object",
         };
-        string positionId = display ? "displayPosition" : "commonPosition";
-        string rotationId = display ? "displayRotation" : "commonRotation";
-        string positionEditId = display ? "DisplayPosition" : "CommonPosition";
-        string rotationEditId = display ? "DisplayRotation" : "CommonRotation";
-
-        if (editGroupPivot)
-        {
-            positionId = "pivotPosition";
-            rotationId = "pivotRotation";
-            positionEditId = "PivotPosition";
-            rotationEditId = "PivotRotation";
-        }
-
         SceneTransform transform = snapshot.Transform;
-        Vector3 position = snapshot.Transform.Position;
-
-        if (DrawPositionClipboardRow(positionId, ref position))
+        var (positionIds, rotationIds) = (editGroupPivot, display) switch
         {
-            transform = ApplyInspectorPositionEdit(positionEditId, $"Move {target}",
-                snapshot, position, editGroupPivot);
-        }
-
-        Vector3 rotation = snapshot.Transform.RotationDegrees;
-
-        if (DrawRotationClipboardRow(rotationId, ref rotation))
-        {
-            transform = ApplyInspectorRotationEdit(rotationEditId, $"Rotate {target}",
-                snapshot, rotation, editGroupPivot);
-        }
+            (true, _) => (("pivotPosition", "PivotPosition"), ("pivotRotation", "PivotRotation")),
+            (_, true) => (("displayPosition", "DisplayPosition"), ("displayRotation", "DisplayRotation")),
+            _ => (("commonPosition", "CommonPosition"), ("commonRotation", "CommonRotation")),
+        };
+        DrawPositionOrRotation(Position, "Move", positionIds);
+        DrawPositionOrRotation(Rotation, "Rotate", rotationIds);
 
         if (editGroupPivot)
-        {
             return transform;
-        }
 
-        Vector3 scaleInput = _scaleEdit is null ? snapshot.Transform.Scale : _scaleInput;
-
-        if (snapshot is SceneGroupSnapshot)
+        if (GizmoScaling.SupportsInspectorScale(snapshot))
         {
-            float scale = scaleInput.X;
-            bool changed = DrawUniformScaleClipboardRow("commonScale", ref scale, axis => BeginInspectorScaleEdit(snapshot, axis));
+            Vector3 scale = _scaleEdit is null ? snapshot.Transform.Scale : _scaleInput;
+            bool changed = DrawTransformClipboardRow(display ? "displayScale" : "commonScale", Scale, ref scale,
+                axis => BeginInspectorScaleEdit(snapshot, axis), uniformScale: snapshot is SceneGroupSnapshot);
 
             if (ShouldApplyInspectorScaleEdit(changed))
-            {
-                transform = ApplyInspectorScaleEdit("CommonScale", "Scale Group", snapshot, new Vector3(scale));
-            }
-        }
-        else if (display || snapshot is ObjectSnapshot { Model: BgObjectModel or FurnitureModel or VfxModel })
-        {
-            bool changed = DrawScaleClipboardRow(display ? "displayScale" : "commonScale", ref scaleInput,
-                axis => BeginInspectorScaleEdit(snapshot, axis));
-
-            if (ShouldApplyInspectorScaleEdit(changed))
-            {
-                transform = ApplyInspectorScaleEdit(display ? "DisplayScale" : "CommonScale", $"Scale {target}",
-                    snapshot, scaleInput);
-            }
+                transform = ApplyInspectorScaleEdit(display ? "DisplayScale" : "CommonScale", $"Scale {target}", snapshot, scale);
         }
 
         if (!ImGui.IsItemActive())
@@ -125,89 +137,232 @@ internal sealed class SceneTransformEditor
         }
 
         return transform;
-    }
 
-    private bool DrawUniformScaleClipboardRow(string id, ref float value, Action<int> onActivated)
-    {
-        float next = value;
-        bool pasted = false;
-        bool changed = EditorPropertyTable.DragFloat(id, "Scale", ref next, 0.01f, SceneTransformMath.MinimumScale, 100f, "%.3f x",
-            TransformClipboardControls.ResolveWidth(), () =>
+        void DrawPositionOrRotation(TransformField field, string action, (string Input, string Edit) ids)
         {
-            if (TransformClipboardControls.Draw(_objectClipboard, id, ObjectTransformPart.Scale, new Vector3(next), out Vector3 scale,
-                    uniformScale: true))
-            {
-                next = Math.Clamp(scale.X, SceneTransformMath.MinimumScale, 100f);
-                onActivated(-1);
-                pasted = true;
-            }
-        }, borderColor: ThemeColors.AccentPrimary, onActivated: onActivated);
+            Vector3 value = field.Read(snapshot);
 
-        if (changed || pasted)
-        {
-            value = next;
+            if (!DrawTransformClipboardRow(ids.Input, field, ref value))
+                return;
+
+            transform = field.SetPositionOrRotation(snapshot.Transform, field.Snap(value, _gizmo.Settings.TransformSnapSettings));
+            ApplyInspectorTransformEdit(ids.Edit, $"{action} {target}", field.HistoryKind, snapshot, transform, editGroupPivot);
         }
-
-        return changed || pasted;
     }
 
-    private bool DrawTransformClipboardRow(
-        string id,
-        string title,
-        ObjectTransformPart part,
-        ref Vector3 value,
-        float speed,
-        float min,
-        float max,
-        string format,
-        Action<int>? onActivated = null)
+    internal void DrawInspectorRows(InspectorTransformTargets targets, SelectionAxisEditor<ObjectSceneItemSnapshot> axes,
+        IReadOnlyDictionary<Guid, SceneItemSnapshot> activeItems)
     {
-        Vector3 rowValue = value;
-        bool pasted = false;
-        float actionWidth = TransformClipboardControls.ResolveWidth();
-        bool changed = EditorPropertyTable.DragFloat3(
-            id,
-            title,
-            ref rowValue,
-            speed,
-            min,
-            max,
-            format,
-            actionWidth,
-            () =>
+        var selection = targets.Roots;
+        using var disabled = ImRaii.Disabled(targets.Locked);
+        Draw(Position);
+        Draw(Rotation);
+
+        if (targets.CanScale)
+            Draw(Scale);
+
+        void Draw(TransformField field)
+        {
+            InspectorAxes values = targets.GetAxes(field.Read);
+            bool scale = field.Part == ObjectTransformPart.Scale;
+            (float Min, float Max)? range = null;
+            (bool Anchored, bool Uniform) scaleMode = default;
+
+            if (TransformClipboardControls.NextRow(_objectClipboard, field.Label, field.Part, values.Shared,
+                    uniformScale: scale && targets.RequiresUniformScale) is { } paste)
+                ApplySelectionTransform(field, targets, -1, paste, InspectorAxisAction.Set, activeItems);
+
+            axes.Draw(field.Label, EditorPropertyTable.AxisLabels, selection, values,
+                (axis, value, action) => ApplySelectionTransform(field, targets, axis, new Vector3(value), action, activeItems),
+                field.Min, field.Max, field.Speed, ResolveDrag);
+
+            (float Delta, bool Reapply) ResolveDrag(int axis, float rawDelta)
             {
-                if (!TransformClipboardControls.Draw(_objectClipboard, id, part, rowValue, out Vector3 pastedValue))
+                float snapped = SceneTransformSnapUtility.SnapValue(rawDelta, field.SnapStep(_gizmo.Settings.TransformSnapSettings));
+                (bool Anchored, bool Uniform) mode = scale ? (_gizmo.Scaling.Anchored, _gizmo.Scaling.Uniform) : default;
+                bool reapply = mode != scaleMode;
+                if (mode.Uniform != scaleMode.Uniform)
+                    range = null;
+                scaleMode = mode;
+
+                if (snapped == 0f)
+                    return (0f, reapply);
+
+                if (range is not { } limits)
                 {
-                    return;
+                    limits = field.GetDragRange(selection, axis, mode.Uniform);
+
+                    if (scale)
+                        limits.Min = targets.ClampGroupScaleDrag(limits.Min, _gizmo.SupportsScale);
+
+                    range = limits;
                 }
 
-                rowValue = Vector3.Clamp(pastedValue, new Vector3(min), new Vector3(max));
-                onActivated?.Invoke(-1);
-                pasted = true;
-            }, onActivated);
-
-        if (changed || pasted)
-        {
-            value = rowValue;
+                return (Math.Clamp(snapped, limits.Min, limits.Max), reapply);
+            }
         }
-
-        return changed || pasted;
     }
 
-    private Vector3 ApplyPositionSnap(Vector3 position, in SceneSnapBasis basis)
-        => GizmoInputUtility.IsTransformSnapActive(_gizmo.Settings.TransformSnapSettings.PositionEnabled)
-            ? SceneTransformSnapUtility.SnapPosition(position, _gizmo.Settings.TransformSnapSettings.PositionStep, basis)
-            : position;
+    private void ApplySelectionTransform(TransformField field, InspectorTransformTargets targets, int axis, Vector3 input,
+        InspectorAxisAction action, IReadOnlyDictionary<Guid, SceneItemSnapshot> activeItems)
+    {
+        if (action == InspectorAxisAction.Cancel)
+        {
+            ResetSelectionPreview();
+            return;
+        }
 
-    private Vector3 ApplyRotationSnap(Vector3 rotationDegrees)
-        => GizmoInputUtility.IsTransformSnapActive(_gizmo.Settings.TransformSnapSettings.RotationEnabled)
-            ? SceneTransformSnapUtility.SnapRotationDegrees(rotationDegrees, _gizmo.Settings.TransformSnapSettings.RotationStepDegrees)
-            : rotationDegrees;
+        var start = targets.Roots;
+        bool relative = action != InspectorAxisAction.Set;
+        bool samePreview = ReferenceEquals(targets, _preview.Targets);
+        bool preview = relative && (samePreview || targets.Affected.Items.All(x => activeItems.ContainsKey(x.Id)));
 
-    private Vector3 ApplyScaleSnap(Vector3 scale)
-        => GizmoInputUtility.IsTransformSnapActive(_gizmo.Settings.TransformSnapSettings.ScaleEnabled)
-            ? SceneTransformSnapUtility.SnapScale(scale, _gizmo.Settings.TransformSnapSettings.ScaleStep)
-            : Vector3.Max(scale, new Vector3(SceneTransformMath.MinimumScale));
+        if (action == InspectorAxisAction.Drag && !preview)
+            return;
+
+        if (preview && !samePreview)
+        {
+            ResetSelectionPreview();
+            _preview = (targets, _historyCoordinator.BeginInspectorPreview(targets.Affected.Items, targets.Revision), null);
+        }
+
+        if (preview && _preview.Edit is null)
+        {
+            if (action == InspectorAxisAction.Release)
+                ResetSelectionPreview();
+
+            return;
+        }
+
+        SceneScaleEdit[]? scaleEdits = null;
+
+        if (field.Part == ObjectTransformPart.Scale)
+        {
+            scaleEdits = _preview.ScaleEdits ?? CreateScaleEdits(targets, axis);
+
+            if (scaleEdits is null)
+            {
+                ResetSelectionPreview();
+                return;
+            }
+
+            if (preview)
+                _preview.ScaleEdits = scaleEdits;
+        }
+
+        if (!relative)
+            input = Vector3.Clamp(field.Snap(input, _gizmo.Settings.TransformSnapSettings), new Vector3(field.Min), new Vector3(field.Max));
+
+        ObjectSceneItemSnapshot[] roots = new ObjectSceneItemSnapshot[start.Items.Count];
+        for (int i = 0; i < roots.Length; ++i)
+        {
+            ObjectSceneItemSnapshot item = start.Items[i];
+            Vector3 value = input;
+
+            if (axis >= 0)
+            {
+                value = field.Read(item);
+                value[axis] = relative ? value[axis] + input[axis] : input[axis];
+            }
+
+            SceneTransform transform = item.Transform;
+
+            if (scaleEdits is null)
+                transform = field.SetPositionOrRotation(transform, value);
+            else if (!_gizmo.Scaling.TryApplyInspectorEdit(scaleEdits[i], transform, value, axis,
+                         _gizmo.Scaling.UsesInspectorUniform(item, axis), out transform))
+            {
+                ResetSelectionPreview();
+                return;
+            }
+
+            roots[i] = item with { Transform = transform };
+        }
+
+        if (!targets.TryExpand(roots, _gizmo.SupportsScale, out var changes))
+        {
+            ResetSelectionPreview();
+            return;
+        }
+
+        string title = targets.Pivot ? field.PivotTitle : field.Title;
+
+        if (!preview)
+        {
+            _historyCoordinator.TryApplySceneChanges(field.HistoryKind, title, targets.Affected.Items, changes, targets.SelectionIds, targets.Revision);
+            return;
+        }
+
+        SceneEditSession edit = _preview.Edit!;
+        bool applied = edit.Update(changes, out var updated).IsFullyApplied();
+
+        if (action != InspectorAxisAction.Release)
+            return;
+
+        if (applied)
+            _historyCoordinator.TryCommitSceneEdit(edit, field.HistoryKind, title, targets.Affected.Items, updated, targets.SelectionIds, targets.SelectionIds);
+
+        ResetSelectionPreview();
+    }
+
+    private SceneScaleEdit[]? CreateScaleEdits(InspectorTransformTargets targets, int axis)
+    {
+        var items = targets.Roots.Items;
+        var bounds = _gizmo.GetBoundsLookup();
+        var edits = new SceneScaleEdit[items.Count];
+        for (int i = 0; i < items.Count; ++i)
+        {
+            if (!_gizmo.Scaling.TryCreateInspectorEdit(items[i], axis, bounds, out SceneScaleEdit? edit, targets.GetGroupMembers(items[i].Id)))
+                return null;
+
+            edits[i] = edit;
+        }
+
+        return edits;
+    }
+
+    internal void Reset()
+    {
+        EndInspectorScaleEdit();
+        ResetSelectionPreview();
+    }
+
+    private void ResetSelectionPreview()
+    {
+        _preview.Edit?.Dispose();
+        _preview = default;
+    }
+
+    private bool DrawTransformClipboardRow(string id, TransformField field, ref Vector3 value, Action<int>? onActivated = null, bool uniformScale = false)
+    {
+        if (uniformScale)
+            value = new Vector3(value.X);
+
+        Vector3? paste = TransformClipboardControls.NextRow(_objectClipboard, id, field.Part, value, uniformScale);
+        if (paste is { } next)
+        {
+            value = Vector3.Clamp(next, new Vector3(field.Min), new Vector3(field.Max));
+            onActivated?.Invoke(-1);
+        }
+
+        bool changed;
+        if (uniformScale)
+        {
+            using var border = ImRaii.PushColor(ImGuiCol.Border, ThemeColors.AccentPrimary with { W = 0.90f });
+            using var borderSize = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, EditorLayout.Scaled(1f));
+            ImGui.SetNextItemWidth(MathF.Max(1f, ImGui.GetContentRegionAvail().X));
+            float scale = value.X;
+            changed = EditorPropertyTable.DrawFloatInput(id, ref scale, field.Speed, field.Min, field.Max, "%.3f x", onActivated);
+            value = new Vector3(scale);
+        }
+        else
+        {
+            changed = EditorPropertyTable.DrawDragFloat3Inputs(id, ref value, field.Speed, field.Min, field.Max, field.Format,
+                EditorPropertyTable.AxisLabels, onActivated);
+        }
+
+        return changed || paste.HasValue;
+    }
 
     private void ApplyInspectorTransformEdit(string editId, string title, SceneHistoryKind kind, SceneItemSnapshot snapshot, SceneTransform nextTransform, bool editGroupPivot = false)
     {
@@ -230,20 +385,6 @@ internal sealed class SceneTransformEditor
             snapshot with { Transform = nextTransform });
     }
 
-    private SceneTransform ApplyInspectorPositionEdit(string editId, string title, SceneItemSnapshot snapshot, Vector3 position, bool editGroupPivot = false)
-    {
-        var nextTransform = snapshot.Transform with { Position = ApplyPositionSnap(position, GizmoSnapBasisUtility.World) };
-        ApplyInspectorTransformEdit(editId, title, SceneHistoryKind.Move, snapshot, nextTransform, editGroupPivot);
-        return nextTransform;
-    }
-
-    private SceneTransform ApplyInspectorRotationEdit(string editId, string title, SceneItemSnapshot snapshot, Vector3 rotationDegrees, bool editGroupPivot = false)
-    {
-        var nextTransform = snapshot.Transform with { RotationDegrees = ApplyRotationSnap(rotationDegrees) };
-        ApplyInspectorTransformEdit(editId, title, SceneHistoryKind.Transform, snapshot, nextTransform, editGroupPivot);
-        return nextTransform;
-    }
-
     private bool ShouldApplyInspectorScaleEdit(bool changed)
     {
         _scaleEdited |= changed;
@@ -261,20 +402,13 @@ internal sealed class SceneTransformEditor
         _scaleInput = scale;
         _scaleAnchored = _gizmo.Scaling.Anchored;
         _scaleUniform = InspectorUniformScaling;
-        Vector3 nextScale;
 
         if (_scaleAxis >= 0)
-        {
-            Vector3 startScale = start.Transform.Scale;
-            _scaleInput = SceneTransformMath.WithAxisScale(startScale, _scaleAxis, scale[_scaleAxis], _scaleUniform);
-            nextScale = SceneTransformMath.WithAxisScale(startScale, _scaleAxis, ApplyScaleSnap(_scaleInput)[_scaleAxis], _scaleUniform);
-        }
-        else
-        {
-            nextScale = ApplyScaleSnap(scale);
-        }
+            _scaleInput = SceneTransformMath.WithAxisScale(start.Transform.Scale, _scaleAxis, scale[_scaleAxis], _scaleUniform);
 
-        if (!_gizmo.Scaling.TryApplyEdit(edit, start.Transform, nextScale, _scaleUniform, out SceneTransform nextTransform))
+        Vector3 snapped = SceneTransformSnapUtility.SnapScale(_scaleInput, Scale.SnapStep(_gizmo.Settings.TransformSnapSettings));
+
+        if (!_gizmo.Scaling.TryApplyInspectorEdit(edit, start.Transform, snapped, _scaleAxis, _scaleUniform, out SceneTransform nextTransform))
         {
             return snapshot.Transform;
         }

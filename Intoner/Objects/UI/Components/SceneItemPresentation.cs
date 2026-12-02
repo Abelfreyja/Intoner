@@ -1,11 +1,13 @@
-using Intoner.Objects.Api;
 using Dalamud.Interface;
 using Intoner.Displays;
+using Intoner.Objects.Api;
 using Intoner.Objects.Collections;
 using Intoner.Objects.Models;
+using Intoner.Objects.Runtime;
+using Intoner.Objects.UI.Components;
 using Intoner.Objects.Utils;
-using Intoner.Services.Gpu;
 using Intoner.Scene;
+using Intoner.Services.Gpu;
 
 namespace Intoner.Objects.UI;
 
@@ -58,6 +60,66 @@ internal static class SceneItemPresentation
             ? "Monitor"
             : "Window";
 
+    internal static EditorBadge[] BuildLocationBadges(IReadOnlyList<SceneCreationContext> locations, ISceneLocationService worldNames)
+    {
+        if (locations.All(static location => !location.HasLocation))
+        {
+            return [EditorBadge.Label("Location unavailable", FontAwesomeIcon.MapMarkerAlt)];
+        }
+
+        List<EditorBadge> badges = [];
+        var worlds = locations.Select(static location => location.Worlds).Distinct()
+            .Select(selection => DescribeWorldSelection(selection, worldNames)).ToArray();
+        Add("Data center", FontAwesomeIcon.NetworkWired, worlds.Select(static selection => selection.DataCenter));
+
+        if (locations.Any(static location => location.Worlds is not { AllDataCenters: true }))
+        {
+            Add("Worlds", FontAwesomeIcon.Globe, worlds.Select(static selection => selection.Worlds));
+        }
+
+        Add("Territory", FontAwesomeIcon.MapMarkerAlt, locations.Select(TerritoryLabel));
+        Add("Ward", null, locations.Select(static location => location.WardId == 0 ? string.Empty : $"Ward {location.WardId}"));
+
+        if (locations.Any(static location => location.Address.DivisionId == 2))
+        {
+            Add("Division", null, locations.Select(static location => location.Address.DivisionId switch
+            {
+                1 => "Main division",
+                2 => "Subdivision",
+                _ => string.Empty,
+            }));
+        }
+
+        Add("Plot", null, locations.Select(static location => location.HouseId switch
+        {
+            0 => string.Empty,
+            ObjectHousingAddress.ApartmentHouseId => "Apartment",
+            _ => $"Plot {location.HouseId}",
+        }));
+        Add("Room", null, locations.Select(static location => location.RoomId == 0 ? string.Empty : $"Room {location.RoomId}"));
+        return badges.ToArray();
+
+        void Add(string title, FontAwesomeIcon? icon, IEnumerable<string> values)
+        {
+            string[] distinct = values.Distinct(StringComparer.Ordinal).ToArray();
+
+            if (distinct is [""])
+            {
+                return;
+            }
+
+            bool mixed = distinct.Length > 1;
+            string detail = mixed
+                ? string.Join(" / ", distinct.Select(static value => value.Length == 0 ? EditorPropertyTable.MixedValue : value))
+                : distinct[0];
+            string label = mixed && detail.Length > 36 ? $"{title} · {distinct.Length}" : detail;
+            string? textTooltip = mixed ? detail : null;
+            badges.Add(icon is { } badgeIcon
+                ? new EditorBadge(label, Icon: badgeIcon, Tooltip: title, TooltipDetail: detail)
+                : EditorBadge.Label(label, tooltip: textTooltip));
+        }
+    }
+
     internal static (string DataCenter, string Worlds) DescribeWorldSelection(ObjectWorldSelection? selection, ISceneLocationService locations)
     {
         if (selection is null)
@@ -96,15 +158,21 @@ internal static class SceneItemPresentation
         return (string.Join(", ", dataCenters.Order(StringComparer.Ordinal)), string.Join(", ", worlds));
     }
 
-    internal static string ResolveSceneLocationLabel(string? name, uint id, string fallbackPrefix)
+    private static string TerritoryLabel(SceneCreationContext location)
     {
-        if (!string.IsNullOrWhiteSpace(name))
-        {
-            return name;
-        }
+        if (!string.IsNullOrWhiteSpace(location.TerritoryName))
+            return location.TerritoryName;
 
-        return id != 0 ? $"{fallbackPrefix} #{id}" : "Unknown";
+        return location.TerritoryId != 0 ? $"Territory #{location.TerritoryId}" : "Unknown";
     }
+
+    internal static string MoveToPlayerLabel(IReadOnlyList<SceneItemSnapshot> items)
+        => items.Count <= 1 || SceneGroupUtility.ResolveSelectedGroup(items) is not null ? "Move To Player" : "Move Selection To Player";
+
+    internal static EditorBadge KindBadge(ObjectKind? kind, string? quantity = null)
+        => kind is { } value
+            ? new(value.GetDisplayName(), Icon: ResolveObjectKindIcon(value)) { Quantity = quantity }
+            : new("Group", Icon: FontAwesomeIcon.ObjectGroup, Color: EditorColors.GroupAccent) { Quantity = quantity };
 
     internal static FontAwesomeIcon ResolveObjectKindIcon(ObjectKind kind)
         => kind switch

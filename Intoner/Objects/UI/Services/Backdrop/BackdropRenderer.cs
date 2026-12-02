@@ -448,32 +448,10 @@ internal sealed unsafe class BackdropRenderer : GpuUiDeviceResourceHost
         };
         _mirrorSampler = new SamplerState(device, samplerDescription);
 
-        _rasterizerState = new RasterizerState(device, new RasterizerStateDescription
-        {
-            CullMode = CullMode.None,
-            FillMode = FillMode.Solid,
-            IsDepthClipEnabled = false,
-            IsScissorEnabled = false,
-            IsFrontCounterClockwise = false,
-            IsMultisampleEnabled = false,
-        });
-        _scissorRasterizerState = new RasterizerState(device, new RasterizerStateDescription
-        {
-            CullMode = CullMode.None,
-            FillMode = FillMode.Solid,
-            IsDepthClipEnabled = false,
-            IsScissorEnabled = true,
-            IsFrontCounterClockwise = false,
-            IsMultisampleEnabled = false,
-        });
+        _rasterizerState = GpuRenderStateUtility.CreateRasterizerState(device, depthClip: false);
+        _scissorRasterizerState = GpuRenderStateUtility.CreateRasterizerState(device, depthClip: false, scissor: true);
 
-        _depthStencilState = new DepthStencilState(device, new DepthStencilStateDescription
-        {
-            IsDepthEnabled = false,
-            DepthWriteMask = DepthWriteMask.Zero,
-            DepthComparison = Comparison.Always,
-            IsStencilEnabled = false,
-        });
+        _depthStencilState = GpuRenderStateUtility.CreateDepthState(device);
 
         var blendStateDescription = BlendStateDescription.Default();
         blendStateDescription.RenderTarget[0].IsBlendEnabled = false;

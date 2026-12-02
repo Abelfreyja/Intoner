@@ -4,8 +4,6 @@ namespace Intoner.Objects.Runtime;
 
 internal static class ObjectHousingPlotBasisTable
 {
-    public const int PlotCount = 60;
-
     // basis values are from ReMakePlace's Plots.Map table :) (https://github.com/RemakePlace/plugin/blob/master/ReMakePlacePlugin/Util/Plots.cs)
 
     public static bool TryResolve(ObjectHousingDistrict district, int plot, byte blockId, out ObjectHousingPlotBasis basis)

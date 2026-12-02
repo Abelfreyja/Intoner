@@ -19,9 +19,9 @@ internal interface IHistoryCoordinator : IDisposable
     bool TryCenterGroupPivot(SceneGroupSnapshot group);
     /// <summary> edits pivot position and orientation </summary>
     void ApplyInspectorGroupPivotEdit(string editId, string title, SceneGroupSnapshot group, Vector3 position, Vector3 rotationDegrees);
-    /// <summary> applies a checked batch </summary>
+    /// <summary> applies a checked batch, optionally requiring the captured scene revision </summary>
     bool TryApplySceneChanges(SceneHistoryKind kind, string title, IReadOnlyList<SceneItemSnapshot> before,
-        IReadOnlyList<SceneItemSnapshot> after, IReadOnlyList<Guid> selectionAfter);
+        IReadOnlyList<SceneItemSnapshot> after, IReadOnlyList<Guid> selectionAfter, long? expectedPersistentRevision = null);
 
     /// <summary> connects selection callbacks used for history restore and capture </summary>
     /// <param name="captureSelectionIds">reads the current editor selection ids</param>
@@ -35,6 +35,9 @@ internal interface IHistoryCoordinator : IDisposable
     /// <param name="currentContext">the latest object creation context</param>
     /// <returns>true when the location context changed</returns>
     bool RefreshContext(SceneCreationContext currentContext);
+
+    /// <summary> starts a reversible runtime preview for a selection of placed objects </summary>
+    SceneEditSession? BeginInspectorPreview(IReadOnlyList<SceneItemSnapshot> snapshots, long? expectedRevision = null);
 
     /// <summary> forces any pending inspector edits to become one history step </summary>
     void CommitPendingInspectorEdits();
@@ -75,24 +78,16 @@ internal interface IHistoryCoordinator : IDisposable
     /// <returns>true when the collection assignment succeeded and was recorded</returns>
     bool TryAssignObjectCollection(string title, string collectionId, IReadOnlyList<ObjectSnapshot> snapshots);
 
-    /// <summary> tries to move one scene item to the player and record the change </summary>
-    /// <param name="itemId">the scene item id to move</param>
+    /// <summary> moves the selection to the player in one history step </summary>
+    /// <param name="items">the selected scene items</param>
     /// <returns>true when the move succeeded and was recorded</returns>
-    bool TryMoveItemToPlayer(Guid itemId);
+    bool TryMoveItemsToPlayer(IReadOnlyList<SceneItemSnapshot> items);
 
-    /// <summary> changes the selected objects location in one history step </summary>
+    /// <summary> changes each selected object's location in one history step </summary>
     /// <param name="snapshots">the object snapshots shown by the location editor</param>
-    /// <param name="change">the world visibility and optional housing address</param>
-    /// <returns>true when the location change succeeded and was recorded</returns>
-    bool TryChangeObjectLocation(IReadOnlyList<ObjectSnapshot> snapshots, SceneLocationChange change);
-
-    /// <summary> tries to apply one selected object update batch and record the change </summary>
-    /// <param name="kind">main history kind for the update</param>
-    /// <param name="title">display title for the history entry</param>
-    /// <param name="selectedSnapshots">current selected snapshots</param>
-    /// <param name="updateFactory">builds the next snapshot for each selected object</param>
-    /// <returns>true when the batch update succeeded and was recorded</returns>
-    bool TryApplySelectedSnapshotUpdate(SceneHistoryKind kind, string title, IReadOnlyList<ObjectSnapshot> selectedSnapshots, Func<ObjectSnapshot, ObjectSnapshot> updateFactory);
+    /// <param name="changes">the change for each original location</param>
+    /// <returns>true when the location changes succeeded and were recorded</returns>
+    bool TryChangeObjectLocations(IReadOnlyList<ObjectSceneItemSnapshot> snapshots, IReadOnlyDictionary<SceneCreationContext, SceneLocationChange> changes);
 
     /// <summary> tries to apply one selected scene item update batch and record the change </summary>
     /// <param name="kind">main history kind for the update</param>
@@ -100,7 +95,7 @@ internal interface IHistoryCoordinator : IDisposable
     /// <param name="selectedSnapshots">current selected snapshots</param>
     /// <param name="updateFactory">builds the next snapshot for each selected item</param>
     /// <returns>true when the batch update succeeded and was recorded</returns>
-    bool TryApplySceneItemUpdate(SceneHistoryKind kind, string title, IReadOnlyList<SceneItemSnapshot> selectedSnapshots, Func<SceneItemSnapshot, SceneItemSnapshot> updateFactory);
+    bool TryApplySceneItemUpdate<T>(SceneHistoryKind kind, string title, IReadOnlyList<T> selectedSnapshots, Func<T, T> updateFactory) where T : SceneItemSnapshot;
 
     /// <summary> tries to duplicate multiple selected scene items and record the change </summary>
     /// <param name="selectedSnapshots">the selected snapshots to duplicate</param>
@@ -160,6 +155,7 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
     private readonly IDisplayService _displayService;
     private readonly IScenePlacementService _placementService;
     private PendingInspectorEdit? _pendingInspectorEdit;
+    private SceneEditSession? _inspectorPreview;
 
     private Func<IReadOnlyList<Guid>>? _captureSelectionIds;
     private Action<IReadOnlyList<Guid>?>? _applySelectionIds;
@@ -220,9 +216,22 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         return true;
     }
 
+    public SceneEditSession? BeginInspectorPreview(IReadOnlyList<SceneItemSnapshot> snapshots, long? expectedRevision = null)
+    {
+        using Lock.Scope scope = _stateLock.EnterScope();
+        CommitPendingInspectorEdits();
+        if (expectedRevision.HasValue && expectedRevision != _sceneItemService.GetRevisions().Persistent)
+            return null;
+
+        return _inspectorPreview = _sceneItemService.BeginEdit(snapshots);
+    }
+
     public void CommitPendingInspectorEdits()
     {
         using Lock.Scope scope = _stateLock.EnterScope();
+        _inspectorPreview?.Dispose();
+        _inspectorPreview = null;
+
         if (_pendingInspectorEdit is not { } edit)
         {
             return;
@@ -368,42 +377,23 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
             selectionIds);
     }
 
-    public bool TryMoveItemToPlayer(Guid itemId)
+    public bool TryMoveItemsToPlayer(IReadOnlyList<SceneItemSnapshot> items)
     {
         using Lock.Scope scope = _stateLock.EnterScope();
         CommitPendingInspectorEdits();
-        if (!_sceneItemService.TryGetPlacedItem(itemId, out SceneItemSnapshot beforeSnapshot)
-            || !_placementService.TryResolveFromPlayer(out SceneTransform placement))
-        {
+        if (items.Count == 0 || !_sceneItemService.TryResolvePlacedItems(items, out var current)
+            || SceneSelectionTransformMath.HasLockedItems(current) || !_placementService.TryResolveFromPlayer(out SceneTransform placement))
             return false;
-        }
 
-        SceneItemSnapshot requestedSnapshot = beforeSnapshot with
-        {
-            Transform = beforeSnapshot.Transform with
-            {
-                Position = placement.Position,
-                RotationDegrees = placement.RotationDegrees,
-            },
-        };
-        if (beforeSnapshot is SceneGroupSnapshot group)
-            return TryTransformGroup(group, requestedSnapshot.Transform);
-        return TryApplySceneChanges(
-            SceneHistoryKind.Move,
-            "Move Item To Player",
-            [beforeSnapshot],
-            [requestedSnapshot],
-            CaptureCurrentSelectionIds());
-    }
+        SceneItemSnapshot? single = current.Count == 1 ? current[0] : SceneGroupUtility.ResolveSelectedGroup(current);
+        if (single is not null)
+            return TryApplySceneItemUpdate(SceneHistoryKind.Move, "Move Item To Player", [single],
+                item => item with { Transform = item.Transform with { Position = placement.Position, RotationDegrees = placement.RotationDegrees } });
 
-    private bool TryTransformGroup(SceneGroupSnapshot group, SceneTransform transform)
-    {
-        using Lock.Scope scope = _stateLock.EnterScope();
-        CommitPendingInspectorEdits();
-        long revision = _sceneItemService.GetRevisions().Persistent;
-        return TryResolveItemChanges(group, group with { Transform = transform }, out IReadOnlyList<SceneItemSnapshot> before,
-                out IReadOnlyList<SceneItemSnapshot> after)
-            && TryApplySceneChanges(SceneHistoryKind.Transform, "Transform Group", before, after, CaptureCurrentSelectionIds(), revision);
+        Vector3 pivot = SceneSelectionTransformMath.ResolveSelectionPivotPosition(current, new SceneItemBoundsLookup(_sceneItemService.GetBoundsSnapshots()));
+        Vector3 offset = placement.Position - pivot;
+        return TryApplySceneItemUpdate(SceneHistoryKind.Move, "Move Selection To Player", current,
+            item => item with { Transform = item.Transform with { Position = item.Transform.Position + offset } });
     }
 
     public bool TryCenterGroupPivot(SceneGroupSnapshot group)
@@ -440,7 +430,7 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
                 ? _sceneView.GetPlacedObjectSnapshots().Where(snapshot => snapshot.GroupId == group.Id).ToArray()
                 : groupMembers[group.Id].ToArray();
         IReadOnlySet<Guid> scalableMembers = FrozenSet<Guid>.Empty;
-        if (!editGroupPivot && group.Transform != requested.Transform)
+        if (!editGroupPivot && group.Transform.Scale != requested.Transform.Scale)
         {
             HashSet<Guid> scalable = [];
             foreach (ObjectSnapshot member in members)
@@ -456,42 +446,34 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         return SceneGroupUtility.TryPlanChange(group, requested, members, scalableMembers, editGroupPivot, out before, out after);
     }
 
-    public bool TryApplySelectedSnapshotUpdate(SceneHistoryKind kind, string title, IReadOnlyList<ObjectSnapshot> selectedSnapshots, Func<ObjectSnapshot, ObjectSnapshot> updateFactory)
-        => TryApplySceneItemUpdate(
-            kind,
-            title,
-            selectedSnapshots,
-            snapshot => updateFactory((ObjectSnapshot)snapshot));
-
-    public bool TryChangeObjectLocation(IReadOnlyList<ObjectSnapshot> snapshots, SceneLocationChange change)
+    public bool TryChangeObjectLocations(IReadOnlyList<ObjectSceneItemSnapshot> snapshots, IReadOnlyDictionary<SceneCreationContext, SceneLocationChange> changes)
     {
-        if (snapshots.Any(static snapshot => !snapshot.CreatedIn.IsAssigned))
+        if (snapshots.Any(snapshot => !snapshot.CreatedIn.IsAssigned || !changes.ContainsKey(snapshot.CreatedIn)))
         {
             return false;
         }
 
-        return TryApplySelectedSnapshotUpdate(SceneHistoryKind.Organization, "Change Location", snapshots, snapshot =>
+        var groups = snapshots.OfType<SceneGroupSnapshot>().Select(static group => group.Id).ToHashSet();
+        return TryApplySceneItemUpdate(SceneHistoryKind.Organization, "Change Location", snapshots, snapshot =>
         {
-            SceneCreationContext location = change.Apply(snapshot.CreatedIn);
+            SceneCreationContext location = changes[snapshot.CreatedIn].Apply(snapshot.CreatedIn);
 
             if (location == snapshot.CreatedIn)
             {
                 return snapshot;
             }
 
-            return snapshot with
-            {
-                CreatedIn = location,
-                GroupId = location.HasSameLocation(snapshot.CreatedIn) ? snapshot.GroupId : null,
-            };
+            return snapshot is ObjectSnapshot { GroupId: Guid id } member && !groups.Contains(id) && !location.HasSameLocation(snapshot.CreatedIn)
+                ? member with { CreatedIn = location, GroupId = null }
+                : snapshot with { CreatedIn = location };
         });
     }
 
-    public bool TryApplySceneItemUpdate(
+    public bool TryApplySceneItemUpdate<T>(
         SceneHistoryKind kind,
         string title,
-        IReadOnlyList<SceneItemSnapshot> selectedSnapshots,
-        Func<SceneItemSnapshot, SceneItemSnapshot> updateFactory)
+        IReadOnlyList<T> selectedSnapshots,
+        Func<T, T> updateFactory) where T : SceneItemSnapshot
     {
         using Lock.Scope scope = _stateLock.EnterScope();
         if (selectedSnapshots.Count == 0)
@@ -502,22 +484,24 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         CommitPendingInspectorEdits();
         var beforeSnapshots = new List<SceneItemSnapshot>(selectedSnapshots.Count);
         var requestedSnapshots = new List<SceneItemSnapshot>(selectedSnapshots.Count);
-        HashSet<Guid> transformedGroups = kind == SceneHistoryKind.Transform
+        List<SceneItemSnapshot>? unchanged = null;
+        HashSet<Guid> transformedGroups = kind is SceneHistoryKind.Transform or SceneHistoryKind.Move
             ? selectedSnapshots.OfType<SceneGroupSnapshot>().Select(static group => group.Id).ToHashSet()
             : [];
         long? expectedRevision = transformedGroups.Count > 0 ? _sceneItemService.GetRevisions().Persistent : null;
         ILookup<Guid?, ObjectSnapshot>? groupMembers = null;
-        foreach (SceneItemSnapshot snapshot in selectedSnapshots)
+        foreach (T snapshot in selectedSnapshots)
         {
             if (snapshot is ObjectSnapshot { GroupId: { } groupId } && transformedGroups.Contains(groupId))
                 continue;
             SceneItemSnapshot nextSnapshot = updateFactory(snapshot);
             if (Equals(snapshot, nextSnapshot))
             {
+                (unchanged ??= []).Add(snapshot);
                 continue;
             }
 
-            if (snapshot is SceneGroupSnapshot && kind == SceneHistoryKind.Transform)
+            if (snapshot is SceneGroupSnapshot && transformedGroups.Contains(snapshot.Id))
             {
                 groupMembers ??= _sceneView.GetPlacedObjectSnapshots()
                     .Where(member => member.GroupId is Guid id && transformedGroups.Contains(id))
@@ -535,7 +519,9 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
             }
         }
 
-        return TryApplySceneChanges(kind, title, beforeSnapshots, requestedSnapshots, CaptureCurrentSelectionIds(), expectedRevision);
+        IReadOnlyList<Guid> selection = CaptureCurrentSelectionIds();
+        return TryApplySnapshotChanges(beforeSnapshots, requestedSnapshots, out var applied, expectedRevision, unchanged)
+            && TryRecordCompletedAction(kind, title, beforeSnapshots, applied, selection, selection);
     }
 
     public bool TryDuplicateSceneItems(IReadOnlyList<SceneItemSnapshot> selectedSnapshots)
@@ -569,11 +555,7 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
     }
 
     public bool TryApplySceneChanges(SceneHistoryKind kind, string title, IReadOnlyList<SceneItemSnapshot> before,
-        IReadOnlyList<SceneItemSnapshot> after, IReadOnlyList<Guid> selectionAfter)
-        => TryApplySceneChanges(kind, title, before, after, selectionAfter, null);
-
-    private bool TryApplySceneChanges(SceneHistoryKind kind, string title, IReadOnlyList<SceneItemSnapshot> before,
-        IReadOnlyList<SceneItemSnapshot> after, IReadOnlyList<Guid> selectionAfter, long? expectedPersistentRevision)
+        IReadOnlyList<SceneItemSnapshot> after, IReadOnlyList<Guid> selectionAfter, long? expectedPersistentRevision = null)
     {
         using Lock.Scope scope = _stateLock.EnterScope();
         CommitPendingInspectorEdits();
@@ -583,22 +565,16 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
     }
 
     private bool TryApplySnapshotChanges(IReadOnlyList<SceneItemSnapshot> before,
-        IReadOnlyList<SceneItemSnapshot> after, out IReadOnlyList<SceneItemSnapshot> applied, long? expectedPersistentRevision = null)
+        IReadOnlyList<SceneItemSnapshot> after, out IReadOnlyList<SceneItemSnapshot> applied, long? expectedPersistentRevision = null,
+        List<SceneItemSnapshot>? unchanged = null)
     {
-        applied = [];
-        IReadOnlyList<SceneItemSnapshotChange> changes = SceneItemHistoryChanges.Build(before, after);
-        if (changes.Count == 0)
-            return false;
-        HashSet<SceneItemSnapshot> unchanged = [.. before];
-        unchanged.IntersectWith(after);
+        unchanged ??= [];
+        IReadOnlyList<SceneItemSnapshotChange> changes = SceneItemHistoryChanges.Build(before, after, unchanged);
         IReadOnlyList<SceneItemSnapshot> resolved = [];
-        SceneMutationStatus status = unchanged.Count == 0 && !expectedPersistentRevision.HasValue
-            ? _sceneItemService.ApplyChanges(changes, ResolveApplied)
-            : _sceneItemService.ApplyChanges(changes, unchanged, ResolveApplied, expectedPersistentRevision);
-        if (!status.IsApplied())
-            return false;
-        applied = resolved;
-        return true;
+        bool succeeded = changes.Count > 0
+            && _sceneItemService.ApplyChanges(changes, unchanged, ResolveApplied, expectedPersistentRevision).IsApplied();
+        applied = succeeded ? resolved : [];
+        return succeeded;
 
         bool ResolveApplied()
             => _sceneItemService.TryResolvePlacedItems(after, out resolved);
@@ -631,8 +607,9 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
     {
         using Lock.Scope scope = _stateLock.EnterScope();
 
-        if (SceneItemHistoryChanges.Build(beforeSnapshots, requestedSnapshots).Count == 0
-            && ObjectFolderSceneStateUtility.StatesMatch(beforeFolders, afterFolders))
+        bool foldersChanged = !ObjectFolderSceneStateUtility.StatesMatch(beforeFolders, afterFolders);
+
+        if (!foldersChanged && SceneItemHistoryChanges.Build(beforeSnapshots, requestedSnapshots).Count == 0)
         {
             return false;
         }
@@ -648,7 +625,7 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
 
         SceneItemHistoryChange items = CaptureItemHistory(title, beforeSnapshots, applied, stored);
 
-        if (!items.HasChanges && ObjectFolderSceneStateUtility.StatesMatch(beforeFolders, afterFolders))
+        if (!items.HasChanges && !foldersChanged)
         {
             return false;
         }
@@ -661,7 +638,11 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
 
     private SceneItemHistoryChange CaptureItemHistory(string title, IReadOnlyList<SceneItemSnapshot> before,
         IReadOnlyList<SceneItemSnapshot> after, IReadOnlyList<SceneItemSnapshot> stored)
-        => new(_sceneItemService, title, SceneItemHistoryChanges.Build(before, after), before.Intersect(after).ToArray(), stored);
+    {
+        List<SceneItemSnapshot> unchanged = [];
+        var changes = SceneItemHistoryChanges.Build(before, after, unchanged);
+        return new(_sceneItemService, title, changes, unchanged, stored);
+    }
 
     public bool TryCreateDisplay(SceneTransform transform)
     {
@@ -677,6 +658,9 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         IReadOnlyList<Guid>? selectionAfterApply, IReadOnlyList<Guid>? selectionAfterRevert)
     {
         using Lock.Scope scope = _stateLock.EnterScope();
+        if (ReferenceEquals(edit, _inspectorPreview))
+            _inspectorPreview = null;
+
         SceneItemHistoryChange change = CaptureItemHistory(title, beforeSnapshots, afterSnapshots, _sceneItemService.GetStoredItems());
         return edit.Commit().IsApplied() && RecordItemHistory(kind, change, selectionAfterApply, selectionAfterRevert);
     }
@@ -688,11 +672,8 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         IReadOnlyList<SceneItemSnapshot> afterSnapshots,
         IReadOnlyList<Guid>? selectionAfterApply,
         IReadOnlyList<Guid>? selectionAfterRevert)
-    {
-        using Lock.Scope scope = _stateLock.EnterScope();
-        return RecordItemHistory(kind, CaptureItemHistory(title, beforeSnapshots, afterSnapshots, _sceneItemService.GetStoredItems()),
+        => RecordItemHistory(kind, CaptureItemHistory(title, beforeSnapshots, afterSnapshots, _sceneItemService.GetStoredItems()),
             selectionAfterApply, selectionAfterRevert);
-    }
 
     private bool RecordItemHistory(SceneHistoryKind kind, SceneItemHistoryChange change,
         IReadOnlyList<Guid>? selectionAfterApply, IReadOnlyList<Guid>? selectionAfterRevert)
@@ -716,25 +697,17 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         using Lock.Scope scope = _stateLock.EnterScope();
         _historyManager.ActionApplied -= HandleHistoryActionApplied;
         _historyManager.ActionReverted -= HandleHistoryActionReverted;
+        _inspectorPreview?.Dispose();
+        _inspectorPreview = null;
         _pendingInspectorEdit = null;
         DisconnectSelectionHandlers();
     }
 
     private void HandleHistoryActionApplied(ISceneHistoryAction action)
-    {
-        if (action is SelectionHistoryAction selectionAction)
-        {
-            ApplyHistorySelection(selectionAction.SelectionAfterApply);
-        }
-    }
+        => ApplyHistorySelection((action as SelectionHistoryAction)?.SelectionAfterApply);
 
     private void HandleHistoryActionReverted(ISceneHistoryAction action)
-    {
-        if (action is SelectionHistoryAction selectionAction)
-        {
-            ApplyHistorySelection(selectionAction.SelectionAfterRevert);
-        }
-    }
+        => ApplyHistorySelection((action as SelectionHistoryAction)?.SelectionAfterRevert);
 
     private void ApplyHistorySelection(IReadOnlyList<Guid>? selectionIds)
     {

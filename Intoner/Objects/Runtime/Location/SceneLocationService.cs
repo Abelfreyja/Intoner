@@ -2,10 +2,12 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using Intoner.Objects.Api;
+using Intoner.Objects.Runtime;
 using Intoner.Objects.Utils;
 using Intoner.Utils;
 using System.Diagnostics.CodeAnalysis;
 using World = Lumina.Excel.Sheets.World;
+using WorldDCGroupType = Lumina.Excel.Sheets.WorldDCGroupType;
 
 namespace Intoner.Scene;
 
@@ -154,11 +156,11 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
 
                 wardId = house.WardIndex + 1u;
                 houseId = house.PlotIndex + 1u;
-                divisionId = house.PlotIndex >= 30 ? 2u : 1u;
+                divisionId = ObjectHousingAddress.GetPlotDivision(houseId);
 
                 if (house.IsApartment)
                 {
-                    houseId = 100;
+                    houseId = ObjectHousingAddress.ApartmentHouseId;
                     divisionId = house.ApartmentDivision + 1u;
                 }
             }
@@ -182,21 +184,23 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
     private IReadOnlyList<SceneWorldInfo> BuildWorldCatalog()
     {
         List<SceneWorldInfo> publicWorlds = [];
+        var dataCenters = _gameData.GetExcelSheet<WorldDCGroupType>(_gameData.Language);
         foreach (World world in _gameData.GetExcelSheet<World>(_gameData.Language))
         {
-            if (world.RowId == 0 || world.RowId > ushort.MaxValue || !world.DataCenter.IsValid)
+            // Unknown0 is the logical DC. DataCenter groups worlds for regional matching.
+            if (world.RowId == 0 || world.RowId > ushort.MaxValue || !dataCenters.TryGetRow(world.Unknown0, out WorldDCGroupType logicalDc))
             {
                 continue;
             }
 
             string name = world.Name.ToString();
-            string dataCenterName = world.DataCenter.Value.Name.ToString();
+            string dataCenterName = logicalDc.Name.ToString();
             if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(dataCenterName))
             {
                 continue;
             }
 
-            SceneWorldInfo info = new((ushort)world.RowId, name, world.DataCenter.RowId, dataCenterName);
+            SceneWorldInfo info = new((ushort)world.RowId, name, logicalDc.RowId, dataCenterName);
             _worlds.Add(info.Id, info);
             _dataCenters.TryAdd(info.DataCenterId, info.DataCenterName);
             if (world.IsPublic)

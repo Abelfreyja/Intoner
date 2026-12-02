@@ -1,3 +1,4 @@
+using Intoner.Displays;
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
@@ -28,6 +29,9 @@ internal sealed class GizmoScaling(
     public bool UsesUniform(SceneItemSnapshot snapshot, int selectionCount = 1)
         => Uniform || RequiresUniform(snapshot, selectionCount);
 
+    public static bool SupportsInspectorScale(SceneItemSnapshot snapshot)
+        => snapshot is SceneGroupSnapshot or DisplaySnapshot or ObjectSnapshot { Model: BgObjectModel or FurnitureModel or VfxModel };
+
     public bool UsesInspectorUniform(SceneItemSnapshot snapshot, int axis)
         => snapshot is SceneGroupSnapshot || axis >= 0 && Uniform;
 
@@ -52,12 +56,19 @@ internal sealed class GizmoScaling(
     }
 
     public bool TryCreateInspectorEdit(SceneItemSnapshot snapshot, int axis, SceneItemBoundsLookup bounds,
-        [NotNullWhen(true)] out SceneScaleEdit? edit)
+        [NotNullWhen(true)] out SceneScaleEdit? edit, IReadOnlyList<ObjectSnapshot>? groupMembers = null)
     {
-        IReadOnlyList<SceneItemSnapshot> targets = snapshot is SceneGroupSnapshot group
-            ? sceneItems.GetPlacedItems().Where(item => item is ObjectSnapshot member && member.GroupId == group.Id)
-                .Append(snapshot).ToArray()
-            : [snapshot];
+        IReadOnlyList<SceneItemSnapshot> targets;
+        if (snapshot is SceneGroupSnapshot group)
+        {
+            var members = groupMembers ?? sceneItems.GetPlacedItems().OfType<ObjectSnapshot>().Where(item => item.GroupId == group.Id);
+            targets = [.. members, group];
+        }
+        else
+        {
+            targets = [snapshot];
+        }
+
         Vector3 direction = axis >= 0
             ? Vector3.Transform(GizmoAxisUtility.ToUnitVector(GizmoAxisUtility.FromIndex(axis)),
                 SceneTransformMath.CreateRotationQuaternion(snapshot.Transform.RotationDegrees))
@@ -65,9 +76,12 @@ internal sealed class GizmoScaling(
         return TryCreateEdit(targets, bounds, snapshot.Transform.Position, UsesInspectorUniform(snapshot, axis), direction, out edit);
     }
 
-    public bool TryApplyEdit(SceneScaleEdit edit, SceneTransform start, Vector3 scale, bool uniform,
+    public bool TryApplyInspectorEdit(SceneScaleEdit edit, SceneTransform start, Vector3 scale, int axis, bool uniform,
         out SceneTransform transform)
     {
+        if (axis >= 0)
+            scale = SceneTransformMath.WithAxisScale(start.Scale, axis, scale[axis], uniform);
+
         bool anchored = Anchored;
 
         if (!CheckAnchor(edit, uniform, anchored))

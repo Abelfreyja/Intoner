@@ -87,9 +87,6 @@ internal sealed class SceneItemControls
         float? leftInset = null,
         float? rightInset = null)
     {
-        SceneListRow.ColorMarker? colorMarker = TryGetPlacedObjectColorMarker(snapshot, out SceneListRow.ColorMarker resolvedMarker)
-            ? resolvedMarker
-            : null;
         SceneListRow.Item row = new()
         {
             Id = $"placedObjectEntry:{snapshot.Id}",
@@ -103,7 +100,7 @@ internal sealed class SceneItemControls
             Visible = snapshot.Visible,
             Locked = snapshot.Locked,
             Selected = selected,
-            ColorMarker = colorMarker,
+            ColorMarker = GetPlacedObjectColorMarker(snapshot.Model),
             LeftInset = leftInset,
             RightInset = rightInset,
         };
@@ -156,10 +153,11 @@ internal sealed class SceneItemControls
             Accent = EditorColors.GroupAccent, TypeIcon = FontAwesomeIcon.ObjectGroup, TypeLabel = "Group",
             ChildCount = memberCount, Collapsed = collapsed, Selectable = true,
             Selected = _interaction.Selection.Contains(group.Id),
-            Visible = group.Visible, Locked = group.Locked,
+            Locked = group.Locked,
         };
         SceneListRow.FolderResult result = _sceneListRow.DrawFolder(row, metrics, group,
             snapshot => DrawSceneItemContextMenu(snapshot, ResolveContextMenuItems(snapshot)),
+            [SceneListRow.FolderAction.Visibility($"groupVisibility:{group.Id:N}", group.Visible, group.Visible ? "Hide group" : "Show group")],
             leftInset: depth == 0 ? null : metrics.ChildInset * depth,
             rightInset: depth == 0 ? null : metrics.ChildRightInset);
         HandleContextMenuSelection(group, result.RightClicked);
@@ -293,15 +291,10 @@ internal sealed class SceneItemControls
             }
         }
 
-        if (invokedItem is DisplaySnapshot)
-        {
-            bool canMoveToPlayer = contextItems.Count == 1;
-            if (EditorContextMenu.DrawItem(FontAwesomeIcon.Running, "Move To Player", enabled: canMoveToPlayer)
-                && canMoveToPlayer)
-            {
-                _ = _historyCoordinator.TryMoveItemToPlayer(contextItems[0].Id);
-            }
-        }
+        if (invokedItem is DisplaySnapshot
+            && EditorContextMenu.DrawItem(FontAwesomeIcon.Running, SceneItemPresentation.MoveToPlayerLabel(contextItems),
+                enabled: _sceneState.GetEditorSceneData().CanMoveToPlayer(contextItems)))
+            _ = _historyCoordinator.TryMoveItemsToPlayer(contextItems);
 
         EditorContextMenu.DrawSeparator();
 
@@ -406,7 +399,8 @@ internal sealed class SceneItemControls
             return;
         }
 
-        string? selectedFolder = ResolveCommonFolderPath(selectedObjects);
+        string? selectedFolder = selectedObjects.All(item => ObjectFolderUtility.GetItemLayoutId(item) == owner)
+            ? ObjectFolderUtility.GetCommonFolderPath(selectedObjects) : null;
         IReadOnlyList<string> localFolders = _sceneView.GetPlacedFolders(owner);
         if (localFolders.Count > 0)
         {
@@ -427,82 +421,44 @@ internal sealed class SceneItemControls
             => _ = _sceneCommands.TrySetObjectDestinationWithHistory(selectedObjects, layoutId, folderPath);
     }
 
-    private static string? ResolveCommonFolderPath(IReadOnlyList<SceneItemSnapshot> snapshots)
+    private SceneListRow.ColorMarker? GetPlacedObjectColorMarker(ObjectData model)
     {
-        if (snapshots.Count == 0)
+        const float epsilon = 0.001f;
+        switch (model)
         {
-            return null;
-        }
+            case BgObjectModel bg when !NumericsUtility.IsNearlyEqual(bg.DyeColor, Vector4.One, epsilon):
+                return RgbMarker(bg.DyeColor, "Dye Color");
 
-        string folderPath = ObjectFolderUtility.GetItemFolderPath(snapshots[0]);
-        for (var index = 1; index < snapshots.Count; ++index)
-        {
-            if (ObjectFolderUtility.GetItemLayoutId(snapshots[index]) != ObjectFolderUtility.GetItemLayoutId(snapshots[0])
-                || !string.Equals(folderPath, ObjectFolderUtility.GetItemFolderPath(snapshots[index]), StringComparison.OrdinalIgnoreCase))
-            {
+            case FurnitureModel furniture when furniture.Color.UseCustomColor:
+                Vector4 color = furniture.Color.CustomColor;
+                var rgb = ColorUtility.ToOpaqueByteColor(color);
+                string label = $"{rgb.R}, {rgb.G}, {rgb.B}";
+                return new(ColorUtility.ClampOpaqueNormalizedColor(color), label, $"Custom Color: {label}");
+
+            case FurnitureModel furniture when furniture.Color.StainId != 0:
+                var stain = FurnitureStainSelector.Find(_furnitureStainService.GetStains(), furniture.Color.StainId);
+                string finish = stain.IsMetallic ? "glossy" : "matte";
+                return new(stain.PreviewColor, $"{stain.Id:000} | {stain.Name}", $"Stain {stain.Id:000}: {stain.Name} ({finish})");
+
+            case LightModel light when !NumericsUtility.IsNearlyEqual(light.Color, LightModel.DefaultColor, epsilon):
+                return RgbMarker(new(light.GetDisplayColor(), 1f), "Light Color");
+
+            default:
                 return null;
-            }
         }
 
-        return folderPath;
-    }
-
-    private bool TryGetPlacedObjectColorMarker(ObjectSnapshot snapshot, out SceneListRow.ColorMarker marker)
-    {
-        switch (snapshot.Model)
+        static SceneListRow.ColorMarker RgbMarker(Vector4 color, string title)
         {
-            case BgObjectModel bgObjectModel when !IsApproximatelyDefault(bgObjectModel.DyeColor, Vector4.One):
-                string dyeColorLabel = FormatColorLabel(bgObjectModel.DyeColor);
-                marker = new SceneListRow.ColorMarker(
-                    ThemeColors.Color(
-                        Math.Clamp(bgObjectModel.DyeColor.X, 0f, 1f),
-                        Math.Clamp(bgObjectModel.DyeColor.Y, 0f, 1f),
-                        Math.Clamp(bgObjectModel.DyeColor.Z, 0f, 1f),
-                        1f),
-                    dyeColorLabel,
-                    $"Dye Color: {dyeColorLabel}");
-                return true;
-
-            case FurnitureModel furnitureModel when furnitureModel.Color.UseCustomColor:
-                var customColorLabel = FormatByteColorLabel(furnitureModel.Color.CustomColor);
-                marker = new SceneListRow.ColorMarker(
-                    ThemeColors.Color(
-                        Math.Clamp(furnitureModel.Color.CustomColor.X, 0f, 1f),
-                        Math.Clamp(furnitureModel.Color.CustomColor.Y, 0f, 1f),
-                        Math.Clamp(furnitureModel.Color.CustomColor.Z, 0f, 1f),
-                        1f),
-                    customColorLabel,
-                    $"Custom Color: {customColorLabel}");
-                return true;
-
-            case FurnitureModel furnitureModel when furnitureModel.Color.StainId != 0:
-                var stain = FurnitureStainSelector.Find(_furnitureStainService.GetStains(), furnitureModel.Color.StainId);
-                var finish = stain.IsMetallic ? "glossy" : "matte";
-                marker = new SceneListRow.ColorMarker(
-                    stain.PreviewColor,
-                    $"{stain.Id:000} | {stain.Name}",
-                    $"Stain {stain.Id:000}: {stain.Name} ({finish})");
-                return true;
-
-            case LightModel lightModel when !IsApproximatelyDefault(lightModel.Color, new Vector3(20f, 20f, 20f)):
-                var lightColor = Vector3.SquareRoot(lightModel.Color / 6f);
-                string lightColorLabel = FormatColorLabel(lightColor);
-                marker = new SceneListRow.ColorMarker(
-                    ThemeColors.Color(
-                        Math.Clamp(lightColor.X, 0f, 1f),
-                        Math.Clamp(lightColor.Y, 0f, 1f),
-                        Math.Clamp(lightColor.Z, 0f, 1f),
-                        1f),
-                    lightColorLabel,
-                    $"Light Color: {lightColorLabel}");
-                return true;
+            string label = $"{color.X:0.##}, {color.Y:0.##}, {color.Z:0.##}";
+            return new(ColorUtility.ClampOpaqueNormalizedColor(color), label, $"{title}: {label}");
         }
-
-        marker = default;
-        return false;
     }
 
-    internal EditorHeroCard.Actions GetSelectedObjectActions(bool selectedActive, SceneItemSnapshot? selected)
+    internal EditorIconButton.Item MoveToPlayerAction(IReadOnlyList<SceneItemSnapshot> items)
+        => new("objectMoveToPlayer", FontAwesomeIcon.Running,
+            SceneItemPresentation.MoveToPlayerLabel(items), _sceneState.GetEditorSceneData().CanMoveToPlayer(items));
+
+    internal EditorHeroCard.Actions GetSelectedObjectActions(SceneItemSnapshot? selected)
     {
         IReadOnlyList<SceneItemSnapshot> items = _sceneState.ResolveSelectedCurrentItems();
         bool hasSelection = items.Count > 0;
@@ -516,7 +472,7 @@ internal sealed class SceneItemControls
             _selectedActions.Add(new("groupUngroup", FontAwesomeIcon.ObjectUngroup, "Ungroup"));
         else if (selected is ObjectSnapshot)
             _selectedActions.Add(new("objectGroup", FontAwesomeIcon.ObjectGroup, "Group Objects", SceneEditorCommands.CanGroupItems(items)));
-        _selectedActions.Add(new("objectMoveToPlayer", FontAwesomeIcon.Running, "Move To Player", hasSelection && selectedActive));
+        _selectedActions.Add(MoveToPlayerAction(items));
         if (selected is SceneGroupSnapshot group)
             _selectedActions.Add(new("groupCenterPivot", FontAwesomeIcon.Crosshairs, "Center Group Pivot", !group.Locked));
         _selectedActions.Add(new("objectToggleSelectedLock", allLocked ? FontAwesomeIcon.Unlock : FontAwesomeIcon.Lock,
@@ -544,8 +500,7 @@ internal sealed class SceneItemControls
                 _ = _historyCoordinator.TryDuplicateSceneItems(items);
                 break;
             case "objectMoveToPlayer":
-                if (_interaction.Selection.PrimaryItemId is { } itemId)
-                    _ = _historyCoordinator.TryMoveItemToPlayer(itemId);
+                _ = _historyCoordinator.TryMoveItemsToPlayer(items);
                 break;
             case "objectToggleSelectedLock":
                 _ = _sceneCommands.TrySetSceneItemsLockedWithHistory(items, !items.All(static item => item.Locked));
@@ -566,18 +521,4 @@ internal sealed class SceneItemControls
         }
     }
 
-    private static bool IsApproximatelyDefault(Vector4 value, Vector4 expected, float epsilon = 0.001f)
-        => NumericsUtility.IsNearlyEqual(value, expected, epsilon);
-
-    private static bool IsApproximatelyDefault(Vector3 value, Vector3 expected, float epsilon = 0.001f)
-        => NumericsUtility.IsNearlyEqual(value, expected, epsilon);
-
-    private static string FormatColorLabel(Vector4 color)
-        => FormatColorLabel(new Vector3(color.X, color.Y, color.Z));
-
-    private static string FormatColorLabel(Vector3 color)
-        => $"{color.X:0.##}, {color.Y:0.##}, {color.Z:0.##}";
-
-    private static string FormatByteColorLabel(Vector4 color)
-        => $"{ColorUtility.ToRoundedByteComponent(color.X)}, {ColorUtility.ToRoundedByteComponent(color.Y)}, {ColorUtility.ToRoundedByteComponent(color.Z)}";
 }

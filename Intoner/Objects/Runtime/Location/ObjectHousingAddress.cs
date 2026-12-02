@@ -15,6 +15,15 @@ internal enum ObjectHousingDistrict
 
 internal static class ObjectHousingAddress
 {
+    public const int WardCount = 30;
+    private const int PlotsPerDivision = 30;
+    public const int PlotsPerWard = 2 * PlotsPerDivision;
+    public const int ApartmentHouseId = 100;
+    public const int ApartmentsPerDivision = 90;
+    public const int ChambersPerHouse = 512;
+
+    public static uint GetPlotDivision(uint plot) => plot > PlotsPerDivision ? 2u : 1u;
+
     public static ObjectHousingSize GetSize(ObjectHousingDistrict district, int plot)
     {
         int normalizedPlot = NormalizePlot(plot);
@@ -54,7 +63,7 @@ internal static class ObjectHousingAddress
 
     public static SceneLocationAddress Normalize(SceneLocationAddress location)
     {
-        if (location.DivisionId != 0 || location.HouseId is < 1 or > 60)
+        if (location.DivisionId != 0 || location.HouseId is < 1 or > PlotsPerWard)
         {
             return location;
         }
@@ -63,7 +72,7 @@ internal static class ObjectHousingAddress
         {
             if (district.IsHouse(location.TerritoryId) || location.TerritoryId == district.Chamber || location.TerritoryId == district.Workshop)
             {
-                return location with { DivisionId = location.HouseId > 30 ? 2u : 1u };
+                return location with { DivisionId = GetPlotDivision(location.HouseId) };
             }
         }
 
@@ -75,7 +84,7 @@ internal static class ObjectHousingAddress
         territoryId = 0;
         location = Normalize(location);
 
-        if (location.WardId is < 1 or > 30 || location.DivisionId is < 1 or > 2)
+        if (location.WardId is < 1 or > WardCount || location.DivisionId is < 1 or > 2)
         {
             return false;
         }
@@ -90,7 +99,7 @@ internal static class ObjectHousingAddress
 
             if (location.TerritoryId == district.Apartment)
             {
-                if (location.HouseId != 100 || location.RoomId is < 1 or > 90)
+                if (location.HouseId != ApartmentHouseId || location.RoomId is < 1 or > ApartmentsPerDivision)
                 {
                     return false;
                 }
@@ -107,9 +116,9 @@ internal static class ObjectHousingAddress
                 continue;
             }
 
-            if (location.HouseId is < 1 or > 60
-                || location.DivisionId != (location.HouseId > 30 ? 2u : 1u)
-                || (chamber ? location.RoomId is < 1 or > 512 : location.RoomId != 0))
+            if (location.HouseId is < 1 or > PlotsPerWard
+                || location.DivisionId != GetPlotDivision(location.HouseId)
+                || (chamber ? location.RoomId is < 1 or > ChambersPerHouse : location.RoomId != 0))
             {
                 return false;
             }
@@ -152,8 +161,8 @@ internal static class ObjectHousingAddress
     }
 
     private static int NormalizePlot(int plot)
-        => plot > 30
-            ? plot - 30
+        => plot > PlotsPerDivision
+            ? plot - PlotsPerDivision
             : plot;
 
     private static bool IsLargePlot(ObjectHousingDistrict district, int plot)

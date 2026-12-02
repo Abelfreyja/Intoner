@@ -18,17 +18,16 @@ internal sealed class FurnitureStainSelector
     public string Filter => _filter;
 
     /// <summary> draws a stain row in the current property table and returns whether the selection changed </summary>
-    public bool Draw(string label, string idSuffix, IReadOnlyList<FurnitureStainOption> stains, ref byte currentStainId)
+    public bool Draw(EditorPropertyLabel label, IReadOnlyList<FurnitureStainOption> stains, ref byte currentStainId, bool mixed = false)
     {
         EditorPropertyTable.NextRow(label);
-        FurnitureStainOption current = Find(stains, currentStainId);
+        FurnitureStainOption current = mixed ? default : Find(stains, currentStainId);
+        FurnitureStainOption? selection = null;
         float scale = ImGuiHelpers.GlobalScale;
         float comboWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        Vector2 comboMin = ImGui.GetCursorScreenPos();
-        Vector2 comboSize = new(comboWidth, ImGui.GetFrameHeight());
         float inset = 16f * scale;
         float gap = 4f * scale;
-        Vector2 workSize = ImGui.GetMainViewport().WorkSize;
+        Vector2 workSize = ImGui.GetWindowViewport().WorkSize;
         float popupWidth = MathF.Min(MathF.Max(comboWidth, 316f * scale), MathF.Max(1f, workSize.X - inset));
         float gridWidth = MathF.Max(1f, popupWidth - inset * 2f);
         int columns = Math.Max(1, (int)((gridWidth + gap) / (32f * scale + gap)));
@@ -41,21 +40,31 @@ internal sealed class FurnitureStainSelector
         ImGui.SetNextWindowSizeConstraints(popupSize, popupSize);
         using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(inset, ImGui.GetStyle().FramePadding.Y)))
         using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(inset)))
-        using (var combo = ImRaii.Combo($"##{label}_{idSuffix}", string.Empty))
+        using (var combo = EditorFieldFrame.Combo("##furnitureStain", mixed ? null : string.Empty))
         {
             if (combo)
             {
-                current = DrawPopup(idSuffix, stains, columns, edge, current.DuplicateOf ?? current.Id) ?? current;
+                selection = DrawPopup(stains, columns, edge, mixed ? null : current.DuplicateOf ?? current.Id);
             }
         }
 
-        bool changed = currentStainId != current.Id;
+        if (mixed && selection is null)
+        {
+            return false;
+        }
+
+        current = selection ?? current;
+        bool changed = mixed || currentStainId != current.Id;
         currentStainId = current.Id;
-        DrawPreview(comboMin, comboSize, current);
+        if (!mixed && ImGui.IsItemVisible())
+        {
+            DrawPreview(current);
+        }
+
         return changed;
     }
 
-    private FurnitureStainOption? DrawPopup(string idSuffix, IReadOnlyList<FurnitureStainOption> stains, int columns, float edge, byte selectedStainId)
+    private FurnitureStainOption? DrawPopup(IReadOnlyList<FurnitureStainOption> stains, int columns, float edge, byte? selectedStainId)
     {
         bool appearing = ImGui.IsWindowAppearing();
         if (appearing)
@@ -64,7 +73,7 @@ internal sealed class FurnitureStainSelector
         }
 
         _ = EditorSearchField.Draw(
-            $"{idSuffix}_stain_filter", ref _filter,
+            "stainFilter", ref _filter,
             new EditorSearchFieldOptions("Search dyes", ThemeColors.AccentPrimary));
         bool filterChanged = UpdateFilter(stains);
         ImGui.SetCursorPosY(ImGui.GetItemRectMax().Y - ImGui.GetWindowPos().Y + 8f * ImGuiHelpers.GlobalScale);
@@ -73,7 +82,7 @@ internal sealed class FurnitureStainSelector
 
         using var scrollbar = ImRaii.PushStyle(ImGuiStyleVar.ScrollbarSize, 6f * ImGuiHelpers.GlobalScale);
         using var padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, Vector2.Zero);
-        using var child = ImRaii.Child($"##{idSuffix}_stain_list", paletteSize, false);
+        using var child = ImRaii.Child("##stainList", paletteSize, false);
         if (!child)
         {
             return null;
@@ -87,7 +96,7 @@ internal sealed class FurnitureStainSelector
         return DrawPalette(appearing, columns, edge, selectedStainId);
     }
 
-    private FurnitureStainOption? DrawPalette(bool appearing, int columns, float edge, byte selectedStainId)
+    private FurnitureStainOption? DrawPalette(bool appearing, int columns, float edge, byte? selectedStainId)
     {
         if (_filteredStains.Count == 0)
         {
@@ -179,8 +188,10 @@ internal sealed class FurnitureStainSelector
         return true;
     }
 
-    private static void DrawPreview(Vector2 min, Vector2 size, FurnitureStainOption stain)
+    private static void DrawPreview(FurnitureStainOption stain)
     {
+        Vector2 min = ImGui.GetItemRectMin();
+        Vector2 size = ImGui.GetItemRectSize();
         float scale = ImGuiHelpers.GlobalScale;
         float inset = 6f * scale;
         float edge = MathF.Max(1f, size.Y - 8f * scale);

@@ -706,23 +706,9 @@ internal sealed unsafe partial class EdgeGlowRenderer : GpuUiDeviceResourceHost
         };
         _samplerState = new SamplerState(device, samplerDescription);
 
-        _rasterizerState = new RasterizerState(device, new RasterizerStateDescription
-        {
-            CullMode = CullMode.None,
-            FillMode = FillMode.Solid,
-            IsDepthClipEnabled = false,
-            IsScissorEnabled = false,
-            IsFrontCounterClockwise = false,
-            IsMultisampleEnabled = false,
-        });
+        _rasterizerState = GpuRenderStateUtility.CreateRasterizerState(device, depthClip: false);
 
-        _depthStencilState = new DepthStencilState(device, new DepthStencilStateDescription
-        {
-            IsDepthEnabled = false,
-            DepthWriteMask = DepthWriteMask.Zero,
-            DepthComparison = Comparison.Always,
-            IsStencilEnabled = false,
-        });
+        _depthStencilState = GpuRenderStateUtility.CreateDepthState(device);
 
         var blendStateDescription = BlendStateDescription.Default();
         blendStateDescription.RenderTarget[0].IsBlendEnabled = false;

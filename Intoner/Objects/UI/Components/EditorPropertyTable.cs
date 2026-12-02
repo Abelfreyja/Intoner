@@ -1,16 +1,44 @@
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using Intoner.Objects.Models;
+using Intoner.Scene;
 using Intoner.UI;
 using System.Numerics;
 
 namespace Intoner.Objects.UI.Components;
 
+internal readonly record struct EditorPropertyLabel(string Text, IReadOnlyList<SceneItemSnapshot>? AppliesTo = null,
+    int SelectedCount = 0, ObjectKind? Kind = null)
+{
+    public static implicit operator EditorPropertyLabel(string text) => new(text);
+
+    public void DrawScopeTooltip()
+    {
+        if (AppliesTo is not { } items)
+            return;
+
+        const int maxNames = 5;
+        string names = string.Join("\n", items.Take(maxNames).Select(static item => item.Name));
+        if (items.Count > maxNames)
+            names += $"\n+{items.Count - maxNames} more";
+
+        string selected = Kind is { } type ? $"{type.GetDisplayName()} objects" : "items";
+        IntonerTooltip.DrawDescription(FontAwesomeIcon.InfoCircle, $"Applies to {items.Count} of {SelectedCount} selected {selected}", names);
+    }
+}
+
 internal static class EditorPropertyTable
 {
+    public const string MixedValue = "-";
+    internal static readonly IReadOnlyList<string> AxisLabels = ["X", "Y", "Z"];
+    internal static readonly IReadOnlyList<string> ColorLabels = ["R", "G", "B"];
     private static readonly Vector4 AxisXColor = new(0.95f, 0.42f, 0.42f, 0.95f);
     private static readonly Vector4 AxisYColor = new(0.46f, 0.84f, 0.52f, 0.95f);
     private static readonly Vector4 AxisZColor = new(0.46f, 0.66f, 1.00f, 0.95f);
+
+    internal static Vector4 AxisColor(int axis) => axis switch { 0 => AxisXColor, 1 => AxisYColor, _ => AxisZColor };
 
     public static ImRaiiScope.TableScope Begin(string id)
     {
@@ -33,7 +61,7 @@ internal static class EditorPropertyTable
         return table;
     }
 
-    public static void NextRow(string title, float actionWidth = 0f, Action? drawActions = null, string? originalValue = null)
+    public static void NextRow(EditorPropertyLabel title, float actionWidth = 0f, Action? drawActions = null, string? originalValue = null)
     {
         ImGui.TableNextRow(ImGuiTableRowFlags.None, ImGui.GetFrameHeight() + (2f * ImGuiHelpers.GlobalScale));
         ImGui.TableNextColumn();
@@ -44,18 +72,24 @@ internal static class EditorPropertyTable
         ImGui.SetNextItemWidth(-1f);
     }
 
-    private static void DrawLabel(string title, float actionWidth, Action? drawActions, string? originalValue)
+    private static void DrawLabel(EditorPropertyLabel title, float actionWidth, Action? drawActions, string? originalValue)
     {
         float startX = ImGui.GetCursorPosX();
-        float availableWidth = ImGui.GetContentRegionAvail().X;
+        float actionX = startX + MathF.Max(0f, ImGui.GetContentRegionAvail().X - actionWidth);
+        float hintWidth = ImGui.GetTextLineHeight();
+        float gap = EditorLayout.Scaled(4f);
+        float hintX = MathF.Max(startX, actionX - hintWidth - (actionWidth > 0f ? gap : 0f));
+        string text = originalValue is null ? title.Text : $"{title.Text} *";
+        if (title.AppliesTo is not null)
+            text = EditorTextUtility.ClipTextToWidth(text, MathF.Max(0f, hintX - startX - gap));
 
         if (originalValue is null)
         {
-            ImGui.TextUnformatted(title);
+            ImGui.TextUnformatted(text);
         }
         else
         {
-            ImGui.TextColored(ThemeColors.AccentPrimary, $"{title} *");
+            ImGui.TextColored(ThemeColors.AccentPrimary, text);
 
             if (ImGui.IsItemHovered())
             {
@@ -63,128 +97,136 @@ internal static class EditorPropertyTable
             }
         }
 
+        if (title.AppliesTo is not null)
+        {
+            bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(hintX);
+            ImGui.Dummy(new Vector2(hintWidth, ImGui.GetFrameHeight()));
+            EditorIcon.DrawCentered(ImGui.GetWindowDrawList(), FontAwesomeIcon.InfoCircle,
+                ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), ThemeColors.TextDisabled);
+            if (hovered || ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                title.DrawScopeTooltip();
+        }
+
         if (drawActions is null || actionWidth <= 0f)
         {
             return;
         }
 
-        float actionX = startX + MathF.Max(0f, availableWidth - actionWidth);
         ImGui.SameLine();
         ImGui.SetCursorPosX(actionX);
         drawActions();
     }
 
-    public static bool Checkbox(string id, string title, ref bool value)
+    public static bool Checkbox(string id, EditorPropertyLabel title, ref bool value, bool mixed = false, string? originalValue = null)
     {
-        NextRow(title);
-        return ImGui.Checkbox($"##{id}", ref value);
+        NextRow(title, originalValue: originalValue);
+
+        if (!mixed)
+            return EditorFieldFrame.FinishInput(ImGui.Checkbox($"##{id}", ref value));
+
+        uint flags = 1u;
+        bool changed = EditorFieldFrame.FinishInput(ImGui.CheckboxFlags($"##{id}", ref flags, 3u));
+
+        if (changed)
+            value = flags == 3u;
+
+        return changed;
     }
 
     public static bool InputText(string id, string title, ref string value, int maxLength)
     {
         NextRow(title);
         value ??= string.Empty;
-        return ImGui.InputText($"##{id}", ref value, maxLength);
+        return EditorFieldFrame.InputText($"##{id}", ref value, maxLength);
     }
 
-    public static bool SliderFloat(string id, string title, ref float value, float min, float max, string format)
+    public static bool FloatRow(string id, string title, ref float value, float min, float max, string format, float dragSpeed = 0f)
     {
         NextRow(title);
-        return ImGui.SliderFloat($"##{id}", ref value, min, max, format);
+
+        if (dragSpeed > 0f)
+        {
+            ImGui.SetNextItemWidth(MathF.Max(1f, ImGui.GetContentRegionAvail().X));
+            return EditorFieldFrame.FinishInput(ImGui.DragFloat($"##{id}", ref value, dragSpeed, min, max, format));
+        }
+
+        return EditorFieldFrame.FinishInput(ImGui.SliderFloat($"##{id}", ref value, min, max, format));
     }
 
-    public static bool DragFloat(string id, string title, ref float value, float speed, float min, float max, string format,
-        float actionWidth = 0f, Action? drawActions = null, Vector4? borderColor = null, Action<int>? onActivated = null)
+    public static bool FloatRow(string id, string title, ref Vector2 value, float min, float max, string format = "%.3f", float dragSpeed = 0f)
     {
-        NextRow(title, actionWidth, drawActions);
-        return DrawFloatInput(id, ref value, speed, min, max, format, MathF.Max(1f, ImGui.GetContentRegionAvail().X), borderColor, onActivated);
+        NextRow(title);
+        bool changed = dragSpeed > 0f
+            ? ImGui.DragFloat2($"##{id}", ref value, dragSpeed, min, max, format)
+            : ImGui.SliderFloat2($"##{id}", ref value, min, max, format);
+        return EditorFieldFrame.FinishInput(changed, paired: true);
     }
 
-    public static bool DragFloat3(
-        string id,
-        string title,
-        ref Vector3 value,
-        float speed,
-        float min,
-        float max,
-        string format,
-        float actionWidth = 0f,
-        Action? drawActions = null,
-        Action<int>? onActivated = null)
+    internal static bool DrawDragFloat3Inputs(string id, ref Vector3 value, float speed, float min, float max, string format, IReadOnlyList<string> labels, Action<int>? onActivated = null)
     {
-        NextRow(title, actionWidth, drawActions);
-        return DrawDragFloat3Inputs(id, ref value, speed, min, max, format, onActivated);
+        Vector3 next = value;
+        bool changed = false;
+        DrawAxisInputs(labels, 0.90f, axis =>
+        {
+            float component = next[axis];
+            char suffix = char.ToLowerInvariant(labels[axis][0]);
+            string inputId = $"{id}_{suffix}";
+            changed |= DrawFloatInput(inputId, ref component, speed, min, max, format, onActivated, axis);
+            next[axis] = component;
+        });
+        value = next;
+        return changed;
     }
 
-    private static bool DrawDragFloat3Inputs(string id, ref Vector3 value, float speed, float min, float max, string format, Action<int>? onActivated)
+    internal static void DrawAxisInputs(IReadOnlyList<string> labels, float borderAlpha, Action<int> draw)
     {
         using var group = ImRaii.Group();
-        float x = value.X;
-        float y = value.Y;
-        float z = value.Z;
-        bool changed = false;
-        float axisGap = 6f * ImGuiHelpers.GlobalScale;
-        float axisValueGap = 3f * ImGuiHelpers.GlobalScale;
-        float axisLabelWidth = MathF.Ceiling(ImGui.CalcTextSize("X").X);
-        float availableWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        float inputWidth = MathF.Max(1f, (availableWidth - (axisLabelWidth * 3f) - (axisGap * 2f) - (axisValueGap * 3f)) / 3f);
-        float minimumInputWidth = MathF.Max(56f * ImGuiHelpers.GlobalScale, ImGui.CalcTextSize("0.000").X + ImGui.GetStyle().FramePadding.X * 2f);
-        if (inputWidth < minimumInputWidth)
+        float gap = EditorLayout.Scaled(6f);
+        float labelGap = EditorLayout.Scaled(3f);
+        float labelWidth = 0;
+        foreach (string label in labels)
+            labelWidth = MathF.Max(labelWidth, MathF.Ceiling(ImGui.CalcTextSize(label).X));
+
+        float available = ImGui.GetContentRegionAvail().X;
+        float width = MathF.Floor((available - 2 * gap) / 3 - labelWidth - labelGap);
+        bool stacked = width < MathF.Max(EditorLayout.Scaled(56f), ImGui.CalcTextSize("0.000").X + ImGui.GetStyle().FramePadding.X * 2);
+
+        if (stacked)
+            width = MathF.Max(1f, available - labelWidth - labelGap);
+
+        using var borderSize = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, ImGuiHelpers.GlobalScale);
+        for (int axis = 0; axis < 3; ++axis)
         {
-            inputWidth = MathF.Max(1f, availableWidth - axisLabelWidth - axisValueGap);
-            axisGap = 0f;
-        }
+            if (axis > 0 && !stacked)
+                ImGui.SameLine(0, gap);
 
-        DrawAxis($"{id}_x", "X", 0, AxisXColor, ref x, 0f);
-        DrawAxis($"{id}_y", "Y", 1, AxisYColor, ref y, axisGap);
-        DrawAxis($"{id}_z", "Z", 2, AxisZColor, ref z, axisGap);
-
-        if (!changed)
-        {
-            return false;
-        }
-
-        value = new Vector3(x, y, z);
-        return true;
-
-        void DrawAxis(string inputId, string axis, int axisIndex, Vector4 color, ref float axisValue, float leadingGap)
-        {
-            if (leadingGap > 0f)
-            {
-                ImGui.SameLine(0f, leadingGap);
-            }
-
+            Vector4 color = AxisColor(axis);
             ImGui.AlignTextToFramePadding();
-            using (ImRaii.PushColor(ImGuiCol.Text, color))
-            {
-                ImGui.TextUnformatted(axis);
-            }
-
-            ImGui.SameLine(0f, axisValueGap);
-            changed |= DrawFloatInput(inputId, ref axisValue, speed, min, max, format, inputWidth, color, onActivated, axisIndex);
+            ImGui.TextColored(color, labels[axis]);
+            ImGui.SameLine(0, labelGap);
+            using var border = ImRaii.PushColor(ImGuiCol.Border, color with { W = borderAlpha });
+            ImGui.SetNextItemWidth(width);
+            draw(axis);
         }
     }
 
-    private static bool DrawFloatInput(string id, ref float value, float speed, float min, float max, string format,
-        float inputWidth, Vector4? borderColor, Action<int>? onActivated, int axis = -1)
+    internal static bool DrawFloatInput(string id, ref float value, float speed, float min, float max, string format,
+        Action<int>? onActivated, int axis = -1)
     {
-        ImGui.SetNextItemWidth(inputWidth);
-        using var border = ImRaii.PushColor(ImGuiCol.Border, (borderColor ?? ThemeColors.Border) with { W = 0.90f }, borderColor.HasValue);
-        using var borderSize = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, ImGuiHelpers.GlobalScale, borderColor.HasValue);
         bool changed = ImGui.DragFloat($"##{id}", ref value, speed, min, max, format);
 
-        if (ImGui.IsItemActivated())
-        {
-            onActivated?.Invoke(axis);
-        }
+        if (onActivated is not null && ImGui.IsItemActivated())
+            onActivated(axis);
 
         return changed;
     }
 
-    public static bool EnumRow<T>(string id, string title, ref T current) where T : struct, Enum
+    public static bool EnumRow<T>(string id, EditorPropertyLabel title, ref T current, bool mixed = false) where T : struct, Enum
     {
         NextRow(title);
-        using var combo = ImRaii.Combo($"##{id}", current.ToString());
+        using var combo = EditorFieldFrame.Combo($"##{id}", mixed ? null : current.ToString());
         if (!combo)
         {
             return false;
@@ -193,8 +235,8 @@ internal static class EditorPropertyTable
         bool changed = false;
         foreach (T value in Enum.GetValues<T>())
         {
-            bool selected = EqualityComparer<T>.Default.Equals(current, value);
-            if (ImGui.Selectable(value.ToString(), selected))
+            bool selected = !mixed && EqualityComparer<T>.Default.Equals(current, value);
+            if (ImGui.Selectable(value.ToString(), selected) && !selected)
             {
                 current = value;
                 changed = true;

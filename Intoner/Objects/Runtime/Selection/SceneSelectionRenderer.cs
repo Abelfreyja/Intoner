@@ -54,29 +54,9 @@ internal sealed class SceneSelectionRenderer : IDisposable
                 CpuAccessFlags.None,
                 ResourceOptionFlags.None,
                 0);
-            _rasterizerState = new RasterizerState(device, new RasterizerStateDescription
-            {
-                CullMode = CullMode.None,
-                FillMode = FillMode.Solid,
-                IsDepthClipEnabled = true,
-                IsMultisampleEnabled = false,
-                IsFrontCounterClockwise = false,
-                IsScissorEnabled = true,
-            });
-            _forwardDepthStencilState = new DepthStencilState(device, new DepthStencilStateDescription
-            {
-                IsDepthEnabled = true,
-                DepthComparison = Comparison.LessEqual,
-                DepthWriteMask = DepthWriteMask.All,
-                IsStencilEnabled = false,
-            });
-            _reverseDepthStencilState = new DepthStencilState(device, new DepthStencilStateDescription
-            {
-                IsDepthEnabled = true,
-                DepthComparison = Comparison.GreaterEqual,
-                DepthWriteMask = DepthWriteMask.All,
-                IsStencilEnabled = false,
-            });
+            _rasterizerState = GpuRenderStateUtility.CreateRasterizerState(device, depthClip: true, scissor: true);
+            _forwardDepthStencilState = GpuRenderStateUtility.CreateDepthState(device, Comparison.LessEqual, DepthWriteMask.All);
+            _reverseDepthStencilState = GpuRenderStateUtility.CreateDepthState(device, Comparison.GreaterEqual, DepthWriteMask.All);
             _meshCache = new SelectionMeshCache(device, geometryProvider);
             _viewportTargets = new SelectionViewportTargets(device);
         }

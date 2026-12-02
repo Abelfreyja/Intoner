@@ -47,14 +47,22 @@ public sealed class PooledStructuredBuffer : IDisposable
         Key = new StructuredBufferPoolKey(device.NativePointer, elementCount, elementStride, bindFlags);
         Buffer = new D3D11Buffer(device, CreateStructuredBufferDescription(elementCount, elementStride, bindFlags));
 
-        if ((bindFlags & BindFlags.ShaderResource) != 0)
+        try
         {
-            ShaderResourceView = new ShaderResourceView(device, Buffer);
-        }
+            if ((bindFlags & BindFlags.ShaderResource) != BindFlags.None)
+            {
+                ShaderResourceView = new ShaderResourceView(device, Buffer);
+            }
 
-        if ((bindFlags & BindFlags.UnorderedAccess) != 0)
+            if ((bindFlags & BindFlags.UnorderedAccess) != BindFlags.None)
+            {
+                UnorderedAccessView = new UnorderedAccessView(device, Buffer);
+            }
+        }
+        catch
         {
-            UnorderedAccessView = new UnorderedAccessView(device, Buffer);
+            Dispose();
+            throw;
         }
     }
 
@@ -113,9 +121,15 @@ internal sealed class ReadbackBufferRing : IDisposable
         };
 
         _buffers = new D3D11Buffer[ringSize];
-        for (var i = 0; i < _buffers.Length; i++)
+        try
         {
-            _buffers[i] = new D3D11Buffer(device, description);
+            for (int i = 0; i < _buffers.Length; i++)
+                _buffers[i] = new D3D11Buffer(device, description);
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
     }
 
@@ -128,10 +142,8 @@ internal sealed class ReadbackBufferRing : IDisposable
 
     public void Dispose()
     {
-        for (var i = 0; i < _buffers.Length; i++)
-        {
-            _buffers[i].Dispose();
-        }
+        foreach (var buffer in _buffers)
+            buffer?.Dispose();
     }
 }
 
@@ -145,8 +157,7 @@ public sealed class GpuResourcePoolService : IDisposable
     private readonly Dictionary<Texture2DPoolKey, Stack<PooledTexture2D>> _textures = new();
     private readonly Dictionary<ReadbackRingKey, ReadbackBufferRing> _readbackRings = new();
 
-    public GpuResourcePoolService()
-    { }
+    private bool _disposed;
 
     public PooledStructuredBuffer RentStructuredBuffer(Device device, int pixelCount, BindFlags bindFlags)
         => RentStructuredBuffer(device, pixelCount, sizeof(uint), bindFlags);
@@ -154,79 +165,54 @@ public sealed class GpuResourcePoolService : IDisposable
     public PooledStructuredBuffer RentStructuredBuffer(Device device, int elementCount, int elementStride, BindFlags bindFlags)
     {
         var key = new StructuredBufferPoolKey(device.NativePointer, elementCount, elementStride, bindFlags);
-        lock (_sync)
-        {
-            if (_structuredBuffers.TryGetValue(key, out var stack) && stack.Count > 0)
-            {
-                return stack.Pop();
-            }
-        }
-
-        return new PooledStructuredBuffer(device, elementCount, elementStride, bindFlags);
+        return TryRent(_structuredBuffers, key) ?? new PooledStructuredBuffer(device, elementCount, elementStride, bindFlags);
     }
 
     public void ReturnStructuredBuffer(PooledStructuredBuffer? buffer)
     {
-        if (buffer is null)
-        {
-            return;
-        }
-
-        lock (_sync)
-        {
-            if (!_structuredBuffers.TryGetValue(buffer.Key, out var stack))
-            {
-                stack = new Stack<PooledStructuredBuffer>(MaxItemsPerBucket);
-                _structuredBuffers[buffer.Key] = stack;
-            }
-
-            if (stack.Count < MaxItemsPerBucket)
-            {
-                stack.Push(buffer);
-                return;
-            }
-        }
-
-        buffer.Dispose();
+        if (buffer is not null)
+            Return(_structuredBuffers, buffer.Key, buffer);
     }
 
     public PooledTexture2D RentTexture2D(Device device, in Texture2DDescription description)
-    {
-        var key = CreateTexture2DPoolKey(device.NativePointer, description);
-        lock (_sync)
-        {
-            if (_textures.TryGetValue(key, out var stack) && stack.Count > 0)
-            {
-                return stack.Pop();
-            }
-        }
-
-        return new PooledTexture2D(device, description);
-    }
+        => TryRent(_textures, CreateTexture2DPoolKey(device.NativePointer, description)) ?? new PooledTexture2D(device, description);
 
     public void ReturnTexture2D(PooledTexture2D? texture)
     {
-        if (texture is null)
-        {
-            return;
-        }
+        if (texture is not null)
+            Return(_textures, texture.Key, texture);
+    }
 
+    private T? TryRent<TKey, T>(Dictionary<TKey, Stack<T>> buckets, TKey key) where TKey : notnull where T : class
+    {
         lock (_sync)
         {
-            if (!_textures.TryGetValue(texture.Key, out var stack))
-            {
-                stack = new Stack<PooledTexture2D>(MaxItemsPerBucket);
-                _textures[texture.Key] = stack;
-            }
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return buckets.TryGetValue(key, out var bucket) && bucket.TryPop(out T? item) ? item : null;
+        }
+    }
 
-            if (stack.Count < MaxItemsPerBucket)
+    private void Return<TKey, T>(Dictionary<TKey, Stack<T>> buckets, TKey key, T item) where TKey : notnull where T : IDisposable
+    {
+        lock (_sync)
+        {
+            if (!_disposed)
             {
-                stack.Push(texture);
-                return;
+                if (!buckets.TryGetValue(key, out var bucket))
+                {
+                    bucket = new(MaxItemsPerBucket);
+                    buckets.Add(key, bucket);
+                }
+
+                if (bucket.Count < MaxItemsPerBucket)
+                {
+                    bucket.Push(item);
+                    return;
+                }
             }
         }
 
-        texture.Dispose();
+        item.Dispose();
     }
 
     public D3D11Buffer RentReadbackBufferFromRing(Device device, int sizeInBytes, int ringSize = DefaultReadbackRingSize)
@@ -235,6 +221,8 @@ public sealed class GpuResourcePoolService : IDisposable
         var key = new ReadbackRingKey(device.NativePointer, sizeInBytes, ringSize);
         lock (_sync)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
             if (!_readbackRings.TryGetValue(key, out var ring))
             {
                 ring = new ReadbackBufferRing(device, sizeInBytes, ringSize);
@@ -247,33 +235,28 @@ public sealed class GpuResourcePoolService : IDisposable
 
     public void Dispose()
     {
-        List<PooledStructuredBuffer> structuredToDispose;
-        List<PooledTexture2D> texturesToDispose;
-        List<ReadbackBufferRing> ringsToDispose;
         lock (_sync)
         {
-            structuredToDispose = _structuredBuffers.Values.SelectMany(static stack => stack).ToList();
-            texturesToDispose = _textures.Values.SelectMany(static stack => stack).ToList();
-            ringsToDispose = _readbackRings.Values.ToList();
-            _structuredBuffers.Clear();
-            _textures.Clear();
-            _readbackRings.Clear();
+            if (_disposed)
+                return;
+
+            _disposed = true;
         }
 
-        for (var i = 0; i < structuredToDispose.Count; i++)
-        {
-            structuredToDispose[i].Dispose();
-        }
+        DisposeBuckets(_structuredBuffers);
+        DisposeBuckets(_textures);
+        foreach (var ring in _readbackRings.Values)
+            ring.Dispose();
+        _readbackRings.Clear();
+    }
 
-        for (var i = 0; i < texturesToDispose.Count; i++)
-        {
-            texturesToDispose[i].Dispose();
-        }
+    private static void DisposeBuckets<TKey, T>(Dictionary<TKey, Stack<T>> buckets) where TKey : notnull where T : IDisposable
+    {
+        foreach (var bucket in buckets.Values)
+            foreach (T item in bucket)
+                item.Dispose();
 
-        for (var i = 0; i < ringsToDispose.Count; i++)
-        {
-            ringsToDispose[i].Dispose();
-        }
+        buckets.Clear();
     }
 
     internal static Texture2DPoolKey CreateTexture2DPoolKey(nint devicePointer, in Texture2DDescription description)

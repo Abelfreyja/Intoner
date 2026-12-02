@@ -14,36 +14,45 @@ internal static class ChoiceRow
         IReadOnlyList<ChoiceOption<TValue>> options,
         ref TValue value,
         Vector4 accent,
+        bool prominentControl,
         bool enabled,
         Func<TValue, bool> isOptionEnabled,
+        ChoiceRowStyle style,
         SettingRowLayout layout)
     {
-        float controlHeight = ImGui.GetFrameHeight();
+        bool segmented = style == ChoiceRowStyle.Segmented;
+        float controlHeight = segmented ? SegmentedChoiceRow.ResolveHeight(prominentControl) : ImGui.GetFrameHeight();
         float rowHeight = RowChrome.ResolveRowHeight(controlHeight);
-
         RowChrome.BeginRow(definition, rowHeight);
-        return DrawControl(definition, options, ref value, accent, enabled, isOptionEnabled, rowHeight, controlHeight, layout);
+
+        if (segmented && options.Count == 0)
+        {
+            return false;
+        }
+
+        float controlWidth = RowChrome.ResolveControlWidth(RowChrome.AvailableControlWidth(), layout);
+
+        if (!segmented)
+        {
+            controlWidth = MathF.Max(Scaled(ComboMinWidth), controlWidth);
+        }
+
+        RowChrome.AlignControl(rowHeight, controlHeight, controlWidth);
+        return segmented
+            ? SegmentedChoiceRow.Draw(definition, options, ref value, accent, enabled, controlWidth, controlHeight, isOptionEnabled)
+            : DrawCombo(definition, options, ref value, accent, enabled, isOptionEnabled, controlWidth);
     }
 
-    private static bool DrawControl<TValue>(
+    private static bool DrawCombo<TValue>(
         SettingDefinition definition,
         IReadOnlyList<ChoiceOption<TValue>> options,
         ref TValue value,
         Vector4 accent,
         bool enabled,
         Func<TValue, bool> isOptionEnabled,
-        float rowHeight,
-        float controlHeight,
-        SettingRowLayout layout)
+        float controlWidth)
     {
         string preview = ResolveOptionLabel(options, value);
-        float availableControlWidth = RowChrome.AvailableControlWidth();
-        float controlWidth = MathF.Max(
-            Scaled(ComboMinWidth),
-            RowChrome.ResolveControlWidth(availableControlWidth, layout));
-
-        RowChrome.AlignControl(rowHeight, controlHeight, controlWidth);
-
         bool changed = false;
         using (ImRaii.ItemWidth(controlWidth))
         using (ImRaii.Disabled(!enabled))

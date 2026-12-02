@@ -86,13 +86,13 @@ internal sealed class ObjectHousingRuntimeContextResolver(
         plotContext = default;
         if (territoryId == 0
             || nativePlotIndex is not { } blockId
-            || !ObjectHousingPlotIndexUtility.TryConvertNativePlotIndex(blockId, out int plot)
+            || blockId >= ObjectHousingAddress.PlotsPerWard
             || !ObjectHousingAddress.TryResolveDistrict(territoryId, out ObjectHousingDistrict district))
         {
             return false;
         }
 
-        plotContext = new ObjectHousingPlotContext(district, plot);
+        plotContext = new ObjectHousingPlotContext(district, blockId + 1);
         return true;
     }
 }

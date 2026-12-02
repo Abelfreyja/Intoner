@@ -29,10 +29,12 @@ internal readonly record struct EditorBadge(
     Vector4? Color = null,
     EditorBadgeThumbnailStrip? Thumbnails = null)
 {
+    public string? Quantity { get; init; }
+
     public static EditorBadge IconOnly(
         FontAwesomeIcon icon,
-        string tooltip,
-        string tooltipDetail,
+        string? tooltip = null,
+        string? tooltipDetail = null,
         Vector4? color = null)
         => new(
             string.Empty,
@@ -52,6 +54,9 @@ internal readonly record struct EditorBadge(
             Icon: icon,
             Tooltip: tooltip,
             Color: color);
+
+    public static EditorBadge Count(int count)
+        => new(string.Empty) { Quantity = count.ToString(CultureInfo.InvariantCulture) };
 
     public static EditorBadge Count(
         FontAwesomeIcon? icon,

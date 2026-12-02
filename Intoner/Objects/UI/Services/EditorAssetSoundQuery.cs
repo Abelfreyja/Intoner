@@ -11,7 +11,14 @@ namespace Intoner.Objects.UI
         private readonly IObjectResolvedCollectionStore _collections;
         private readonly ILogger<EditorAssetSoundQuery> _logger;
         private readonly BackgroundOperation<(SoundKey Key, bool? HasSound)> _soundLookup;
-        private readonly Dictionary<SoundKey, (bool? HasSound, long CompletedAt)> _sounds = [];
+        private readonly Dictionary<SoundKey, SoundResult> _sounds = [];
+        private long _lastTrim;
+        private sealed class SoundResult(bool? hasSound, long now)
+        {
+            public bool? HasSound { get; } = hasSound;
+            public long CompletedAt { get; } = now;
+            public long LastUsed { get; set; } = now;
+        }
         private readonly record struct SoundKey(string Path, string CollectionId, long Revision);
 
         public EditorAssetSoundQuery(ObjectAssetDependencyResolver dependencies,
@@ -25,17 +32,38 @@ namespace Intoner.Objects.UI
 
         internal bool HasSound(string path, string collectionId = "")
         {
-            if (_soundLookup.TryTakeCompleted(out Task<(SoundKey Key, bool? HasSound)>? completed)
-                && completed.IsCompletedSuccessfully)
+            PublishCompletedLookup();
+            return HasSoundFromCurrentResults(path, collectionId);
+        }
+
+        /// <summary> publishes one completed lookup before resolving the sound rows for a selection </summary>
+        internal void PublishCompletedLookup()
+        {
+            if (!_soundLookup.TryTakeCompleted(out Task<(SoundKey Key, bool? HasSound)>? completed)
+                || !completed.IsCompletedSuccessfully)
+                return;
+
+            long now = Environment.TickCount64;
+            const int idleMilliseconds = 60_000;
+
+            if (_sounds.Count >= 128 && now - _lastTrim >= idleMilliseconds)
             {
-                if (_sounds.Count >= 128)
+                foreach ((SoundKey key, SoundResult result) in _sounds)
                 {
-                    _sounds.Clear();
+                    if (now - result.LastUsed >= idleMilliseconds)
+                        _sounds.Remove(key);
                 }
 
-                _sounds[completed.Result.Key] = (completed.Result.HasSound, Environment.TickCount64);
+                _lastTrim = now;
             }
 
+            (SoundKey asset, bool? hasSound) = completed.Result;
+            _sounds[asset] = new SoundResult(hasSound, now);
+        }
+
+        /// <summary> reads published results and queues a missing lookup when the reader is idle </summary>
+        internal bool HasSoundFromCurrentResults(string path, string collectionId)
+        {
             path = ObjectResolvedPath.FromGamePath(path).Path;
 
             if (GameAssetPathRules.ClassifyNormalizedFilePath(path) is not (GameAssetFileKind.Sgb or GameAssetFileKind.Avfx))
@@ -60,10 +88,15 @@ namespace Intoner.Objects.UI
 
             SoundKey key = new(path, collection?.CollectionId ?? string.Empty, revision);
 
-            if (_sounds.TryGetValue(key, out var cached)
-                && (cached.HasSound.HasValue || Environment.TickCount64 - cached.CompletedAt < ObjectAssetFileUtility.AssetReadRetryDelay.TotalMilliseconds))
+            if (_sounds.TryGetValue(key, out SoundResult? cached))
             {
-                return cached.HasSound == true;
+                long now = Environment.TickCount64;
+
+                if (cached.HasSound.HasValue || now - cached.CompletedAt < ObjectAssetFileUtility.AssetReadRetryDelay.TotalMilliseconds)
+                {
+                    cached.LastUsed = now;
+                    return cached.HasSound == true;
+                }
             }
 
             if (!_soundLookup.IsBusy)

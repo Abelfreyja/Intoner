@@ -18,7 +18,7 @@ internal sealed class PlacementFixExecutor(
             return false;
         }
 
-        return historyCoordinator.TryApplySelectedSnapshotUpdate(
+        return historyCoordinator.TryApplySceneItemUpdate(
             ResolveHistoryKind(fix.Kind),
             fix.Label,
             [snapshot],

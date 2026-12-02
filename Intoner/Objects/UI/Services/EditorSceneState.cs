@@ -47,12 +47,24 @@ internal sealed class EditorSceneState
             = new Dictionary<Guid, SceneItemSnapshot>();
         public IReadOnlySet<Guid> ActiveObjectIds { get; init; } = new HashSet<Guid>();
         public IReadOnlySet<Guid> SelectableItemIds { get; init; } = new HashSet<Guid>();
+        public IReadOnlySet<Guid> GroupsWithLockedMembers { get; init; } = new HashSet<Guid>();
 
         public SceneItemSnapshot? FindCurrentItem(Guid itemId)
             => ActiveItemLookup.GetValueOrDefault(itemId) ?? ItemLookup.GetValueOrDefault(itemId);
+
+        public bool CanMoveToPlayer(IReadOnlyList<SceneItemSnapshot> items)
+        {
+            foreach (SceneItemSnapshot item in items)
+            {
+                if (item.Locked || (item is not DisplaySnapshot && !ActiveItemLookup.ContainsKey(item.Id)))
+                    return false;
+            }
+
+            return items.Count > 0;
+        }
     }
 
-    internal IReadOnlyList<SceneItemSnapshot> ResolveSelectedCurrentItems()
+    internal IReadOnlyList<SceneItemSnapshot> ResolveSelectedCurrentItems(EditorSceneData? scene = null)
     {
         if (!_selection.HasSelection)
         {
@@ -61,27 +73,21 @@ internal sealed class EditorSceneState
             return [];
         }
 
-        EditorSceneData scene = GetEditorSceneData();
+        scene ??= GetEditorSceneData();
 
         if (_selectedScene == scene && _selectedRevision == _selection.Revision)
         {
             return _selectedItems;
         }
 
-        var selectedSnapshots = new List<SceneItemSnapshot>(_selection.Count);
-        foreach (SceneItemSnapshot selected in _selection.ResolveSelectedItems(scene.ItemLookup))
-        {
-            if (scene.FindCurrentItem(selected.Id) is { } snapshot)
-            {
-                selectedSnapshots.Add(snapshot);
-            }
-        }
-
         _selectedScene = scene;
         _selectedRevision = _selection.Revision;
-        _selectedItems = selectedSnapshots.AsReadOnly();
+        _selectedItems = _selection.ResolveSelectedItems(scene.ItemLookup, scene.ActiveItemLookup).AsReadOnly();
         return _selectedItems;
     }
+
+    internal IEnumerable<ObjectSnapshot> ResolveExplicitlySelectedObjects()
+        => ResolveSelectedCurrentItems().OfType<ObjectSnapshot>().Where(item => _selection.IsExplicitlySelected(item.Id));
 
     internal EditorSceneData GetEditorSceneData()
     {
@@ -118,10 +124,14 @@ internal sealed class EditorSceneState
             if (current.Persistent != revisions.Persistent || current.Active != revisions.Active)
                 continue;
 
+            HashSet<Guid>? lockedGroups = persistentChanged ? [] : null;
             var currentObjects = new ObjectSnapshot[objects.Count];
             for (int index = 0; index < objects.Count; ++index)
             {
                 ObjectSnapshot snapshot = objects[index];
+                if (lockedGroups is not null && snapshot is { Locked: true, GroupId: { } groupId })
+                    lockedGroups.Add(groupId);
+
                 currentObjects[index] = activeItemLookup.TryGetValue(snapshot.Id, out SceneItemSnapshot? active)
                     ? (ObjectSnapshot)active
                     : snapshot;
@@ -129,6 +139,7 @@ internal sealed class EditorSceneState
 
             if (persistentChanged)
                 _selection.UpdateGroups(items);
+
             _editorSceneData = new EditorSceneData
             {
                 PersistentRevision = revisions.Persistent,
@@ -143,6 +154,7 @@ internal sealed class EditorSceneState
                 SelectableItemIds = persistentChanged
                     ? items.Where(static snapshot => !snapshot.Locked).Select(static snapshot => snapshot.Id).ToHashSet()
                     : _editorSceneData.SelectableItemIds,
+                GroupsWithLockedMembers = lockedGroups ?? _editorSceneData.GroupsWithLockedMembers,
             };
             return _editorSceneData;
         }

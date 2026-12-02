@@ -18,6 +18,38 @@ internal sealed class FurnitureModelEditor(
     ObjectLayoutService layouts,
     UiSharedService ui)
 {
+    private static readonly ModelScalarProperty<FurnitureModel> TransparencyProperty = new(
+        new("Transparency", "FurnitureTransparency", "Change Furniture Transparency", static model => model.Transparency,
+            static (model, value) => model with { Transparency = value }), 0f, 1f);
+
+    private static readonly ModelProperty<FurnitureModel, ObjectOutlineColor> OutlineProperty = new(
+        "Outline Color", "FurnitureOutlineColor", "Change Furniture Outline Color", static model => model.OutlineColor,
+        static (model, value) => model with { OutlineColor = value });
+
+    private static readonly ModelProperty<FurnitureModel, bool> UseCustomColorProperty = new(
+        "Custom Color", "FurnitureCustomColor", "Toggle Furniture Custom Color", static model => model.Color.UseCustomColor,
+        static (model, value) => model with { Color = model.Color with { UseCustomColor = value } });
+
+    private static readonly ModelColorProperty<FurnitureModel> ColorProperty = new(
+        new("Color", "FurnitureColor", "Change Furniture Color", static model => model.Color.CustomColor,
+            static (model, value) => model with { Color = model.Color with { CustomColor = value } }), SubsetLabel: "RGB");
+
+    private static readonly ModelProperty<FurnitureModel, byte> StainProperty = new(
+        "Color", "FurnitureStain", "Change Furniture Stain", static model => model.Color.StainId,
+        static (model, value) => model with { Color = model.Color with { StainId = value } });
+
+    internal static readonly ModelProperty<FurnitureModel, FurnitureMaterialItemModel?> WallpaperProperty = new(
+        "Wallpaper", "FurnitureMaterial", "Change Wallpaper", static model => model.MaterialItem,
+        static (model, value) => model with { MaterialItem = value });
+
+    private static readonly ModelProperty<FurnitureModel, bool> SoundProperty = new(
+        "Sound", "FurnitureSound", "Change Furniture Sound", static model => model.SoundEnabled,
+        static (model, value) => model with { SoundEnabled = value });
+
+    private static readonly ModelProperty<FurnitureModel, bool> CameraCollisionProperty = new(
+        "Camera Collision", "FurnitureCameraCollision", "Change Camera Collision", static model => model.CameraCollision,
+        static (model, value) => model with { CameraCollision = value });
+
     private readonly FurnitureStainSelector _stainSelector = new();
     private readonly List<FurnitureMaterialOption> _filteredWallpapers = [];
     private string _filter = string.Empty;
@@ -27,118 +59,127 @@ internal sealed class FurnitureModelEditor(
         => iconId > 0 && ui.TryGetIcon(iconId, out IDalamudTextureWrap? texture) && texture is not null
             ? texture.Handle : ImTextureID.Null;
 
-    public bool SupportsWallpaper(FurnitureModel model)
-        => materials.IsWallpaperFurniture(model);
+    public bool IsWallpaperTarget(ObjectSnapshot item)
+        => !item.Locked && item.Model is FurnitureModel model && materials.IsWallpaperFurniture(model);
 
-    public void Draw(string id, ref FurnitureModel model, string collectionId = "",
-        Action<string, string, FurnitureModel, bool>? onChanged = null)
+    private static void DrawSurface<TRows>(TRows rows) where TRows : IModelPropertyRows<FurnitureModel>, allows ref struct
     {
-        float transparency = model.Transparency;
-        if (EditorPropertyTable.SliderFloat($"FurnitureTransparency_{id}", "Transparency", ref transparency, 0f, 1f, "%.3f"))
-        {
-            model = model with { Transparency = transparency };
-            onChanged?.Invoke("FurnitureTransparency", "Change Furniture Transparency", model, false);
-        }
+        rows.Scalar(TransparencyProperty);
+        rows.Choice(OutlineProperty);
+        rows.Toggle(UseCustomColorProperty);
+    }
 
-        ObjectOutlineColor outlineColor = model.OutlineColor;
-        if (EditorPropertyTable.EnumRow($"FurnitureOutlineColor_{id}", "Outline Color", ref outlineColor))
+    public void Draw(ModelPropertyEditor<FurnitureModel> rows, ObjectSnapshot? source = null, Action<FurnitureMaterialItemModel?>? applyWallpaper = null)
+    {
+        DrawSurface(rows);
+        if (UseCustomColorProperty.Read(rows.Model))
         {
-            model = model with { OutlineColor = outlineColor };
-            onChanged?.Invoke("FurnitureOutlineColor", "Change Furniture Outline Color", model, true);
-        }
-
-        bool useCustomColor = model.Color.UseCustomColor;
-        if (EditorPropertyTable.Checkbox($"{id}_furnitureCustomColor", "Custom Color", ref useCustomColor))
-        {
-            model = model with { Color = model.Color with { UseCustomColor = useCustomColor } };
-            onChanged?.Invoke("FurnitureCustomColor", "Toggle Furniture Custom Color", model, true);
-        }
-
-        if (useCustomColor)
-        {
-            Vector4 customColor = model.Color.CustomColor;
-            Vector3 rgbColor = new(customColor.X, customColor.Y, customColor.Z);
-            EditorPropertyTable.NextRow("Color");
-            ImGui.SetNextItemWidth(-1f);
-            if (ImGui.ColorEdit3($"##Color_{id}", ref rgbColor))
-            {
-                model = model with { Color = model.Color with { CustomColor = new Vector4(rgbColor, 1f) } };
-                onChanged?.Invoke("FurnitureColor", "Change Furniture Color", model, false);
-            }
+            rows.Color(ColorProperty);
         }
         else
         {
-            byte stainId = model.Color.StainId;
-            if (_stainSelector.Draw("Color", id, stains.GetStains(), ref stainId))
+            byte stain = StainProperty.Read(rows.Model);
+
+            if (DrawStainRow(StainProperty.Label, ref stain))
             {
-                model = model with { Color = model.Color with { StainId = stainId } };
-                onChanged?.Invoke("FurnitureStain", "Change Furniture Stain", model, true);
+                rows.Apply(StainProperty, stain, immediate: true);
             }
         }
 
-        DrawWallpaper(id, ref model, onChanged);
-
-        if (sound.HasSound(model.SharedGroupPath, collectionId))
+        if (materials.IsWallpaperFurniture(rows.Model))
         {
-            bool soundEnabled = model.SoundEnabled;
-
-            if (EditorPropertyTable.Checkbox($"FurnitureSound_{id}", "Sound", ref soundEnabled))
+            using var locked = ImRaii.Disabled(source is { Locked: true });
+            FurnitureMaterialItemModel? material = WallpaperProperty.Read(rows.Model);
+            if (DrawWallpaperRow(WallpaperProperty.Label, ref material))
             {
-                model = model with { SoundEnabled = soundEnabled };
-                onChanged?.Invoke("FurnitureSound", "Change Furniture Sound", model, true);
+                if (applyWallpaper is null)
+                    rows.Apply(WallpaperProperty, material, immediate: true);
+                else
+                    applyWallpaper(material);
             }
         }
 
-        bool cameraCollision = model.CameraCollision;
-        if (EditorPropertyTable.Checkbox($"FurnitureCameraCollision_{id}", "Camera Collision", ref cameraCollision))
-        {
-            model = model with { CameraCollision = cameraCollision };
-            onChanged?.Invoke("FurnitureCameraCollision", "Change Camera Collision", model, true);
-        }
+        if (sound.HasSound(rows.Model.SharedGroupPath, source?.CollectionId ?? string.Empty))
+            rows.Toggle(SoundProperty);
+        rows.Toggle(CameraCollisionProperty);
     }
 
-    private void DrawWallpaper(string id, ref FurnitureModel model, Action<string, string, FurnitureModel, bool>? onChanged)
+    public void DrawSelection(SelectionModelRows<FurnitureModel> models, SelectionModelRows<FurnitureModel>? audible)
     {
-        if (!SupportsWallpaper(model))
+        DrawSurface(models);
+
+        models.MatchingModels(UseCustomColorProperty.Read)?.Color(ColorProperty);
+
+        if (models.MatchingModels(static model => !UseCustomColorProperty.Read(model)) is { } dyed)
         {
-            return;
+            bool shared = dyed.TryGet(StainProperty.Read, out byte stain);
+            using ImRaii.IdDisposable targets = dyed.PushSubsetId();
+
+            if (DrawStainRow(dyed.Label(StainProperty.Label, "Dye"), ref stain, mixed: !shared))
+            {
+                dyed.Apply(StainProperty, stain);
+            }
         }
 
+        if (models.Matching(IsWallpaperTarget) is { } wallpaper)
+        {
+            bool shared = wallpaper.TryGet(static model => WallpaperProperty.Read(model)?.ItemId, out _);
+            FurnitureMaterialItemModel? material = WallpaperProperty.Read(wallpaper.First);
+            using ImRaii.IdDisposable targets = wallpaper.PushSubsetId();
+
+            if (DrawWallpaperRow(wallpaper.Label(WallpaperProperty.Label), ref material, mixed: !shared))
+            {
+                wallpaper.Apply(WallpaperProperty, material);
+            }
+        }
+
+        audible?.Toggle(SoundProperty);
+        models.Toggle(CameraCollisionProperty);
+    }
+
+    private bool DrawStainRow(EditorPropertyLabel label, ref byte stain, bool mixed = false)
+        => _stainSelector.Draw(label, stains.GetStains(), ref stain, mixed);
+
+    private bool DrawWallpaperRow(EditorPropertyLabel label, ref FurnitureMaterialItemModel? material, bool mixed = false)
+    {
         string preview = "None";
         FurnitureMaterialOption? currentOption = null;
-        if (model.MaterialItem is { } current)
+
+        if (!mixed && material is { } current)
         {
             preview = materials.TryResolve(current.ItemId, out currentOption)
                 ? currentOption.Name : $"Unknown item {current.ItemId}";
         }
 
-        EditorPropertyTable.NextRow("Wallpaper");
+        EditorPropertyTable.NextRow(label);
         using var disabled = ImRaii.Disabled(!layouts.CanSetMaterial);
         ImGui.SetNextWindowSizeConstraints(new Vector2(260f, 0f) * ImGuiHelpers.GlobalScale,
             new Vector2(480f, 380f) * ImGuiHelpers.GlobalScale);
-        Vector2 previewMin = ImGui.GetCursorScreenPos();
-        Vector2 previewMax = previewMin + new Vector2(ImGui.CalcItemWidth(), ImGui.GetFrameHeight());
-        ImDrawListPtr previewDrawList = ImGui.GetWindowDrawList();
         ImTextureID? previewIcon = currentOption is not null ? GetItemIcon(currentOption.IconId) : null;
-        using var combo = ImRaii.Combo($"##wallpaper_{id}", string.Empty);
-        EditorIconText.DrawComboPreview(previewDrawList, previewMin, previewMax, preview, previewIcon);
-        if (!combo)
-        {
-            if (!layouts.CanSetMaterial)
-            {
-                IntonerTooltip.Attach("Wallpaper material changes are unavailable.");
-            }
+        bool changed;
+        using (var combo = EditorFieldFrame.Combo("##wallpaper", mixed ? null : string.Empty))
+            changed = combo.Success && DrawWallpaperChoices(ref material, mixed ? null : material?.ItemId ?? 0, previewIcon);
 
-            return;
+        if (!mixed && ImGui.IsItemVisible())
+        {
+            EditorIconText.DrawComboPreview(preview, previewIcon);
         }
 
+        if (!layouts.CanSetMaterial)
+            IntonerTooltip.Attach("Wallpaper material changes are unavailable.");
+
+        return changed;
+    }
+
+    private bool DrawWallpaperChoices(ref FurnitureMaterialItemModel? material, uint? selectedId, ImTextureID? selectedIcon)
+    {
         bool appearing = ImGui.IsWindowAppearing();
         if (appearing)
         {
             ImGui.SetKeyboardFocusHere();
         }
 
-        _ = EditorSearchField.Draw($"wallpaperSearch_{id}", ref _filter,
+        _ = EditorSearchField.Draw("wallpaperSearch", ref _filter,
             new EditorSearchFieldOptions("Search wallpapers", ThemeColors.AccentPrimary));
         bool filterChanged = !string.Equals(_appliedFilter, _filter, StringComparison.Ordinal);
         if (filterChanged)
@@ -152,11 +193,11 @@ internal sealed class FurnitureModelEditor(
         float rowHeight = EditorContextMenu.ItemHeight;
         float listHeight = MathF.Min(240f * ImGuiHelpers.GlobalScale,
             (_filteredWallpapers.Count + 1) * (rowHeight + ImGui.GetStyle().ItemSpacing.Y));
-        using var list = EditorScrollList.Begin($"wallpapers_{id}", new Vector2(0f, listHeight),
+        using var list = EditorScrollList.Begin("wallpapers", new Vector2(0f, listHeight),
             EditorScrollListOptions.Panel(ThemeColors.WindowBg, 4f * ImGuiHelpers.GlobalScale, ThemeColors.AccentPrimary));
         if (!list)
         {
-            return;
+            return false;
         }
 
         if (appearing || filterChanged)
@@ -164,7 +205,6 @@ internal sealed class FurnitureModelEditor(
             ImGui.SetScrollY(0f);
         }
 
-        uint selectedId = model.MaterialItem?.ItemId ?? 0;
         bool changed = EditorContextMenu.DrawChoice("defaultWallpaper", "None", selectedId == 0, ThemeColors.AccentPrimary, height: rowHeight);
         FurnitureMaterialItemModel? selection = null;
         using UiVirtualList.Scope rows = UiVirtualList.Begin(_filteredWallpapers.Count,
@@ -174,7 +214,7 @@ internal sealed class FurnitureModelEditor(
             for (int index = rows.DisplayStart; index < rows.DisplayEnd; ++index)
             {
                 FurnitureMaterialOption option = _filteredWallpapers[index];
-                ImTextureID? icon = option.ItemId == currentOption?.ItemId ? previewIcon : GetItemIcon(option.IconId);
+                ImTextureID? icon = option.ItemId == selectedId ? selectedIcon : GetItemIcon(option.IconId);
 
                 if (EditorContextMenu.DrawChoice($"wallpaper:{option.ItemId}", option.Name, selectedId == option.ItemId, ThemeColors.AccentPrimary,
                         height: rowHeight, itemIcon: icon))
@@ -187,10 +227,12 @@ internal sealed class FurnitureModelEditor(
             }
         }
 
-        if (changed && selectedId != (selection?.ItemId ?? 0))
+        if (!changed || selectedId == (selection?.ItemId ?? 0))
         {
-            model = model with { MaterialItem = selection };
-            onChanged?.Invoke("FurnitureMaterial", "Change Wallpaper", model, true);
+            return false;
         }
+
+        material = selection;
+        return true;
     }
 }

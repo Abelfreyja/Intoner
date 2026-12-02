@@ -181,7 +181,7 @@ internal sealed class ObjectCatalogBrowser
                         Selected = _draft.Light.Model.LightType == entry.Type,
                     },
                     itemHeight,
-                    () => _draft.Light.Model = _draft.Light.Model with { LightType = entry.Type });
+                    () => _draft.Light.Model = _draft.Light.Model.WithLightType(entry.Type));
                 _presetMenu.DrawCatalogEntryMenu(
                     $"light:{entry.Type}",
                     entry.Name,

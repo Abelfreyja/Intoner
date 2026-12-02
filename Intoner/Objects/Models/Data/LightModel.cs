@@ -1,3 +1,4 @@
+using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using System.Numerics;
 
 namespace Intoner.Objects.Models;
@@ -43,9 +44,14 @@ internal sealed record LightShadow
 
 internal sealed record LightModel : ObjectData
 {
+    private const float DisplayColorScale = 6f;
+    public const float MaxColorComponent = 50f;
+    public static readonly float MaxDisplayColorComponent = MathF.Sqrt(MaxColorComponent / DisplayColorScale);
+    public static readonly Vector3 DefaultColor = new(20f, 20f, 20f);
+
     internal override ObjectKind Kind => ObjectKind.Light;
 
-    public Vector3 Color { get; init; } = new(20f, 20f, 20f);
+    public Vector3 Color { get; init; } = DefaultColor;
     public LightType LightType { get; init; } = LightType.SpotLight;
     public LightFalloffType FalloffType { get; init; } = LightFalloffType.Quadratic;
     public LightFlags Flags { get; init; } = new();
@@ -53,6 +59,38 @@ internal sealed record LightModel : ObjectData
     public LightShape Shape { get; init; } = new();
     public LightShadow Shadow { get; init; } = new();
     public string ProjectionTexturePath { get; init; } = string.Empty;
-    public static bool SupportsProjectionTexture(LightType lightType)
-        => lightType is LightType.AreaLight or LightType.SpotLight or LightType.FlatLight;
+
+    public Vector3 GetDisplayColor()
+        => Vector3.SquareRoot(Color / DisplayColorScale);
+
+    public LightModel WithDisplayColor(Vector3 displayColor)
+    {
+        Vector3 current = GetDisplayColor();
+        Vector3 raw = Color;
+        for (int channel = 0; channel < 3; ++channel)
+        {
+            if (BitConverter.SingleToInt32Bits(displayColor[channel]) != BitConverter.SingleToInt32Bits(current[channel]))
+            {
+                raw[channel] = displayColor[channel] * displayColor[channel] * DisplayColorScale;
+            }
+        }
+
+        return this with { Color = raw };
+    }
+
+    public LightModel WithLightType(LightType type)
+        => this with
+        {
+            LightType = type,
+            ProjectionTexturePath = GetProjectionTextureType(type) is { } textureType && textureType == GetProjectionTextureType(LightType)
+                ? ProjectionTexturePath : string.Empty,
+        };
+
+    public static TextureFlags? GetProjectionTextureType(LightType type)
+        => type switch
+        {
+            LightType.AreaLight => TextureFlags.TextureTypeCube,
+            LightType.SpotLight or LightType.FlatLight => TextureFlags.TextureType2D,
+            _ => null,
+        };
 }

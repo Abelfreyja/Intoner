@@ -232,6 +232,12 @@ internal sealed partial class SceneEditorCommands
     }
 
     internal bool TrySetObjectDestinationWithHistory(IReadOnlyList<SceneItemSnapshot> snapshots, Guid? layoutId, string folderPath)
+        => TrySetDestination(snapshots, _ => layoutId, folderPath);
+
+    internal bool TrySetObjectFolderWithHistory(IReadOnlyList<SceneItemSnapshot> snapshots, string folder)
+        => TrySetDestination(snapshots, static item => item.LayoutId, folder);
+
+    private bool TrySetDestination(IReadOnlyList<SceneItemSnapshot> snapshots, Func<ObjectSceneItemSnapshot, Guid?> layout, string folderPath)
     {
         if (snapshots.Count == 0
             || snapshots.Any(static snapshot => snapshot is not ObjectSceneItemSnapshot))
@@ -244,8 +250,12 @@ internal sealed partial class SceneEditorCommands
             SceneHistoryKind.Organization,
             snapshots.Count == 1 ? "Move Object" : "Move Objects",
             snapshots,
-            entry => ObjectOrganizationUtility.WithDestination((ObjectSceneItemSnapshot)entry, layoutId, folderPath,
-                entry is ObjectSnapshot { GroupId: Guid id } && groupIds.Contains(id)));
+            entry =>
+            {
+                var item = (ObjectSceneItemSnapshot)entry;
+                return ObjectOrganizationUtility.WithDestination(item, layout(item), folderPath,
+                    item is ObjectSnapshot { GroupId: Guid id } && groupIds.Contains(id));
+            });
     }
 
     internal void AddDisplay()

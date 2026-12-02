@@ -15,19 +15,19 @@ internal static class UiText
             return text;
         }
 
-        const string ellipsis = "...";
-        if (width <= 0f || measure(ellipsis) > width)
-        {
+        if (width <= 0f)
             return string.Empty;
-        }
 
         if (measure(text) <= width)
-        {
             return text;
-        }
 
-        var prefixLength = FindPrefixLength(text, width - measure(ellipsis), measure);
-        return prefixLength <= 0 ? ellipsis : text[..prefixLength] + ellipsis;
+        const string ellipsis = "...";
+        float remainingWidth = width - measure(ellipsis);
+        if (remainingWidth < 0f)
+            return string.Empty;
+
+        int prefixLength = FindPrefixLength(text, remainingWidth, measure);
+        return prefixLength == 0 ? ellipsis : text[..prefixLength] + ellipsis;
     }
 
     private static int FindPrefixLength(string text, float width, Func<string, float> measure)

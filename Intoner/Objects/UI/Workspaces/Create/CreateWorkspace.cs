@@ -16,6 +16,7 @@ internal sealed class CreateWorkspace
     private readonly IObjectHousingModePolicy _housingModePolicy;
     private readonly EditorOverlayLayer _editorOverlayLayer;
     private readonly SceneTransformEditor _transformEditor;
+    private readonly EditorColorField _colors = new();
     private readonly FurnitureModelEditor _furnitureEditor;
     private readonly ObjectEditorCatalog _catalogInfo;
     private readonly EditorAssetSoundQuery _assetSound;
@@ -262,7 +263,7 @@ internal sealed class CreateWorkspace
         {
             EditorPropertyTable.Checkbox("bgobjectCreateVisible", "Visible", ref _draft.BgObject.Visible);
             _transformEditor.DrawScaleClipboardRow("bgobjectCreateScale", ref _draft.BgObject.Scale);
-            ObjectModelEditor.DrawBgObjectRows("create", ref _draft.BgObject.Model, _catalogInfo.ResolveBgObjectCatalogInfo(_draft.BgObject.Model.ModelPath));
+            ObjectModelEditor.DrawBgObjectRows(new(ref _draft.BgObject.Model, _colors), _catalogInfo.ResolveBgObjectCatalogInfo(_draft.BgObject.Model.ModelPath));
         }
     }
 
@@ -282,10 +283,7 @@ internal sealed class CreateWorkspace
             {
                 EditorPropertyTable.Checkbox("furnitureCreateVisible", "Visible", ref _draft.Furniture.Visible);
                 _transformEditor.DrawScaleClipboardRow("furnitureCreateScale", ref _draft.Furniture.Scale);
-                _furnitureEditor.Draw(
-                    "create",
-                    ref _draft.Furniture.Model,
-                    string.Empty);
+                _furnitureEditor.Draw(new(ref _draft.Furniture.Model, _colors));
             }
         }
     }
@@ -303,7 +301,7 @@ internal sealed class CreateWorkspace
         using var lightModelTable = EditorPropertyTable.Begin("lightModel_create");
         if (lightModelTable)
         {
-            ObjectModelEditor.DrawLightRows("create", ref _draft.Light.Model, false);
+            ObjectModelEditor.DrawLightRows(new(ref _draft.Light.Model, _colors), includeLightType: false);
         }
     }
 
@@ -317,14 +315,15 @@ internal sealed class CreateWorkspace
 
         EditorPropertyTable.Checkbox("vfxCreateVisible", "Visible", ref _draft.Vfx.Visible);
         var vfxModel = _draft.Vfx.Model;
-        ObjectCatalogVfxInfo? vfxInfo = _catalogInfo.ResolveVfxCatalogInfo(vfxModel.VfxPath);
-        bool canUseReplayLoop = vfxInfo?.CanUseReplayLoop != false;
+        ModelPropertyEditor<VfxModel> rows = new(ref vfxModel, _colors);
+        rows.Path(_catalogInfo.VfxPath);
+        bool canUseReplayLoop = _catalogInfo.CanLoopVfx(vfxModel.VfxPath);
         if (!canUseReplayLoop && vfxModel.Loop)
         {
             vfxModel = vfxModel with { Loop = false };
         }
 
-        ObjectModelEditor.DrawVfxRows("create", ref vfxModel, canUseReplayLoop, _assetSound.HasSound(vfxModel.VfxPath));
+        ObjectModelEditor.DrawVfxRows(rows, canUseReplayLoop, _assetSound.HasSound(vfxModel.VfxPath));
         _draft.Vfx.Model = vfxModel;
 
         _transformEditor.DrawScaleClipboardRow("vfxCreateScale", ref _draft.Vfx.Scale);

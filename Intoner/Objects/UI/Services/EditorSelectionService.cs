@@ -36,6 +36,9 @@ internal sealed class EditorSelectionService
     /// <summary> gets the current selection revision </summary>
     public int Revision => _revision;
 
+    /// <summary> checks whether the item itself was selected </summary>
+    public bool IsExplicitlySelected(Guid id) => _selectedIds.Contains(id);
+
     /// <summary> checks whether one item id is selected </summary>
     /// <param name="id">the item id to check</param>
     /// <returns>true when the item is selected</returns>
@@ -204,21 +207,17 @@ internal sealed class EditorSelectionService
         return changed;
     }
 
-    /// <summary> resolves the currently selected snapshots from one lookup </summary>
+    /// <summary> resolves selected snapshots in order, including all members of each group </summary>
     /// <param name="itemLookup">the snapshot lookup keyed by id</param>
+    /// <param name="activeItems">current snapshots to prefer for items present in the lookup</param>
     /// <returns>the resolved selected snapshots in selection order</returns>
-    public IReadOnlyList<TSnapshot> ResolveSelectedItems<TSnapshot>(IReadOnlyDictionary<Guid, TSnapshot> itemLookup)
-        where TSnapshot : SceneItemSnapshot
+    public List<SceneItemSnapshot> ResolveSelectedItems(IReadOnlyDictionary<Guid, SceneItemSnapshot> itemLookup,
+        IReadOnlyDictionary<Guid, SceneItemSnapshot>? activeItems = null)
     {
-        if (!HasSelection)
-        {
-            return [];
-        }
-
-        var selectedItems = new List<TSnapshot>(Count);
+        var selectedItems = new List<SceneItemSnapshot>(Count);
         foreach (Guid id in _selectionOrder)
         {
-            if (!itemLookup.TryGetValue(id, out TSnapshot? snapshot))
+            if (!itemLookup.TryGetValue(id, out SceneItemSnapshot? snapshot))
             {
                 continue;
             }
@@ -227,9 +226,9 @@ internal sealed class EditorSelectionService
                 int start = selectedItems.Count;
                 foreach (Guid member in members)
                 {
-                    if (!itemLookup.TryGetValue(member, out TSnapshot? memberSnapshot))
+                    if (!itemLookup.TryGetValue(member, out SceneItemSnapshot? memberSnapshot))
                         break;
-                    selectedItems.Add(memberSnapshot);
+                    selectedItems.Add(Current(memberSnapshot));
                 }
                 if (selectedItems.Count - start != members.Length)
                 {
@@ -237,22 +236,12 @@ internal sealed class EditorSelectionService
                     continue;
                 }
             }
-            selectedItems.Add(snapshot);
+            selectedItems.Add(Current(snapshot));
         }
 
         return selectedItems;
-    }
 
-    /// <summary> resolves the current primary selected snapshot from one lookup </summary>
-    /// <param name="itemLookup">the snapshot lookup keyed by id</param>
-    /// <returns>the resolved primary snapshot, or null when it is missing</returns>
-    public TSnapshot? ResolvePrimarySelectedItem<TSnapshot>(IReadOnlyDictionary<Guid, TSnapshot> itemLookup)
-        where TSnapshot : SceneItemSnapshot
-    {
-        var primaryItemId = PrimaryItemId;
-        return primaryItemId.HasValue && itemLookup.TryGetValue(primaryItemId.Value, out var snapshot)
-            ? snapshot
-            : null;
+        SceneItemSnapshot Current(SceneItemSnapshot placed) => activeItems?.GetValueOrDefault(placed.Id) ?? placed;
     }
 
     private bool TrySelectOnly(Guid id)

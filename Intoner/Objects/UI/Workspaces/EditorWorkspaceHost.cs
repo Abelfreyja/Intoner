@@ -137,8 +137,15 @@ internal sealed class EditorWorkspaceHost
         }
 
         _interaction.CommitPendingHistory();
-        _shortcuts.DeactivateAll();
+        Deactivate();
         _workspaceMode = workspaceMode;
+    }
+
+    public void Deactivate()
+    {
+        if (_workspaceMode == WorkspaceMode.PlacedInspector)
+            _inspector.ResetSelection();
+        _shortcuts.DeactivateAll();
     }
 
     private void DrawDockCenterContent(EditorFrame frame)

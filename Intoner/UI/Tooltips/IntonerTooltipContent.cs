@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using Intoner.Objects.UI.Components;
 using Intoner.Services.Input;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -93,82 +94,63 @@ internal static class IntonerTooltipContent
          + ImGui.CalcTextSize(value).X
          + (PropertyCellPaddingX * 2f * ImGuiHelpers.GlobalScale);
 
-    public static void Header(
-        FontAwesomeIcon icon,
-        string title,
-        string subtitle = "",
-        Vector4? accentOverride = null,
-        Vector4? titleColorOverride = null)
-        => DrawHeader(icon, title, subtitle, accentOverride, titleColorOverride, hasBody: true);
-
     public static void Label(
         FontAwesomeIcon? icon,
         string title,
         Vector4? accentOverride = null,
         Vector4? titleColorOverride = null)
-        => DrawHeader(icon, title, string.Empty, accentOverride, titleColorOverride, hasBody: false);
+    {
+        DrawHeaderFrame();
+        EditorIconText.Draw(icon, title, string.Empty, accentOverride ?? ThemeColors.AccentPrimary, CreateTextBlockOptions(titleColorOverride));
+    }
 
-    private static void DrawHeader(
-        FontAwesomeIcon? icon,
+    public static bool Header(
+        FontAwesomeIcon icon,
         string title,
-        string subtitle,
-        Vector4? accentOverride,
-        Vector4? titleColorOverride,
-        bool hasBody)
+        string subtitle = "",
+        Vector4? accentOverride = null,
+        Vector4? titleColorOverride = null,
+        (EditorBadge Badge, EditorBadgeRenderer.InlineAction Action)? trailing = null)
     {
         float scale = ImGuiHelpers.GlobalScale;
         ImGuiStylePtr style = ImGui.GetStyle();
-        Vector2 windowMin = ImGui.GetWindowPos();
-        Vector2 windowMax = windowMin + ImGui.GetWindowSize();
         Vector2 contentStart = ImGui.GetCursorScreenPos();
-        Vector2 headerMin = windowMin + new Vector2(style.WindowBorderSize);
+        float padding = HeaderVerticalPadding * scale;
+        float titleY = ImGui.GetWindowPos().Y + style.WindowBorderSize + padding;
+        float contentWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
         EditorIconTextOptions textOptions = CreateTextBlockOptions(titleColorOverride);
-        float headerBottom = windowMax.Y - style.WindowBorderSize;
+        float titleHeight = EditorIconText.MeasureHeight(icon, title, string.Empty, contentWidth, textOptions);
+        float headerBottom = titleY + titleHeight + padding;
+        Vector2 badgePosition = default;
 
-        if (hasBody)
+        if (trailing is { } group)
         {
-            float contentWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-            float titleHeight = EditorIconText.MeasureHeight(icon, title, string.Empty, contentWidth, textOptions);
-            headerBottom = headerMin.Y + titleHeight + HeaderVerticalPadding * 2f * scale;
-        }
+            float badgeWidth = EditorBadgeRenderer.MeasureWidth(group.Badge) + EditorBadgeRenderer.MeasureWidth(group.Action.Badge);
+            float badgeHeight = EditorBadgeRenderer.Height;
 
-        Vector2 headerMax = new(windowMax.X - style.WindowBorderSize, headerBottom);
-        Vector4 background = IntonerTooltip.ResolveHeaderBackground(ThemeColors.Style(ImGuiCol.PopupBg));
-        ImDrawListPtr drawList = ImGui.GetWindowDrawList();
-
-        drawList.PushClipRect(windowMin, windowMax, false);
-        try
-        {
-            drawList.AddRectFilled(
-                headerMin,
-                headerMax,
-                ImGui.GetColorU32(background),
-                MathF.Max(0f, style.WindowRounding - style.WindowBorderSize),
-                hasBody ? ImDrawFlags.RoundCornersTop : ImDrawFlags.RoundCornersAll);
-
-            if (hasBody)
+            if (MeasureItemWidth(icon, title) + TextBlockIconSpacing * scale + badgeWidth <= contentWidth)
             {
-                drawList.AddLine(
-                    new Vector2(headerMin.X, headerBottom),
-                    headerMax,
-                    ImGui.GetColorU32(ThemeColors.Border with { W = 0.58f }),
-                    scale);
+                float height = MathF.Max(titleHeight, badgeHeight);
+                badgePosition = new(contentStart.X + contentWidth - badgeWidth, titleY + (height - badgeHeight) * 0.5f);
+                headerBottom += height - titleHeight;
+                titleY += (height - titleHeight) * 0.5f;
+            }
+            else
+            {
+                badgePosition = new(contentStart.X, titleY + titleHeight + style.ItemSpacing.Y);
+                headerBottom += style.ItemSpacing.Y + badgeHeight;
             }
         }
-        finally
-        {
-            drawList.PopClipRect();
-        }
 
-        Vector4 accent = accentOverride ?? ThemeColors.AccentPrimary;
-        ImGui.SetCursorScreenPos(hasBody
-            ? new Vector2(contentStart.X, headerMin.Y + HeaderVerticalPadding * scale)
-            : contentStart);
-        EditorIconText.Draw(icon, title, string.Empty, accent, textOptions);
+        DrawHeaderFrame(headerBottom);
+        ImGui.SetCursorScreenPos(new Vector2(contentStart.X, titleY));
+        EditorIconText.Draw(icon, title, string.Empty, accentOverride ?? ThemeColors.AccentPrimary, textOptions);
 
-        if (!hasBody)
+        bool clicked = false;
+        if (trailing is { } controls)
         {
-            return;
+            ImGui.SetCursorScreenPos(badgePosition);
+            clicked = EditorBadgeRenderer.DrawInline([controls.Badge], action: controls.Action);
         }
 
         ImGui.SetCursorScreenPos(new Vector2(contentStart.X, headerBottom));
@@ -180,6 +162,43 @@ internal static class IntonerTooltipContent
             using var wrap = ImRaii.TextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
             ImGui.TextUnformatted(subtitle);
         }
+
+        return clicked;
+    }
+
+    private static void DrawHeaderFrame(float? separatorY = null)
+    {
+        ImGuiStylePtr style = ImGui.GetStyle();
+        Vector2 windowMin = ImGui.GetWindowPos();
+        Vector2 windowMax = windowMin + ImGui.GetWindowSize();
+        Vector2 headerMin = windowMin + new Vector2(style.WindowBorderSize);
+        Vector2 headerMax = new(windowMax.X - style.WindowBorderSize, separatorY ?? windowMax.Y - style.WindowBorderSize);
+        Vector4 background = IntonerTooltip.ResolveHeaderBackground(ThemeColors.Style(ImGuiCol.PopupBg));
+        ImDrawListPtr drawList = ImGui.GetWindowDrawList();
+
+        drawList.PushClipRect(windowMin, windowMax, false);
+        try
+        {
+            drawList.AddRectFilled(
+                headerMin,
+                headerMax,
+                ImGui.GetColorU32(background),
+                MathF.Max(0f, style.WindowRounding - style.WindowBorderSize),
+                separatorY.HasValue ? ImDrawFlags.RoundCornersTop : ImDrawFlags.RoundCornersAll);
+
+            if (separatorY.HasValue)
+            {
+                drawList.AddLine(
+                    new Vector2(headerMin.X, headerMax.Y),
+                    headerMax,
+                    ImGui.GetColorU32(ThemeColors.Border with { W = 0.58f }),
+                    ImGuiHelpers.GlobalScale);
+            }
+        }
+        finally
+        {
+            drawList.PopClipRect();
+        }
     }
 
     public static void Item(
@@ -188,7 +207,7 @@ internal static class IntonerTooltipContent
         string detail,
         Vector4? accentOverride = null,
         Vector4? titleColorOverride = null)
-        => DrawTextBlock(icon, title, detail, accentOverride ?? ThemeColors.AccentPrimary, titleColorOverride);
+        => EditorIconText.Draw(icon, title, detail, accentOverride ?? ThemeColors.AccentPrimary, CreateTextBlockOptions(titleColorOverride));
 
     public static void Property(string label, string value)
     {
@@ -349,21 +368,6 @@ internal static class IntonerTooltipContent
         using var text = ImRaii.PushColor(ImGuiCol.Text, textColor);
         using var wrap = ImRaii.TextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
         ImGui.TextUnformatted(suffix);
-    }
-
-    private static void DrawTextBlock(
-        FontAwesomeIcon icon,
-        string title,
-        string detail,
-        Vector4 accent,
-        Vector4? titleColorOverride = null)
-    {
-        EditorIconText.Draw(
-            icon,
-            title,
-            detail,
-            accent,
-            CreateTextBlockOptions(titleColorOverride));
     }
 
     private static EditorIconTextOptions CreateTextBlockOptions(Vector4? titleColorOverride)

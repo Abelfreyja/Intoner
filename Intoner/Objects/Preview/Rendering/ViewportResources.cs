@@ -140,36 +140,10 @@ internal sealed class ViewportResources : GpuUiDeviceResourceHost
             CpuAccessFlags.None,
             ResourceOptionFlags.None,
             0);
-        _rasterizerState = new RasterizerState(device, new RasterizerStateDescription
-        {
-            CullMode = CullMode.None,
-            FillMode = FillMode.Solid,
-            IsDepthClipEnabled = true,
-            IsFrontCounterClockwise = false,
-            IsMultisampleEnabled = false,
-            IsScissorEnabled = false,
-        });
-        _backgroundDepthStencilState = new DepthStencilState(device, new DepthStencilStateDescription
-        {
-            IsDepthEnabled = false,
-            DepthWriteMask = DepthWriteMask.Zero,
-            DepthComparison = Comparison.Always,
-            IsStencilEnabled = false,
-        });
-        _opaqueDepthStencilState = new DepthStencilState(device, new DepthStencilStateDescription
-        {
-            IsDepthEnabled = true,
-            DepthWriteMask = DepthWriteMask.All,
-            DepthComparison = Comparison.LessEqual,
-            IsStencilEnabled = false,
-        });
-        _transparentDepthStencilState = new DepthStencilState(device, new DepthStencilStateDescription
-        {
-            IsDepthEnabled = true,
-            DepthWriteMask = DepthWriteMask.Zero,
-            DepthComparison = Comparison.LessEqual,
-            IsStencilEnabled = false,
-        });
+        _rasterizerState = GpuRenderStateUtility.CreateRasterizerState(device, depthClip: true);
+        _backgroundDepthStencilState = GpuRenderStateUtility.CreateDepthState(device);
+        _opaqueDepthStencilState = GpuRenderStateUtility.CreateDepthState(device, Comparison.LessEqual, DepthWriteMask.All);
+        _transparentDepthStencilState = GpuRenderStateUtility.CreateDepthState(device, Comparison.LessEqual);
         _blendState = GpuRenderStateUtility.CreateAlphaBlendState(device);
         _samplerState = new SamplerState(device, new SamplerStateDescription
         {

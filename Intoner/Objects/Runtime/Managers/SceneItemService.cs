@@ -95,10 +95,7 @@ internal interface ISceneItemService
     /// <summary> applies ordered scene item create, update, and remove changes </summary>
     SceneMutationStatus ApplyChanges(IReadOnlyList<SceneItemSnapshotChange> changes);
 
-    /// <summary> applies scene item changes and commits related state through the same rollback boundary </summary>
-    SceneMutationStatus ApplyChanges(IReadOnlyList<SceneItemSnapshotChange> changes, Func<bool> commit);
-
-    /// <summary> checks dependency snapshots and an optional persistent revision under the mutation lock before applying changes </summary>
+    /// <summary> checks dependency snapshots and an optional revision, then applies and commits within one rollback boundary </summary>
     SceneMutationStatus ApplyChanges(IReadOnlyList<SceneItemSnapshotChange> changes,
         IReadOnlyCollection<SceneItemSnapshot> expectedUnchanged, Func<bool> commit, long? expectedPersistentRevision = null);
 
@@ -272,9 +269,6 @@ internal sealed class SceneItemService : ISceneItemService
             return _mutations.ApplyChanges(changes);
         }
     }
-
-    public SceneMutationStatus ApplyChanges(IReadOnlyList<SceneItemSnapshotChange> changes, Func<bool> commit)
-        => ApplyChanges(changes, [], commit);
 
     public SceneMutationStatus ApplyChanges(IReadOnlyList<SceneItemSnapshotChange> changes,
         IReadOnlyCollection<SceneItemSnapshot> expectedUnchanged, Func<bool> commit, long? expectedPersistentRevision = null)

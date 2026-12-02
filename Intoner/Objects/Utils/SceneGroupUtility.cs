@@ -173,6 +173,5 @@ internal static class SceneGroupUtility
         && NumericsUtility.IsFinite(transform.RotationDegrees)
         && NumericsUtility.IsFinite(transform.Scale)
         && transform.Scale.X >= SceneTransformMath.MinimumScale
-        && transform.Scale.X.Equals(transform.Scale.Y)
-        && transform.Scale.X.Equals(transform.Scale.Z);
+        && SceneTransformMath.IsUniformScale(transform.Scale);
 }

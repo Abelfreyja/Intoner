@@ -149,7 +149,8 @@ internal sealed class ObjectFileWatcherService : IObjectFileWatcherService
                 }
 
                 _pendingChanges[change.Path] = change;
-                if (!string.IsNullOrWhiteSpace(change.OldPath))
+                if (!string.IsNullOrWhiteSpace(change.OldPath)
+                    && !string.Equals(change.Path, change.OldPath, StringComparison.OrdinalIgnoreCase))
                 {
                     _pendingChanges[change.OldPath] = new ObjectFileChange(ObjectFileChangeKind.Deleted, change.OldPath);
                 }

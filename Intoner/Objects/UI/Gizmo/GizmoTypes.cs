@@ -64,7 +64,7 @@ internal readonly record struct GizmoContext(
     public int SelectionCount => SelectedSnapshots.Count;
     public IReadOnlyList<SceneItemSnapshot>? PivotEditTargets { get; init; }
     public IReadOnlyList<SceneItemSnapshot> EditSnapshots => PivotEditTargets ?? SelectedSnapshots;
-    public bool CanTransform => EditSnapshots.All(static snapshot => !snapshot.Locked);
+    public bool CanTransform => !SceneSelectionTransformMath.HasLockedItems(EditSnapshots);
 }
 
 [StructLayout(LayoutKind.Auto)]

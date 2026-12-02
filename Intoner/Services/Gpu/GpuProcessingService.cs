@@ -13,10 +13,13 @@ public sealed class GpuProcessingService : IDisposable
     private readonly SemaphoreSlim _textureOperationSemaphore = new(1, 1);
     private readonly SemaphoreSlim _modelOperationSemaphore = new(1, 1);
     private readonly SemaphoreSlim _genericOperationSemaphore = new(1, 1);
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly CancellationToken _shutdownToken;
     private int _disposeState;
 
     public GpuProcessingService(ILogger<GpuProcessingService> logger, IUiBuilder uiBuilder)
     {
+        _shutdownToken = _shutdown.Token;
         _device = new GpuProcessingDevice(logger, uiBuilder);
     }
 
@@ -68,77 +71,50 @@ public sealed class GpuProcessingService : IDisposable
             return false;
         }
 
-        var laneSemaphore = ResolveLaneSemaphore(options);
-        if (!laneSemaphore.Wait(0))
+        SemaphoreSlim lane = ResolveLaneSemaphore(options);
+
+        if (!lane.Wait(0, CancellationToken.None))
+            return false;
+
+        if (!_globalOperationSemaphore.Wait(0, CancellationToken.None))
         {
+            lane.Release();
             return false;
         }
 
-        var laneHeld = true;
-        var globalHeld = false;
-        try
+        var acquired = new GpuOperationScope(_globalOperationSemaphore, lane);
+
+        if (token.IsCancellationRequested || IsDisposed)
         {
-            if (token.IsCancellationRequested || IsDisposed)
-            {
-                return false;
-            }
-
-            if (!_globalOperationSemaphore.Wait(0))
-            {
-                return false;
-            }
-
-            globalHeld = true;
-            if (token.IsCancellationRequested || IsDisposed)
-            {
-                return false;
-            }
-
-            scope = new GpuOperationScope(_globalOperationSemaphore, laneSemaphore);
-            globalHeld = false; // scope owns release
-            laneHeld = false;   // scope owns release
-            return true;
+            acquired.Dispose();
+            return false;
         }
-        finally
-        {
-            if (globalHeld)
-            {
-                _globalOperationSemaphore.Release();
-            }
 
-            if (laneHeld)
-            {
-                laneSemaphore.Release();
-            }
-        }
+        scope = acquired;
+        return true;
     }
 
     public async Task<IDisposable> EnterOperationScopeAsync(CancellationToken token, GpuJobOptions options)
     {
-        if (IsDisposed)
-        {
-            throw new ObjectDisposedException(nameof(GpuProcessingService));
-        }
-
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        using var linked = token.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(token, _shutdownToken) : null;
+        CancellationToken waitToken = linked?.Token ?? _shutdownToken;
         var laneSemaphore = ResolveLaneSemaphore(options);
         var laneHeld = false;
         var globalHeld = false;
         try
         {
-            await laneSemaphore.WaitAsync(token).ConfigureAwait(false);
+            await laneSemaphore.WaitAsync(waitToken).ConfigureAwait(false);
             laneHeld = true;
 
-            await _globalOperationSemaphore.WaitAsync(token).ConfigureAwait(false);
+            await _globalOperationSemaphore.WaitAsync(waitToken).ConfigureAwait(false);
             globalHeld = true;
 
-            if (IsDisposed)
-            {
-                throw new ObjectDisposedException(nameof(GpuProcessingService));
-            }
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
 
             return new GpuOperationScope(_globalOperationSemaphore, laneSemaphore);
         }
-        catch
+        catch (Exception ex)
         {
             if (globalHeld)
             {
@@ -148,14 +124,20 @@ public sealed class GpuProcessingService : IDisposable
             if (laneHeld)
             {
                 laneSemaphore.Release();
+            }
+
+            if (ex is OperationCanceledException)
+            {
+                token.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
             }
 
             throw;
         }
     }
 
-    public async Task RunWithOperationAsync(Func<Task> action, CancellationToken token)
-        => await RunWithOperationAsync(action, token, GpuJobOptions.None).ConfigureAwait(false);
+    public Task RunWithOperationAsync(Func<Task> action, CancellationToken token)
+        => RunWithOperationAsync(action, token, GpuJobOptions.None);
 
     public async Task RunWithOperationAsync(Func<Task> action, CancellationToken token, GpuJobOptions options)
     {
@@ -185,49 +167,32 @@ public sealed class GpuProcessingService : IDisposable
             return;
         }
 
-        _genericOperationSemaphore.Dispose();
-        _modelOperationSemaphore.Dispose();
-        _textureOperationSemaphore.Dispose();
-        _globalOperationSemaphore.Dispose();
+        _shutdown.Cancel();
+        _shutdown.Dispose();
         _device.Dispose();
     }
 
-    private readonly struct GpuOperationScope : IDisposable
+    private sealed class GpuOperationScope(SemaphoreSlim global, SemaphoreSlim lane) : IDisposable
     {
-        private readonly SemaphoreSlim _globalSemaphore;
-        private readonly SemaphoreSlim _laneSemaphore;
-
-        public GpuOperationScope(
-            SemaphoreSlim globalSemaphore,
-            SemaphoreSlim laneSemaphore)
-        {
-            _globalSemaphore = globalSemaphore;
-            _laneSemaphore = laneSemaphore;
-        }
+        private SemaphoreSlim? _lane = lane;
 
         public void Dispose()
         {
-            _laneSemaphore.Release();
-            _globalSemaphore.Release();
+            if (Interlocked.Exchange(ref _lane, null) is { } held)
+            {
+                global.Release();
+                held.Release();
+            }
         }
     }
 
     private SemaphoreSlim ResolveLaneSemaphore(GpuJobOptions options)
-    {
-        if ((options & GpuJobOptions.TextureProcessing) != GpuJobOptions.None
-            && (options & GpuJobOptions.ModelProcessing) == GpuJobOptions.None)
+        => (options & (GpuJobOptions.TextureProcessing | GpuJobOptions.ModelProcessing)) switch
         {
-            return _textureOperationSemaphore;
-        }
-
-        if ((options & GpuJobOptions.ModelProcessing) != GpuJobOptions.None
-            && (options & GpuJobOptions.TextureProcessing) == GpuJobOptions.None)
-        {
-            return _modelOperationSemaphore;
-        }
-
-        return _genericOperationSemaphore;
-    }
+            GpuJobOptions.TextureProcessing => _textureOperationSemaphore,
+            GpuJobOptions.ModelProcessing => _modelOperationSemaphore,
+            _ => _genericOperationSemaphore,
+        };
 
     private static bool IsRecoverableGpuFailure(Exception exception)
     {

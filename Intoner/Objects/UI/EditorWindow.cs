@@ -171,7 +171,8 @@ internal sealed class EditorWindow : IntonerWindow, IDisposable
         _editorContentDrawnThisFrame = false;
         _sceneOverlayDrawnThisFrame = false;
         _editorContentWasDrawn = false;
-        _shortcuts.DeactivateAll();
+        _historyCoordinator.CommitPendingInspectorEdits();
+        _workspaces.Deactivate();
         _sceneOverlay.Deactivate();
     }
 
@@ -222,7 +223,7 @@ internal sealed class EditorWindow : IntonerWindow, IDisposable
     {
         if (!_editorContentDrawnThisFrame && _editorContentWasDrawn)
         {
-            _sceneOverlay.Deactivate();
+            DeactivateEditorInteraction();
         }
 
         _editorContentWasDrawn = _editorContentDrawnThisFrame;

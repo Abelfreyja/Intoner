@@ -3,37 +3,39 @@ using Dalamud.Interface;
 using Intoner.Objects.Api;
 using Intoner.Objects.Models;
 using Intoner.Objects.UI.Services;
+using Intoner.Scene;
 using System.Numerics;
 
 namespace Intoner.Objects.UI.Components;
 
 internal static class TransformClipboardControls
 {
-    private const int ButtonCount = 2;
-
-    public static float ResolveWidth()
+    public static Vector3? NextRow(IObjectClipboardService clipboard, string id, ObjectTransformPart part, Vector3? value, bool uniformScale = false)
     {
-        float edge = EditorIconButton.MeasureCompactEdge();
-        return (edge * ButtonCount) + ImGui.GetStyle().ItemSpacing.X;
+        float width = 2 * EditorIconButton.MeasureCompactEdge() + ImGui.GetStyle().ItemSpacing.X;
+        Vector3? paste = null;
+        EditorPropertyTable.NextRow(part.ToString(), width, () =>
+        {
+            if (Draw(clipboard, id, part, value, out Vector3 next, uniformScale))
+                paste = next;
+        });
+        return paste;
     }
 
-    public static bool Draw(IObjectClipboardService clipboard, string id, ObjectTransformPart part, Vector3 value, out Vector3 pastedValue,
+    public static bool Draw(IObjectClipboardService clipboard, string id, ObjectTransformPart part, Vector3? value, out Vector3 pastedValue,
         bool uniformScale = false)
     {
-        pastedValue = default;
-
-        bool pasted = false;
-        string label = ResolveLabel(part);
+        string label = part.ToString();
         Vector4 accent = ResolveAccent(part);
-        if (EditorIconButton.DrawCompact($"{id}_copy", FontAwesomeIcon.Copy, $"Copy {label}", accent))
+        if (EditorIconButton.DrawCompact($"{id}_copy", FontAwesomeIcon.Copy, $"Copy {label}", accent, value.HasValue) && value is { } copy)
         {
-            _ = clipboard.CopyTransform(part, value);
+            _ = clipboard.CopyTransform(part, copy);
         }
 
         ImGui.SameLine();
 
-        bool hasTransform = clipboard.TryPasteTransform(part, out Vector3 clipboardValue);
-        bool canPaste = hasTransform && (!uniformScale || clipboardValue == new Vector3(clipboardValue.X));
+        bool hasTransform = clipboard.TryPasteTransform(part, out pastedValue);
+        bool canPaste = hasTransform && (!uniformScale || SceneTransformMath.IsUniformScale(pastedValue));
         string pasteTooltip = canPaste ? $"Paste {label}" : "Group scaling requires equal X, Y, and Z values.";
 
         if (!hasTransform)
@@ -41,23 +43,8 @@ internal static class TransformClipboardControls
             pasteTooltip = $"Clipboard does not contain {label}";
         }
 
-        if (EditorIconButton.DrawCompact($"{id}_paste", FontAwesomeIcon.FileImport, pasteTooltip, accent, canPaste))
-        {
-            pastedValue = clipboardValue;
-            pasted = true;
-        }
-
-        return pasted;
+        return EditorIconButton.DrawCompact($"{id}_paste", FontAwesomeIcon.FileImport, pasteTooltip, accent, canPaste);
     }
-
-    private static string ResolveLabel(ObjectTransformPart part)
-        => part switch
-        {
-            ObjectTransformPart.Position => "Position",
-            ObjectTransformPart.Rotation => "Rotation",
-            ObjectTransformPart.Scale    => "Scale",
-            _                            => part.ToString(),
-        };
 
     private static Vector4 ResolveAccent(ObjectTransformPart part)
         => part switch

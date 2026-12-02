@@ -19,9 +19,17 @@ internal sealed class ObjectEditorCatalog
         new(LightType.FlatLight, "Flat Light", "Light that emits in a flat box-like shape.", FontAwesomeIcon.GripLines),
     ];
 
+    internal ModelProperty<BgObjectModel, string> BgObjectPath { get; }
+    internal ModelProperty<FurnitureModel, string> FurniturePath { get; }
+    internal ModelProperty<VfxModel, string> VfxPath { get; }
+
     public ObjectEditorCatalog(IObjectCatalogService objectCatalog)
     {
         _objectCatalog = objectCatalog;
+        BgObjectPath = new("Model Path", "BgObjectModelPath", "Change BgObject Model Path", static model => model.ModelPath, ReplaceBgObjectPath);
+        FurniturePath = new("Shared Group Path", "FurnitureSharedGroupPath", "Change Furniture Shared Group Path", static model => model.SharedGroupPath, ReplaceFurniturePath);
+        VfxPath = new("VFX Path", "VfxPath", "Change VFX Path", static model => model.VfxPath,
+            (model, path) => ResolveVfxPlayback(model with { VfxPath = path }));
     }
 
     internal ObjectCatalogData? ReadyCatalog
@@ -143,9 +151,14 @@ internal sealed class ObjectEditorCatalog
         {
             BgObjectModel bgObject => ApplyBgObjectDefaults(bgObject),
             FurnitureModel furniture => ResolveFurnitureCatalogVariant(furniture),
-            VfxModel vfx when ResolveVfxCatalogInfo(vfx.VfxPath)?.CanUseReplayLoop == false => vfx with { Loop = false },
+            VfxModel vfx => ResolveVfxPlayback(vfx),
             _ => model,
         };
+
+    private FurnitureModel ReplaceFurniturePath(FurnitureModel model, string path)
+        => string.Equals(model.SharedGroupPath, path, StringComparison.Ordinal)
+            ? model
+            : ResolveFurnitureCatalogVariant(model with { SharedGroupPath = path, MaterialItem = null });
 
     internal FurnitureModel ResolveFurnitureCatalogVariant(FurnitureModel model)
     {
@@ -168,11 +181,12 @@ internal sealed class ObjectEditorCatalog
     internal ObjectCatalogFurnitureVariant? FindFurnitureCatalogVariant(FurnitureModel model)
         => _objectCatalog.TryResolveFurnitureVariant(model, out ObjectCatalogFurnitureResult result) ? result.Variant : null;
 
-    internal ObjectCatalogVfxInfo? ResolveVfxCatalogInfo(string vfxPath)
-        => _objectCatalog.TryResolveEntry(ObjectCatalogKind.Vfx, vfxPath, out ObjectCatalogEntry? entry)
-        && entry.VfxInfo is { } vfxInfo
-            ? vfxInfo
-            : null;
+    internal bool CanLoopVfx(string path)
+        => !_objectCatalog.TryResolveEntry(ObjectCatalogKind.Vfx, path, out ObjectCatalogEntry? entry)
+        || entry.VfxInfo?.CanUseReplayLoop != false;
+
+    private VfxModel ResolveVfxPlayback(VfxModel model)
+        => model.Loop && !CanLoopVfx(model.VfxPath) ? model with { Loop = false } : model;
 
     internal ObjectCatalogBgObjectInfo? ResolveBgObjectCatalogInfo(string modelPath)
         => _objectCatalog.TryResolveEntry(ObjectCatalogKind.BgObject, modelPath, out ObjectCatalogEntry? entry)

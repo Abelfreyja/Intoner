@@ -10,6 +10,20 @@ internal static class ObjectFolderUtility
         => item is ObjectSceneItemSnapshot snapshot ? snapshot.FolderPath
             : throw new ArgumentException("item does not support folders", nameof(item));
 
+    public static string? GetCommonFolderPath(IReadOnlyList<SceneItemSnapshot> items)
+    {
+        if (items.Count == 0)
+            return null;
+
+        string path = GetItemFolderPath(items[0]);
+        for (int i = 1; i < items.Count; ++i)
+        {
+            if (!string.Equals(path, GetItemFolderPath(items[i]), StringComparison.OrdinalIgnoreCase))
+                return null;
+        }
+        return path;
+    }
+
     public static Guid? GetItemLayoutId(SceneItemSnapshot item)
         => item is ObjectSceneItemSnapshot snapshot ? snapshot.LayoutId
             : throw new ArgumentException("item does not support layout ownership", nameof(item));

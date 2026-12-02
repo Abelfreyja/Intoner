@@ -178,9 +178,7 @@ internal sealed unsafe class LightObjectRuntime : DrawObjectRuntime
         }
 
         LightModel model = (LightModel)Snapshot.Model;
-        TextureFlags expectedType = model.LightType == LightType.AreaLight
-            ? TextureFlags.TextureTypeCube
-            : TextureFlags.TextureType2D;
+        TextureFlags? expectedType = LightModel.GetProjectionTextureType(model.LightType);
 
         if (failed
          || _pendingProjectionTexture->Texture == null

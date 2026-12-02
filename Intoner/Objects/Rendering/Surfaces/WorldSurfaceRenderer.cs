@@ -316,22 +316,8 @@ internal sealed class WorldSurfaceRenderer : IDisposable
                 MipLodBias = 0f,
                 MaximumAnisotropy = 1,
             });
-            _rasterizerState = new RasterizerState(device, new RasterizerStateDescription
-            {
-                CullMode = CullMode.None,
-                FillMode = FillMode.Solid,
-                IsDepthClipEnabled = true,
-                IsFrontCounterClockwise = false,
-                IsMultisampleEnabled = false,
-                IsScissorEnabled = false,
-            });
-            _depthStencilState = new DepthStencilState(device, new DepthStencilStateDescription
-            {
-                IsDepthEnabled = false,
-                DepthWriteMask = DepthWriteMask.Zero,
-                DepthComparison = Comparison.Always,
-                IsStencilEnabled = false,
-            });
+            _rasterizerState = GpuRenderStateUtility.CreateRasterizerState(device, depthClip: true);
+            _depthStencilState = GpuRenderStateUtility.CreateDepthState(device);
             _blendState = GpuRenderStateUtility.CreateAlphaBlendState(device);
             _placeholderTexture = GpuTextureView.CreateRgba(device, CheckerSize, CheckerSize, CreateCheckerPixels());
         }

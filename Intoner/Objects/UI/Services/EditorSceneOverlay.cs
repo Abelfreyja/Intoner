@@ -312,9 +312,10 @@ internal sealed class EditorSceneOverlay
         IReadOnlyList<SceneItemBoundsSnapshot> sceneBounds = GetEditorBoundsSnapshots(_sceneItemService.GetBoundsSnapshots(), scene.ItemLookup, scene.ActiveItemLookup);
         _sceneState.EvaluatePlacement(objectBounds);
         _interaction.SelectionChanged(_interaction.Selection.TryPrune(scene.SelectableItemIds));
-        IReadOnlyList<SceneItemSnapshot> activeSelection = _interaction.Selection.ResolveSelectedItems(scene.ActiveItemLookup);
+        IReadOnlyList<SceneItemSnapshot> activeSelection = _interaction.Selection.HasSelection
+            ? _interaction.Selection.ResolveSelectedItems(scene.ActiveItemLookup) : [];
 
-        if (activeSelection.Any(static snapshot => snapshot.Locked)
+        if (SceneSelectionTransformMath.HasLockedItems(activeSelection)
             && SceneGroupUtility.ResolveSelectedGroup(activeSelection) is not { Locked: false })
         {
             activeSelection = [];

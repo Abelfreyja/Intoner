@@ -40,29 +40,17 @@ internal sealed class ChoiceSettingEntry<TValue> : ISettingEntry
     public void DrawRow(Vector4 accent, bool prominentControl)
     {
         TValue value = _readValue();
-        bool enabled = _isEnabled();
-        bool changed = _style switch
-        {
-            ChoiceRowStyle.Segmented => SegmentedChoiceRow.Draw(
+
+        if (ChoiceRow.Draw(
                 Definition,
                 _options,
                 ref value,
                 accent,
                 prominentControl,
-                enabled,
+                _isEnabled(),
                 _isOptionEnabled,
-                _layout),
-            _ => ChoiceRow.Draw(
-                Definition,
-                _options,
-                ref value,
-                accent,
-                enabled,
-                _isOptionEnabled,
-                _layout),
-        };
-
-        if (changed)
+                _style,
+                _layout))
         {
             _writeValue(value);
         }

@@ -146,7 +146,7 @@ internal sealed class ObjectKindService : IObjectKindService
                 && Enum.IsDefined(model.LightType)
                 && Enum.IsDefined(model.FalloffType)
                 && (string.IsNullOrEmpty(model.ProjectionTexturePath)
-                    || (LightModel.SupportsProjectionTexture(model.LightType)
+                    || (LightModel.GetProjectionTextureType(model.LightType).HasValue
                         && GameAssetPathRules.IsFileKind(model.ProjectionTexturePath, GameAssetFileKind.Tex)))
                 && NumericsUtility.IsFinite(model.Color)
                 && float.IsFinite(model.Intensity)
@@ -264,9 +264,9 @@ internal sealed class ObjectKindService : IObjectKindService
             Model = lightModel with
             {
                 Color = new Vector3(
-                    Math.Clamp(lightModel.Color.X, 0f, 50f),
-                    Math.Clamp(lightModel.Color.Y, 0f, 50f),
-                    Math.Clamp(lightModel.Color.Z, 0f, 50f)),
+                    Math.Clamp(lightModel.Color.X, 0f, LightModel.MaxColorComponent),
+                    Math.Clamp(lightModel.Color.Y, 0f, LightModel.MaxColorComponent),
+                    Math.Clamp(lightModel.Color.Z, 0f, LightModel.MaxColorComponent)),
                 Intensity = Math.Clamp(lightModel.Intensity, 0f, 100f),
                 Shape = shape with
                 {

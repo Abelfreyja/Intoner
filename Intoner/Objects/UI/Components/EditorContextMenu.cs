@@ -29,7 +29,7 @@ internal static class EditorContextMenu
         | ImGuiWindowFlags.NoTitleBar
         | ImGuiWindowFlags.NoNavFocus;
 
-    private static readonly SubMenuState SubMenu = new();
+    private static readonly SubMenuLeaveTracker SubMenu = new();
 
     public static float ItemHeight
         => MathF.Max(RowHeight * ImGuiHelpers.GlobalScale,
@@ -76,6 +76,26 @@ internal static class EditorContextMenu
         }
 
         return BeginPopup(id, anchor, ImGuiCond.Appearing, width, tooltipAccent: tooltipAccent);
+    }
+
+    /// <summary> opens beside a control, aligned to its vertical center </summary>
+    public static PopupScope BeginBeside(string id, EditorScreenArea control, Vector2 sizeLimit, Vector4 accent)
+    {
+        ImGuiViewportPtr viewport = ImGui.GetWindowViewport();
+        Vector2 workMin = viewport.WorkPos;
+        Vector2 workMax = workMin + viewport.WorkSize;
+        float gap = ImGui.GetStyle().ItemSpacing.X;
+        float right = workMax.X - control.Max.X - gap;
+        float left = control.Min.X - workMin.X - gap;
+        bool placeRight = right >= sizeLimit.X || right >= left;
+        float width = MathF.Min(sizeLimit.X, MathF.Max(right, left));
+        Vector2 size = ApplyPopupConstraints(width, maximumHeight: sizeLimit.Y);
+        float x = placeRight ? control.Max.X + gap : control.Min.X - gap - size.X;
+        float y = (control.Min.Y + control.Max.Y) * 0.5f;
+        Vector2 anchor = Vector2.Clamp(new Vector2(x, y), workMin + new Vector2(0f, size.Y * 0.5f),
+            workMax - new Vector2(size.X, size.Y * 0.5f));
+        ImGui.SetNextWindowPos(anchor, ImGuiCond.Appearing, new Vector2(0f, 0.5f));
+        return new PopupScope(id, PopupFlags, accent);
     }
 
     private static PopupScope BeginPopup(
@@ -284,14 +304,16 @@ internal static class EditorContextMenu
         ImGui.TextDisabled(text);
     }
 
-    public static Vector2 ApplyPopupConstraints(float? width = null, float minimumWidth = 0f)
+    public static Vector2 ApplyPopupConstraints(float? width = null, float minimumWidth = 0f, float? maximumHeight = null)
     {
         float scale = ImGuiHelpers.GlobalScale;
         ImGuiViewportPtr viewport = ImGui.GetWindowViewport();
         float availableWidth = MathF.Max(1f, viewport.WorkSize.X - (24f * scale));
         float maxWidth = Math.Clamp(MathF.Max(minimumWidth, width ?? MaximumPopupWidth * scale), 1f, availableWidth);
         float minWidth = width.HasValue ? maxWidth : MathF.Min(MinimumPopupWidth * scale, maxWidth);
-        float maxHeight = MathF.Max(1f, MathF.Min(420f * scale, viewport.WorkSize.Y * 0.70f));
+        float maxHeight = MathF.Max(1f, maximumHeight is { } requestedHeight
+            ? MathF.Min(requestedHeight, viewport.WorkSize.Y - 24f * scale)
+            : MathF.Min(420f * scale, viewport.WorkSize.Y * 0.70f));
         ImGui.SetNextWindowSizeConstraints(
             new Vector2(minWidth, 0f),
             new Vector2(maxWidth, maxHeight));
@@ -612,7 +634,7 @@ internal static class EditorContextMenu
             _popup = popup;
             if (Success)
             {
-                SubMenu.Enter();
+                ++SubMenu.Depth;
             }
         }
 
@@ -625,7 +647,7 @@ internal static class EditorContextMenu
                 return;
             }
 
-            if (Success && SubMenu.ShouldClose(_depth, _id, _parentMin, _parentMax))
+            if (Success && ShouldClose())
             {
                 CloseCurrentSubMenu();
                 SubMenu.Reset(_depth);
@@ -634,7 +656,7 @@ internal static class EditorContextMenu
             _popup.Dispose();
             if (Success)
             {
-                SubMenu.Exit();
+                --SubMenu.Depth;
             }
 
             _disposed = true;
@@ -642,6 +664,13 @@ internal static class EditorContextMenu
 
         public static implicit operator bool(SubMenuScope value)
             => value.Success;
+
+        private bool ShouldClose()
+        {
+            ImGuiHoveredFlags hoverFlags = ImGuiHoveredFlags.ChildWindows | ImGuiHoveredFlags.AllowWhenBlockedByPopup;
+            bool hovered = ImGui.IsWindowHovered(hoverFlags) || EditorInputUtility.IsMouseInside(_parentMin, _parentMax);
+            return SubMenu.ShouldClose(_depth, _id, hovered, ImGui.GetTime(), SubMenuCloseDelaySeconds);
+        }
 
         private static void CloseCurrentSubMenu()
         {
@@ -653,39 +682,13 @@ internal static class EditorContextMenu
             }
         }
     }
-
-    private sealed class SubMenuState
-    {
-        private readonly SubMenuLeaveTracker _leaveTracker = new();
-        private int _depth;
-
-        public int Depth => _depth;
-
-        public void Enter()
-            => _depth++;
-
-        public void Exit()
-            => _depth--;
-
-        public void Reset(int depth)
-            => _leaveTracker.Reset(depth);
-
-        public void ResetIfTracked(int depth, string id)
-            => _leaveTracker.ResetIfTracked(depth, id);
-
-        public bool ShouldClose(int depth, string id, Vector2 parentMin, Vector2 parentMax)
-        {
-            ImGuiHoveredFlags hoverFlags = ImGuiHoveredFlags.ChildWindows | ImGuiHoveredFlags.AllowWhenBlockedByPopup;
-            bool hovered = ImGui.IsWindowHovered(hoverFlags)
-                || EditorInputUtility.IsMouseInside(parentMin, parentMax);
-            return _leaveTracker.ShouldClose(depth, id, hovered, ImGui.GetTime(), SubMenuCloseDelaySeconds);
-        }
-    }
 }
 
 internal sealed class SubMenuLeaveTracker
 {
     private readonly Dictionary<int, LeaveState> _states = [];
+
+    public int Depth { get; set; }
 
     public bool ShouldClose(int depth, string id, bool hovered, double now, double delay)
     {

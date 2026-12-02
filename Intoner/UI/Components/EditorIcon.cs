@@ -77,8 +77,10 @@ internal static class EditorIcon
         Vector2 max,
         Vector4 color,
         float scale = 1f)
+        => DrawCentered(drawList, icon, Measure(icon, scale), min, max, color);
+
+    public static void DrawCentered(ImDrawListPtr drawList, FontAwesomeIcon icon, Metrics metrics, Vector2 min, Vector2 max, Vector4 color)
     {
-        Metrics metrics = Measure(icon, scale);
         Vector2 size = max - min;
         Draw(
             drawList,

@@ -5,7 +5,7 @@ internal static class SceneItemHistoryChanges
 {
     public static IReadOnlyList<SceneItemSnapshotChange> Build(
         IReadOnlyList<SceneItemSnapshot> beforeSnapshots,
-        IReadOnlyList<SceneItemSnapshot> afterSnapshots)
+        IReadOnlyList<SceneItemSnapshot> afterSnapshots, List<SceneItemSnapshot>? unchanged = null)
     {
         var beforeById = new Dictionary<Guid, SceneItemSnapshot>(beforeSnapshots.Count);
         foreach (SceneItemSnapshot snapshot in beforeSnapshots)
@@ -21,20 +21,16 @@ internal static class SceneItemHistoryChanges
         List<SceneItemSnapshotChange> changes = new(Math.Max(beforeById.Count, afterById.Count));
         foreach ((Guid id, SceneItemSnapshot before) in beforeById)
         {
-            SceneItemSnapshotChange change = new(before, afterById.GetValueOrDefault(id));
+            afterById.Remove(id, out SceneItemSnapshot? after);
+            SceneItemSnapshotChange change = new(before, after);
             if (change.HasChange)
-            {
                 changes.Add(change);
-            }
+            else
+                unchanged?.Add(before);
         }
 
-        foreach ((Guid id, SceneItemSnapshot after) in afterById)
-        {
-            if (!beforeById.ContainsKey(id))
-            {
-                changes.Add(new SceneItemSnapshotChange(null, after));
-            }
-        }
+        foreach (SceneItemSnapshot added in afterById.Values)
+            changes.Add(new SceneItemSnapshotChange(null, added));
 
         return changes;
     }

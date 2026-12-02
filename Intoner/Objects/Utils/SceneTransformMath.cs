@@ -25,12 +25,34 @@ internal static class SceneTransformMath
 
     /// <summary> gets the smallest common factor that preserves the minimum size on every axis </summary>
     public static float MinimumUniformScaleFactor(Vector3 scale)
-        => MinimumScale / MathF.Min(scale.X, MathF.Min(scale.Y, scale.Z));
+    {
+        float smallest = MathF.Min(scale.X, MathF.Min(scale.Y, scale.Z));
+        float factor = MinimumScale / smallest;
+        return smallest > 0f && smallest * factor < MinimumScale ? MathF.BitIncrement(factor) : factor;
+    }
+
+    /// <summary> gets the smallest drag delta that preserves a uniform scale factor after rounding </summary>
+    public static float MinimumUniformScaleDelta(float start, float minimumFactor)
+    {
+        float minimum = MathF.Max(MinimumScale, start * minimumFactor);
+        if (minimum / start < minimumFactor)
+            minimum = MathF.BitIncrement(minimum);
+
+        float delta = minimum - start;
+        if (start + delta < minimum)
+            delta = MathF.BitIncrement(delta);
+        return MathF.Min(0f, delta);
+    }
+
+    public static bool IsUniformScale(Vector3 scale) => scale == new Vector3(scale.X);
 
     public static Vector3 WithAxisScale(Vector3 startScale, int axis, float value, bool uniform)
     {
         if (uniform)
         {
+            if (IsUniformScale(startScale))
+                return new Vector3(MathF.Max(MinimumScale, value));
+
             return startScale * MathF.Max(MinimumUniformScaleFactor(startScale), value / startScale[axis]);
         }
 

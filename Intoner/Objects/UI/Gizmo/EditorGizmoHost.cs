@@ -7,15 +7,18 @@ namespace Intoner.Objects.UI;
 internal sealed class EditorGizmoHost : IGizmoHost
 {
     private readonly EditorSelectionService _editorSelection;
+    private readonly EditorSceneState _sceneState;
     private readonly ISceneItemService _sceneItemService;
     private readonly IHistoryCoordinator _historyCoordinator;
 
     public EditorGizmoHost(
         EditorSelectionService editorSelection,
+        EditorSceneState sceneState,
         ISceneItemService sceneItemService,
         IHistoryCoordinator historyCoordinator)
     {
         _editorSelection = editorSelection;
+        _sceneState = sceneState;
         _sceneItemService = sceneItemService;
         _historyCoordinator = historyCoordinator;
     }
@@ -49,8 +52,15 @@ internal sealed class EditorGizmoHost : IGizmoHost
     bool IGizmoHost.TryRemoveSelectedItems(IReadOnlyList<SceneItemSnapshot> selectedSnapshots)
         => _historyCoordinator.TryRemoveSceneItems(selectedSnapshots);
 
-    bool IGizmoHost.TryMoveItemToPlayerWithHistory(Guid itemId)
-        => _historyCoordinator.TryMoveItemToPlayer(itemId);
+    (IReadOnlyList<SceneItemSnapshot> Items, bool Enabled) IGizmoHost.ResolveMoveToPlayerSelection()
+    {
+        EditorSceneState.EditorSceneData scene = _sceneState.GetEditorSceneData();
+        IReadOnlyList<SceneItemSnapshot> items = _sceneState.ResolveSelectedCurrentItems(scene);
+        return (items, scene.CanMoveToPlayer(items));
+    }
+
+    bool IGizmoHost.TryMoveItemsToPlayerWithHistory(IReadOnlyList<SceneItemSnapshot> items)
+        => _historyCoordinator.TryMoveItemsToPlayer(items);
 
     bool IGizmoHost.TryCenterGroupPivot(SceneGroupSnapshot group)
         => _historyCoordinator.TryCenterGroupPivot(group);

@@ -703,9 +703,7 @@ internal sealed class CollectionModSettingsEditor
             new Vector2(EditorLayout.Scaled(8f), MathF.Max(0f, (EditorLayout.Scaled(27f) - ImGui.GetTextLineHeight()) * 0.5f)));
         using var disabled = ImRaii.Disabled(!modEnabled || !group.Available);
 
-        return group.Kind == ObjectCollectionModSettingsGroupKind.Single
-            ? DrawObjectCollectionSingleModGroup(collection, entryIndex, group, layout.ControlWidth)
-            : DrawObjectCollectionMultiModGroup(collection, entryIndex, group, layout.ControlWidth);
+        return DrawObjectCollectionModGroupOptions(collection, entryIndex, group, layout.ControlWidth);
     }
 
     private bool DrawObjectCollectionModSettingReset(
@@ -733,7 +731,7 @@ internal sealed class CollectionModSettingsEditor
             return false;
         }
 
-        ClearObjectCollectionModGroupSelection(collection, entryIndex, group.Name);
+        UpdateObjectCollectionModGroupSelection(collection, entryIndex, group.Name, selectedOptionNames: null);
         return true;
     }
 
@@ -745,84 +743,34 @@ internal sealed class CollectionModSettingsEditor
             _ => ThemeColors.AccentGrey,
         };
 
-    private bool DrawObjectCollectionSingleModGroup(
+    private bool DrawObjectCollectionModGroupOptions(
         ObjectCollectionSnapshot collection,
         int entryIndex,
         ObjectCollectionModSettingsGroup group,
         float width)
     {
-        string preview = ResolveSelectedObjectCollectionSingleModOptionLabel(group);
-
+        bool single = group.Kind == ObjectCollectionModSettingsGroupKind.Single;
+        string preview = single
+            ? ResolveSelectedObjectCollectionSingleModOptionLabel(group)
+            : BuildObjectCollectionMultiModGroupPreview(group);
         ImGui.SetNextItemWidth(width);
-        using var combo = ImRaii.Combo("##singleOption", preview);
+        using var combo = ImRaii.Combo(single ? "##singleOption" : "##multiOptions", preview);
+
         if (!combo)
         {
-            if (ImGui.IsItemHovered() && ImGui.CalcTextSize(preview).X > width)
+            if (ImGui.IsItemHovered() && (!single || ImGui.CalcTextSize(preview).X > width))
             {
-                IntonerTooltip.DrawText(preview);
-            }
-
-            return false;
-        }
-
-        for (var optionIndex = 0; optionIndex < group.Options.Count; ++optionIndex)
-        {
-            ObjectCollectionModSettingsOption option = group.Options[optionIndex];
-            if (!option.Visible)
-            {
-                continue;
-            }
-
-            bool selected = option.Selected;
-            using var optionId = ImRaii.PushId(optionIndex);
-            bool changed;
-            using (ImRaii.Disabled(!option.Available))
-            {
-                changed = ImGui.Selectable(
-                    ResolveModSettingLabel(option.Name, UnnamedModOptionLabel),
-                    selected);
-            }
-
-            if (changed)
-            {
-                UpdateObjectCollectionModGroupSelection(collection, entryIndex, group.Name, [option.Name]);
-                return true;
-            }
-
-            if (selected)
-            {
-                ImGui.SetItemDefaultFocus();
-            }
-
-            DrawObjectCollectionModOptionTooltip(option);
-        }
-
-        return false;
-    }
-
-    private bool DrawObjectCollectionMultiModGroup(
-        ObjectCollectionSnapshot collection,
-        int entryIndex,
-        ObjectCollectionModSettingsGroup group,
-        float width)
-    {
-        string preview = BuildObjectCollectionMultiModGroupPreview(group);
-        ImGui.SetNextItemWidth(width);
-        using var combo = ImRaii.Combo("##multiOptions", preview);
-        if (!combo)
-        {
-            if (ImGui.IsItemHovered())
-            {
-                IntonerTooltip.DrawText(BuildObjectCollectionMultiModGroupTooltip(group));
+                IntonerTooltip.DrawText(single ? preview : BuildObjectCollectionMultiModGroupTooltip(group));
             }
 
             return false;
         }
 
         bool edited = false;
-        for (var optionIndex = 0; optionIndex < group.Options.Count; ++optionIndex)
+        for (int optionIndex = 0; optionIndex < group.Options.Count; ++optionIndex)
         {
             ObjectCollectionModSettingsOption option = group.Options[optionIndex];
+
             if (!option.Visible)
             {
                 continue;
@@ -833,16 +781,28 @@ internal sealed class CollectionModSettingsEditor
             bool changed;
             using (ImRaii.Disabled(edited || !option.Available))
             {
-                changed = ImGui.Checkbox(
-                    ResolveModSettingLabel(option.Name, UnnamedModOptionLabel),
-                    ref selected);
+                string label = ResolveModSettingLabel(option.Name, UnnamedModOptionLabel);
+                changed = single ? ImGui.Selectable(label, selected) : ImGui.Checkbox(label, ref selected);
             }
 
             if (changed)
             {
-                List<string> selectedOptions = BuildToggledObjectCollectionModOptionSelection(group, optionIndex, selected);
+                IReadOnlyList<string> selectedOptions = single
+                    ? [option.Name]
+                    : BuildToggledObjectCollectionModOptionSelection(group, optionIndex, selected);
                 UpdateObjectCollectionModGroupSelection(collection, entryIndex, group.Name, selectedOptions);
+
+                if (single)
+                {
+                    return true;
+                }
+
                 edited = true;
+            }
+
+            if (single && selected)
+            {
+                ImGui.SetItemDefaultFocus();
             }
 
             DrawObjectCollectionModOptionTooltip(option);
@@ -1005,7 +965,7 @@ internal sealed class CollectionModSettingsEditor
         ObjectCollectionSnapshot collection,
         int index,
         string groupName,
-        IReadOnlyList<string> selectedOptionNames)
+        IReadOnlyList<string>? selectedOptionNames)
     {
         if (index < 0 || index >= collection.Record.Entries.Count)
         {
@@ -1015,31 +975,18 @@ internal sealed class CollectionModSettingsEditor
         string normalizedGroupName = CollectionModSettingsUtility.NormalizeGroupName(groupName);
         ObjectCollectionModSettings entry = collection.Record.Entries[index];
         Dictionary<string, List<string>> settings = CollectionModSettingsUtility.CloneSettings(entry.Settings);
-        CollectionModSettingsUtility.RemoveGroup(settings, normalizedGroupName);
-        if (!CollectionModSettingsUtility.TryNormalizeOptionNames(selectedOptionNames, out List<string> normalizedOptionNames))
+        bool removed = CollectionModSettingsUtility.RemoveGroup(settings, normalizedGroupName);
+
+        if (selectedOptionNames is not null)
         {
-            return;
+            if (!CollectionModSettingsUtility.TryNormalizeOptionNames(selectedOptionNames, out List<string> normalizedOptionNames))
+            {
+                return;
+            }
+
+            settings[normalizedGroupName] = normalizedOptionNames;
         }
-
-        settings[normalizedGroupName] = normalizedOptionNames;
-
-        UpdateObjectCollectionEntry(collection, index, entry with { Settings = settings });
-    }
-
-    private void ClearObjectCollectionModGroupSelection(
-        ObjectCollectionSnapshot collection,
-        int index,
-        string groupName)
-    {
-        if (index < 0 || index >= collection.Record.Entries.Count)
-        {
-            return;
-        }
-
-        string normalizedGroupName = CollectionModSettingsUtility.NormalizeGroupName(groupName);
-        ObjectCollectionModSettings entry = collection.Record.Entries[index];
-        Dictionary<string, List<string>> settings = CollectionModSettingsUtility.CloneSettings(entry.Settings);
-        if (!CollectionModSettingsUtility.RemoveGroup(settings, normalizedGroupName))
+        else if (!removed)
         {
             return;
         }

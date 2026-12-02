@@ -191,6 +191,7 @@ internal sealed class ObjectOrganizationService : IObjectOrganizationService
         IReadOnlyList<TSnapshot> resolvedSnapshots = [];
         SceneMutationStatus status = _sceneItems.ApplyChanges(
             changes,
+            [],
             () =>
             {
                 if (!_sceneItems.TryResolvePlacedItems(requestedSnapshots, out resolvedSnapshots))

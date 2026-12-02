@@ -62,7 +62,7 @@ internal sealed class LocalObjectFileChangeTracker
 
     private bool IsExternalChange(ObjectFileChange change)
     {
-        if (!IsExpectedState(change.Path))
+        if (change.Kind == ObjectFileChangeKind.Error || (_isTrackedPath(change.Path) && !IsExpectedState(change.Path)))
         {
             return true;
         }

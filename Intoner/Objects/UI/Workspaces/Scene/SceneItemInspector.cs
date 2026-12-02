@@ -1,8 +1,9 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility.Raii;
+using Dalamud.Plugin.Services;
 using Intoner.Displays;
-using Intoner.Objects.Catalog;
 using Intoner.Objects.Collections;
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
@@ -12,7 +13,6 @@ using Intoner.Objects.Utils;
 using Intoner.Scene;
 using Intoner.Services.Configuration;
 using Intoner.Services.Gpu;
-using System.Globalization;
 using System.Numerics;
 using System.Text.Json;
 
@@ -34,10 +34,13 @@ internal sealed partial class SceneItemInspector
     private readonly SceneEditorCommands          _sceneCommands;
     private readonly EditorOverlayLayer           _editorOverlayLayer;
     private readonly SceneTransformEditor         _transformEditor;
-    private readonly FurnitureModelEditor         _furnitureEditor;
+    private readonly InspectorModelEditor         _models;
     private readonly SceneItemControls            _sceneItems;
-    private readonly ObjectEditorCatalog          _catalogInfo;
-    private readonly EditorAssetSoundQuery        _assetSound;
+    private readonly ISharedImmediateTexture      _mixedInputPattern;
+
+    private readonly SelectionPropertyRows<ObjectSceneItemSnapshot> _selectionRows = new();
+    private readonly InspectorSections _singleSections = new();
+    private readonly InspectorSections _multiSections = new();
     private InspectorMetadata? _inspectorMetadata;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -60,11 +63,11 @@ internal sealed partial class SceneItemInspector
         SceneEditorCommands sceneCommands,
         EditorOverlayLayer editorOverlayLayer,
         SceneTransformEditor transformEditor,
-        FurnitureModelEditor furnitureEditor,
+        InspectorModelEditor models,
         SceneItemControls sceneItems,
-        ObjectEditorCatalog catalogInfo,
-        EditorAssetSoundQuery assetSound)
+        ITextureProvider textures)
     {
+        _mixedInputPattern       = textures.GetFromManifestResource(typeof(SceneItemInspector).Assembly, "pixel.png");
         _sceneView               = sceneView;
         _sceneInputService       = sceneInputService;
         _sceneLocationService    = sceneLocationService;
@@ -79,43 +82,38 @@ internal sealed partial class SceneItemInspector
         _sceneCommands           = sceneCommands;
         _editorOverlayLayer      = editorOverlayLayer;
         _transformEditor         = transformEditor;
-        _furnitureEditor         = furnitureEditor;
+        _models                  = models;
         _sceneItems              = sceneItems;
-        _catalogInfo             = catalogInfo;
-        _assetSound              = assetSound;
     }
 
     internal sealed record InspectorMetadata(
-        ObjectKind Kind,
+        ObjectKind? Kind,
         bool Active,
         DateTime CreatedAtUtc,
         SceneCreationContext Location,
         EditorBadge[] Details,
         EditorBadge[] LocationBadges);
 
-    private void DrawInspectorMetadata(ObjectSnapshot snapshot, bool selectedActive)
+    private void DrawInspectorMetadata(ObjectSceneItemSnapshot snapshot, bool selectedActive)
     {
-        EditorTextUtility.ClippedText name = EditorTextUtility.ClipTextToWidthResult(snapshot.Name, ImGui.GetContentRegionAvail().X);
-        ImGui.TextUnformatted(name.Text);
-        if (ImGui.IsWindowHovered())
-        {
-            EditorTextUtility.AttachTooltipIfClipped(ImGui.GetItemRectMin(), ImGui.GetItemRectSize(), snapshot.Name, name.IsClipped);
-        }
-
+        EditorTextUtility.DrawClippedText(snapshot.Name);
         InspectorMetadata metadata = ResolveInspectorMetadata(snapshot, selectedActive);
         EditorBadgeRenderer.DrawInline(metadata.Details, wrap: true);
-        bool canEdit = snapshot.CreatedIn.IsAssigned
-                    && _sceneLocationService.PublicWorlds.Count > 0
-                    && _sceneState.ResolveSelectedCurrentItems().All(static item => item is ObjectSnapshot { CreatedIn.IsAssigned: true });
+        DrawLocationBadges(metadata.LocationBadges);
+    }
+
+    private void DrawLocationBadges(EditorBadge[] badges)
+    {
+        bool canEdit = _locationsAssigned && _sceneLocationService.PublicWorlds.Count > 0;
         EditorBadge editBadge = EditorBadge.IconOnly(
             FontAwesomeIcon.Pen,
             "Edit location",
             canEdit
-                ? "Change the selected objects' world or housing address."
-                : "Select objects with a known world and territory to edit location.",
+                ? "Change world or housing address."
+                : "Select items with a known world and territory to edit location.",
             canEdit ? ThemeColors.AccentPrimary : ThemeColors.TextDisabled);
         if (EditorBadgeRenderer.DrawInline(
-                metadata.LocationBadges,
+                badges,
                 wrap: true,
                 action: new EditorBadgeRenderer.InlineAction("editObjectLocation", editBadge, canEdit)))
         {
@@ -123,10 +121,11 @@ internal sealed partial class SceneItemInspector
         }
     }
 
-    private InspectorMetadata ResolveInspectorMetadata(ObjectSnapshot snapshot, bool selectedActive)
+    private InspectorMetadata ResolveInspectorMetadata(ObjectSceneItemSnapshot snapshot, bool selectedActive)
     {
+        ObjectKind? kind = (snapshot as ObjectSnapshot)?.Kind;
         if (_inspectorMetadata is { } cached
-            && cached.Kind == snapshot.Kind
+            && cached.Kind == kind
             && cached.Active == selectedActive
             && cached.CreatedAtUtc == snapshot.CreatedAtUtc
             && cached.Location == snapshot.CreatedIn)
@@ -135,52 +134,13 @@ internal sealed partial class SceneItemInspector
         }
 
         SceneCreationContext location = snapshot.CreatedIn;
-        List<EditorBadge> locationBadges = [];
-        if (location.HasLocation)
-        {
-            (string dataCenter, string worlds) = SceneItemPresentation.DescribeWorldSelection(location.Worlds, _sceneLocationService);
-            locationBadges.Add(new EditorBadge(dataCenter, Icon: FontAwesomeIcon.NetworkWired, Tooltip: "Data center", TooltipDetail: dataCenter));
-            if (location.Worlds is not { AllDataCenters: true })
-            {
-                locationBadges.Add(new EditorBadge(worlds, Icon: FontAwesomeIcon.Globe, Tooltip: "Worlds", TooltipDetail: worlds));
-            }
-
-            string territoryName = SceneItemPresentation.ResolveSceneLocationLabel(location.TerritoryName, location.TerritoryId, "Territory");
-            locationBadges.Add(new EditorBadge(territoryName, Icon: FontAwesomeIcon.MapMarkerAlt, Tooltip: "Territory", TooltipDetail: territoryName));
-            if (location.WardId != 0)
-            {
-                locationBadges.Add(EditorBadge.Label($"Ward {location.WardId.ToString(CultureInfo.InvariantCulture)}"));
-            }
-
-            if (location.Address.DivisionId == 2)
-            {
-                locationBadges.Add(EditorBadge.Label("Subdivision"));
-            }
-
-            if (location.HouseId != 0)
-            {
-                locationBadges.Add(EditorBadge.Label(location.HouseId == 100
-                    ? "Apartment"
-                    : $"Plot {location.HouseId.ToString(CultureInfo.InvariantCulture)}"));
-            }
-
-            if (location.RoomId != 0)
-            {
-                locationBadges.Add(EditorBadge.Label($"Room {location.RoomId.ToString(CultureInfo.InvariantCulture)}"));
-            }
-        }
-        else
-        {
-            locationBadges.Add(EditorBadge.Label("Location unavailable", FontAwesomeIcon.MapMarkerAlt));
-        }
-
         _inspectorMetadata = new InspectorMetadata(
-            snapshot.Kind,
+            kind,
             selectedActive,
             snapshot.CreatedAtUtc,
             location,
             [
-                EditorBadge.Label(snapshot.Kind.ToString(), SceneItemPresentation.ResolveObjectKindIcon(snapshot.Kind)),
+                SceneItemPresentation.KindBadge(kind),
                 EditorBadge.Label(
                     selectedActive ? "Active" : "Inactive",
                     FontAwesomeIcon.Running,
@@ -190,7 +150,7 @@ internal sealed partial class SceneItemInspector
                     FontAwesomeIcon.Clock,
                     tooltip: $"Created {EditorTimestampFormatter.FormatFull(snapshot.CreatedAtUtc)}"),
             ],
-            [.. locationBadges]);
+            SceneItemPresentation.BuildLocationBadges([location], _sceneLocationService));
         return _inspectorMetadata;
     }
 
@@ -198,7 +158,7 @@ internal sealed partial class SceneItemInspector
     {
         _historyCoordinator.CommitPendingInspectorEdits();
         IReadOnlyList<SceneItemSnapshot> selected = _sceneState.ResolveSelectedCurrentItems();
-        ObjectSnapshot[] snapshots = selected.OfType<ObjectSnapshot>().ToArray();
+        ObjectSceneItemSnapshot[] snapshots = selected.OfType<ObjectSceneItemSnapshot>().ToArray();
 
         if (snapshots.Length == 0 || snapshots.Length != selected.Count
             || snapshots.Any(static item => !item.CreatedIn.IsAssigned))
@@ -215,10 +175,10 @@ internal sealed partial class SceneItemInspector
                 edit.Draw,
                 _ => edit.RowCount * MathF.Truncate(ImGui.GetFrameHeight() + EditorLayout.Scaled(6f)),
                 () => edit.CanApply),
-            () => edit.TryGetChange(out SceneLocationChange change)
-               && _historyCoordinator.TryChangeObjectLocation(snapshots, change)) with
+            () => edit.TryGetChanges(out IReadOnlyDictionary<SceneCreationContext, SceneLocationChange> changes)
+               && _historyCoordinator.TryChangeObjectLocations(snapshots, changes)) with
             {
-                Detail = snapshots.Length == 1 ? snapshots[0].Name : $"{snapshots.Length} objects",
+                Detail = _interaction.Selection.Count == 1 ? snapshots[^1].Name : $"{_interaction.Selection.Count} selected",
                 FailureMessage = "The location could not be saved. Close and reopen this editor to try again.",
             });
     }
@@ -228,9 +188,6 @@ internal sealed partial class SceneItemInspector
         SceneItemSnapshot? selectedItem = _interaction.Selection.PrimaryItemId is { } itemId
             ? scene.FindCurrentItem(itemId)
             : null;
-        ObjectSnapshot? selected = selectedItem as ObjectSnapshot;
-        bool selectedActive = selected is not null && scene.ActiveObjectIds.Contains(selected.Id);
-
         _editorOverlayLayer.DrawChildPanel(
             "##objectInspectorPanel",
             Vector2.Zero,
@@ -238,6 +195,8 @@ internal sealed partial class SceneItemInspector
             ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse,
             () =>
             {
+                RefreshInspectorSelection(scene);
+
                 if (selectedItem is DisplaySnapshot selectedDisplay)
                 {
                     DrawDisplayInspectorHero(selectedDisplay);
@@ -245,23 +204,27 @@ internal sealed partial class SceneItemInspector
                     return;
                 }
 
-                if (selectedItem is SceneGroupSnapshot selectedGroup)
+                bool groupsOnly = _multiSelection?.GroupsOnly ?? selectedItem is SceneGroupSnapshot;
+                using var accent = ImRaii.PushColor(ImGuiCol.CheckMark, EditorColors.GroupAccent, groupsOnly);
+                bool active = selectedItem is not null && scene.ActiveItemLookup.ContainsKey(selectedItem.Id);
+                DrawInspectorHero(selectedItem);
+                EditorCard.DrawRemainingSpaceScrollCard("inspector-details", "##inspectorDetailsScroll", _editorOverlayLayer, height =>
                 {
-                    DrawInspectorHero(selectedGroup, scene.ActiveItemLookup.ContainsKey(selectedGroup.Id));
-                    DrawInspectorDetailsCard(selectedGroup, scene.ActiveItemLookup.ContainsKey(selectedGroup.Id));
-                    return;
-                }
-
-                DrawInspectorHero(selected, selectedActive);
-                DrawInspectorDetailsCard(selected, selectedActive);
+                    if (selectedItem is ObjectSceneItemSnapshot snapshot)
+                        DrawInspectorSelectedContent(snapshot, active, scene);
+                    else
+                        EditorEmptyState.Draw("Select an object to inspect and edit it.", height);
+                });
             });
+
+        _selectionRows.Axes.EndFrame();
     }
 
-    private void DrawInspectorHero(SceneItemSnapshot? selected, bool selectedActive)
+    private void DrawInspectorHero(SceneItemSnapshot? selected)
     {
         EditorHeroCard.Status? placementStatus = null;
         PlacementFixProposal? placementFix = null;
-        if (TryResolveHousingPlacementEvaluation(selected as ObjectSnapshot, out PlacementEvaluation resolvedPlacementEvaluation))
+        if (_multiSelection is null && TryResolveHousingPlacementEvaluation(selected as ObjectSnapshot, out PlacementEvaluation resolvedPlacementEvaluation))
         {
             placementFix = ResolveHousingPlacementHeroFix(resolvedPlacementEvaluation);
             placementStatus = CreateHousingPlacementHeroStatus(resolvedPlacementEvaluation, placementFix);
@@ -273,9 +236,9 @@ internal sealed partial class SceneItemInspector
                 FontAwesomeIcon.SlidersH,
                 "Edit Selected",
                 ResolveInspectorHeroSubtitle(selected),
-                selected is SceneGroupSnapshot ? EditorColors.GroupAccent : ThemeColors.AccentPrimary,
+                ThemeColors.AccentPrimary,
                 placementStatus),
-            _sceneItems.GetSelectedObjectActions(selectedActive, selected));
+            _sceneItems.GetSelectedObjectActions(selected));
 
         if (selected is not ObjectSnapshot selectedObject || !statusActionClicked || !placementFix.HasValue)
         {
@@ -294,77 +257,105 @@ internal sealed partial class SceneItemInspector
 
         if (_interaction.Selection.Count == 1)
         {
-            return $"{(selected is ObjectSnapshot snapshot ? snapshot.Kind.ToString() : "Group")} | {selected.Name}";
+            return $"{(selected is ObjectSnapshot snapshot ? snapshot.Kind.GetDisplayName() : "Group")} | {selected.Name}";
         }
 
-        return $"{_interaction.Selection.Count} selected | primary {selected.Name}";
+        return _multiSelection is null ? $"{_interaction.Selection.Count} selected | primary {selected.Name}" : $"{_interaction.Selection.Count} selected";
     }
 
-    private void DrawInspectorDetailsCard(SceneItemSnapshot? selected, bool selectedActive)
+    private void DrawInspectorSelectedContent(ObjectSceneItemSnapshot snapshot, bool selectedActive, EditorSceneState.EditorSceneData scene)
     {
-        using var accent = ImRaii.PushColor(ImGuiCol.CheckMark,
-            selected is SceneGroupSnapshot ? EditorColors.GroupAccent : ThemeColors.AccentPrimary);
-        EditorCard.DrawRemainingSpaceScrollCard("inspector-details", "##inspectorDetailsScroll", _editorOverlayLayer, innerHeight =>
+        using var inputScope = ImRaii.PushId(_inputScope ? 1 : 0);
+        var multi = _multiSelection;
+        var sections = multi is null ? _singleSections : _multiSections;
+        if (multi is not null)
         {
-            if (selected is null)
-                EditorEmptyState.Draw("Select an object to inspect and edit it.", innerHeight);
-            else if (selected is ObjectSceneItemSnapshot snapshot)
-                DrawInspectorSelectedContent(snapshot, selectedActive);
-        });
+            EditorBadgeRenderer.DrawInline(multi.Badges, wrap: true);
+            DrawLocationBadges(_locationMetadata.Badges);
+        }
+        else
+        {
+            DrawInspectorMetadata(snapshot, selectedActive);
+        }
+
+        using var tableColors = PushPropertyTableColors();
+        using var borders = new EditorFieldFrame.InputBorders(multi is null ? default : _mixedInputPattern.GetWrapOrEmpty().Handle);
+        if (sections.DrawProperties())
+            DrawCommonInspector(snapshot, multi);
+        if (sections.DrawTransform())
+            DrawInspectorTransform(snapshot, scene);
+        if (multi is null ? snapshot is SceneGroupSnapshot : multi.Pivots is not null)
+        {
+            using var accent = ImRaii.PushColor(ImGuiCol.CheckMark, EditorColors.GroupAccent, multi is { GroupsOnly: false });
+            if (sections.DrawPivot(multi?.Pivots?.Roots.CountLabel))
+                DrawInspectorTransform(snapshot, scene, editGroupPivot: true);
+        }
+
+        if (multi is not null)
+        {
+            foreach (var kind in multi.Kinds)
+                DrawAppearance(kind.Items[0], kind);
+        }
+        else if (snapshot is ObjectSnapshot obj)
+        {
+            DrawAppearance(obj, null);
+            DrawInspectorDebugInfo(obj);
+        }
+
+        void DrawAppearance(ObjectSnapshot first, InspectorSelection<ObjectSnapshot>? kind)
+        {
+            using var id = ImRaii.PushId((int)first.Kind);
+            if (!sections.DrawAppearance(first.Kind, kind?.CountLabel))
+                return;
+
+            using var table = EditorPropertyTable.Begin("appearance");
+
+            if (!table)
+                return;
+
+            if (kind is { Items.Count: > 1 })
+                _models.DrawSelection(kind);
+            else
+                _models.DrawSingle(first);
+        }
     }
 
-    private void DrawInspectorSelectedContent(ObjectSceneItemSnapshot snapshot, bool selectedActive)
+    private sealed class InspectorSections
     {
-        if (snapshot is ObjectSnapshot metadataObject)
-            DrawInspectorMetadata(metadataObject, selectedActive);
-        using var tableColors = ImRaii.PushColor(ImGuiCol.TableRowBg, ThemeColors.ButtonDefault with { W = 0.16f })
+        private readonly HashSet<string> _collapsed = new(StringComparer.Ordinal);
+
+        public bool DrawProperties()
+            => Draw("Properties", FontAwesomeIcon.SlidersH);
+
+        public bool DrawTransform()
+            => Draw("Transform", FontAwesomeIcon.ArrowsAlt);
+
+        public bool DrawPivot(string? count = null)
+            => Draw("Pivot", FontAwesomeIcon.Crosshairs, count);
+
+        public bool DrawAppearance(ObjectKind kind, string? count = null)
+            => Draw(kind.GetDisplayName(), SceneItemPresentation.ResolveObjectKindIcon(kind), count);
+
+        private bool Draw(string title, FontAwesomeIcon icon, string? count = null)
+        {
+            using var id = ImRaii.PushId(title);
+            bool expanded = !_collapsed.Contains(title);
+            if (EditorBadgeRenderer.DrawDisclosure("##section", icon, title, ref expanded, count))
+            {
+                if (expanded)
+                    _collapsed.Remove(title);
+                else
+                    _collapsed.Add(title);
+            }
+            return expanded;
+        }
+    }
+
+    private static IDisposable PushPropertyTableColors()
+        => ImRaii.PushColor(ImGuiCol.TableRowBg, ThemeColors.ButtonDefault with { W = 0.16f })
             .Push(ImGuiCol.TableRowBgAlt, ThemeColors.ButtonDefault with { W = 0.42f })
             .Push(ImGuiCol.TableBorderLight, ThemeColors.Border with { W = 0.70f })
             .Push(ImGuiCol.TableBorderStrong, ThemeColors.Border with { W = 0.70f });
-        DrawInspectorSectionHeading("inspectorPropertiesHeading", FontAwesomeIcon.SlidersH, "Properties");
-        DrawCommonInspector(snapshot);
-
-        DrawInspectorSectionHeading("inspectorTransformHeading", FontAwesomeIcon.ArrowsAlt, "Transform");
-        DrawInspectorTransform(snapshot);
-
-        if (snapshot is SceneGroupSnapshot)
-        {
-            DrawInspectorSectionHeading("inspectorPivotHeading", FontAwesomeIcon.Crosshairs, "Pivot");
-            DrawInspectorTransform(snapshot, editGroupPivot: true);
-        }
-
-        if (snapshot is not ObjectSnapshot objectSnapshot)
-            return;
-        DrawInspectorSectionHeading("inspectorAppearanceHeading", SceneItemPresentation.ResolveObjectKindIcon(objectSnapshot.Kind),
-            objectSnapshot.Kind.GetDisplayName());
-        switch (objectSnapshot.Kind)
-        {
-            case ObjectKind.BgObject:
-                DrawBgObjectInspector(objectSnapshot);
-                break;
-            case ObjectKind.Furniture:
-                DrawFurnitureInspector(objectSnapshot);
-                break;
-            case ObjectKind.Vfx:
-                DrawVfxInspector(objectSnapshot);
-                break;
-            case ObjectKind.Light:
-                DrawLightInspector(objectSnapshot);
-                break;
-        }
-
-        DrawInspectorDebugInfo(objectSnapshot);
-    }
-
-    private static void DrawInspectorSectionHeading(string id, FontAwesomeIcon icon, string title)
-    {
-        using (ImRaii.PushColor(ImGuiCol.Separator, ThemeColors.AccentPrimary with { W = 0.18f }))
-        {
-            ImGui.Separator();
-        }
-
-        EditorCard.DrawCardHeader(id, icon, title, string.Empty, ThemeColors.AccentPrimary, wrapTitle: true);
-    }
 
     private string ResolveObjectLayoutLabel(ObjectSceneItemSnapshot snapshot)
     {
@@ -378,128 +369,164 @@ internal sealed partial class SceneItemInspector
             : "Missing layout";
     }
 
-    private static string BuildObjectCollectionOptionLabel(ObjectCollectionSnapshot collection)
-        => TextUtility.TrimOrFallback(collection.Record.Name, collection.Record.CollectionId);
-
-    private void DrawCommonInspector(ObjectSceneItemSnapshot snapshot)
+    private void DrawCommonInspector(ObjectSceneItemSnapshot snapshot, MultiSelection? selected)
     {
-        using var commonInspectorTable = EditorPropertyTable.Begin("commonInspector");
-        if (!commonInspectorTable)
+        using var table = EditorPropertyTable.Begin("commonInspector");
+        if (!table)
+            return;
+
+        if (selected is not null)
         {
+            var roots = selected.Transforms.Roots;
+            _selectionRows.Text("Name", roots, static item => item.Name, name =>
+            {
+                if (selected.Pivots is null || !string.IsNullOrWhiteSpace(name))
+                    roots.Apply("Rename Items", item => item with { Name = name }, SceneHistoryKind.Organization);
+            }, 128);
+        }
+        else
+        {
+            string name = snapshot.Name;
+
+            if (EditorPropertyTable.InputText("commonName", "Name", ref name, 128)
+                && (snapshot is not SceneGroupSnapshot || !string.IsNullOrWhiteSpace(name)))
+                Record("CommonName", SceneHistoryKind.Organization, $"Rename {ItemTypeName(snapshot)}", snapshot with { Name = name }, immediate: false);
+        }
+
+        DrawOrganizationRows(snapshot, selected);
+
+        if (selected is not null)
+        {
+            var affected = selected.Transforms.Affected;
+            SelectionPropertyRows<ObjectSceneItemSnapshot>.Toggle("Visible", affected, static item => item.Visible,
+                value => _sceneCommands.TrySetSceneItemsVisibleWithHistory(affected.Items, value));
+            SelectionPropertyRows<ObjectSceneItemSnapshot>.Toggle("Locked", affected, static item => item.Locked,
+                value => _sceneCommands.TrySetSceneItemsLockedWithHistory(affected.Items, value));
             return;
         }
 
-        var name = snapshot.Name;
-        EditorPropertyTable.NextRow("Name");
-        ImGui.SetNextItemWidth(-1f);
-        if (ImGui.InputText("##commonName", ref name, 128) && (snapshot is not SceneGroupSnapshot || !string.IsNullOrWhiteSpace(name)))
-        {
-            _historyCoordinator.ApplyInspectorSnapshotEdit("CommonName", SceneHistoryKind.Organization,
-                snapshot is SceneGroupSnapshot ? "Rename Group" : "Rename Object", snapshot, snapshot with { Name = name });
-        }
+        bool visible = snapshot.Visible;
 
-        DrawInspectorLayoutRow(snapshot);
-        DrawInspectorFolderRow(snapshot);
-        if (snapshot is ObjectSnapshot objectSnapshot)
-            DrawObjectCollectionSelectionRow(objectSnapshot);
-
-        var visible = snapshot.Visible;
         if (EditorPropertyTable.Checkbox("commonVisible", "Visible", ref visible))
         {
             if (snapshot is ObjectSnapshot { GroupId: not null })
-                _ = _sceneCommands.TrySetSceneItemsVisibleWithHistory([snapshot], visible);
+                _sceneCommands.TrySetSceneItemsVisibleWithHistory([snapshot], visible);
             else
-                _historyCoordinator.ApplyInspectorSnapshotEdit("CommonVisible", SceneHistoryKind.Visibility,
-                    snapshot is SceneGroupSnapshot ? "Set Group Visibility" : "Set Object Visibility", snapshot, snapshot with { Visible = visible }, recordImmediately: true);
+                Record("CommonVisible", SceneHistoryKind.Visibility, $"Set {ItemTypeName(snapshot)} Visibility", snapshot with { Visible = visible });
         }
 
-        var locked = snapshot.Locked;
+        bool locked = snapshot.Locked;
+
         if (EditorPropertyTable.Checkbox("commonLocked", "Locked", ref locked))
-        {
-            _historyCoordinator.ApplyInspectorSnapshotEdit(
-                "CommonLocked",
-                SceneHistoryKind.Organization,
-                $"{(locked ? "Lock" : "Unlock")} {(snapshot is SceneGroupSnapshot ? "Group" : "Object")}",
-                snapshot,
-                snapshot with { Locked = locked },
-                recordImmediately: true);
-        }
+            Record("CommonLocked", SceneHistoryKind.Organization, $"{(locked ? "Lock" : "Unlock")} {ItemTypeName(snapshot)}", snapshot with { Locked = locked });
+
+        void Record(string id, SceneHistoryKind kind, string title, ObjectSceneItemSnapshot updated, bool immediate = true)
+            => _historyCoordinator.ApplyInspectorSnapshotEdit(id, kind, title, snapshot, updated, recordImmediately: immediate);
     }
 
-    private void DrawInspectorLayoutRow(ObjectSceneItemSnapshot snapshot)
+    private static string ItemTypeName(ObjectSceneItemSnapshot snapshot)
+        => snapshot is SceneGroupSnapshot ? "Group" : "Object";
+
+    private void DrawOrganizationRows(ObjectSceneItemSnapshot snapshot, MultiSelection? selected)
     {
-        EditorPropertyTable.NextRow("Layout", EditorIconButton.MeasureCompactEdge(), () =>
-        {
-            bool open = EditorIconButton.DrawCompact(
-                "commonLayoutPicker", FontAwesomeIcon.LayerGroup, "Choose Layout and Folder", ThemeColors.AccentPrimary);
-            using EditorContextMenu.PopupScope popup = EditorContextMenu.BeginDropdownForLastItem("commonLayoutChoices", open);
-            if (popup)
-            {
-                DrawInspectorDestinationMenu(snapshot);
-            }
-        });
-        string label = ResolveObjectLayoutLabel(snapshot);
-        EditorTextUtility.ClippedText layoutLabel = EditorTextUtility.ClipTextToWidthResult(label, ImGui.GetContentRegionAvail().X);
+        var targets = selected?.Transforms;
+        var roots = targets?.Roots;
+
+        if (roots is not null)
+            snapshot = roots.Items[0];
+
+        bool sameLayout = roots is null || roots.TryGet(static item => item.LayoutId, out _);
+        float pickerWidth = EditorIconButton.MeasureCompactEdge();
+
+        DrawDestinationRow(folderOnly: false);
+        string label = sameLayout ? ResolveObjectLayoutLabel(snapshot) : EditorPropertyTable.MixedValue;
         ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(layoutLabel.Text);
-        EditorTextUtility.AttachTooltipIfClipped(ImGui.GetItemRectMin(), ImGui.GetItemRectSize(), label, layoutLabel.IsClipped);
-    }
+        EditorTextUtility.DrawClippedText(label);
 
-    private void DrawInspectorDestinationMenu(ObjectSceneItemSnapshot snapshot)
-        => ObjectDestinationMenu.Draw(_layoutManager.GetEnabledLayouts(), _sceneView.GetPlacedFolders,
-            snapshot.LayoutId, snapshot.FolderPath,
-            (layoutId, folder) => _historyCoordinator.ApplyInspectorSnapshotEdit(
-                "CommonDestination", SceneHistoryKind.Organization, snapshot is SceneGroupSnapshot ? "Move Group" : "Move Object", snapshot,
-                ObjectOrganizationUtility.WithDestination(snapshot, layoutId, folder), recordImmediately: true));
+        DrawDestinationRow(folderOnly: true);
 
-    private void DrawInspectorFolderRow(ObjectSceneItemSnapshot snapshot)
-    {
-        EditorPropertyTable.NextRow("Folder", EditorIconButton.MeasureCompactEdge(), () =>
+        if (roots is not null)
         {
-            bool open = EditorIconButton.DrawCompact(
-                "commonFolderPicker",
-                FontAwesomeIcon.FolderOpen,
-                "Choose Folder",
-                ThemeColors.AccentPrimary);
-            using var popup = EditorContextMenu.BeginDropdownForLastItem("commonFolderChoices", open);
-            if (popup)
+            _selectionRows.TextInput("Folder", roots, static item => item.FolderPath, ApplyFolder, 256, StringComparer.OrdinalIgnoreCase);
+        }
+        else
+        {
+            string folder = snapshot.FolderPath;
+
+            if (EditorFieldFrame.FinishInput(ImGui.InputTextWithHint("##commonFolderPath", FolderSelectionMenu.RootLabel, ref folder, 256)))
+                SetSingleFolder(folder, immediate: false);
+        }
+
+        if ((selected?.Objects?.Items[0] ?? snapshot as ObjectSnapshot) is { } obj)
+            DrawObjectCollectionSelectionRow(obj, selected?.Objects);
+
+        void DrawDestinationRow(bool folderOnly)
+        {
+            EditorPropertyTable.NextRow(folderOnly ? "Folder" : "Layout", pickerWidth, () =>
             {
-                FolderSelectionMenu.DrawPaths(
-                    _sceneView.GetPlacedFolders(snapshot.LayoutId),
-                    snapshot.FolderPath,
-                    folder => _historyCoordinator.ApplyInspectorSnapshotEdit(
-                        "CommonFolderPath",
-                        SceneHistoryKind.Organization,
-                        $"{(string.IsNullOrEmpty(folder) ? "Clear" : "Set")} {(snapshot is SceneGroupSnapshot ? "Group" : "Object")} Folder",
-                        snapshot,
-                        ObjectOrganizationUtility.WithDestination(snapshot, snapshot.LayoutId, folder),
-                        recordImmediately: true));
-            }
-        });
+                var (buttonId, popupId, icon, tooltip) = folderOnly
+                    ? ("commonFolderPicker", "commonFolderChoices", FontAwesomeIcon.FolderOpen, "Choose Folder")
+                    : ("commonLayoutPicker", "commonLayoutChoices", FontAwesomeIcon.LayerGroup, "Choose Layout and Folder");
+                bool open = EditorIconButton.DrawCompact(buttonId, icon, tooltip, ThemeColors.AccentPrimary);
+                using var popup = EditorContextMenu.BeginDropdownForLastItem(popupId, open);
 
-        var folderPath = snapshot.FolderPath;
-        ImGui.SetNextItemWidth(-1f);
-        if (ImGui.InputTextWithHint("##commonFolderPath", FolderSelectionMenu.RootLabel, ref folderPath, 256))
+                if (!popup)
+                    return;
+
+                if (folderOnly)
+                {
+                    IReadOnlyList<string> folders = roots is null || sameLayout ? _sceneView.GetPlacedFolders(snapshot.LayoutId)
+                        : ObjectFolderUtility.OrderFolders(roots.Items.Select(static item => item.LayoutId).Distinct().SelectMany(_sceneView.GetPlacedFolders));
+                    FolderSelectionMenu.DrawPaths(folders, CommonFolder(), ApplyFolder);
+                }
+                else
+                {
+                    ObjectDestinationMenu.Draw(_layoutManager.GetEnabledLayouts(), _sceneView.GetPlacedFolders, snapshot.LayoutId,
+                        sameLayout ? CommonFolder() : null, MoveToDestination);
+                }
+            });
+        }
+
+        string? CommonFolder() => roots is null ? snapshot.FolderPath : ObjectFolderUtility.GetCommonFolderPath(roots.Items);
+
+        void ApplyFolder(string folder)
         {
-            _historyCoordinator.ApplyInspectorSnapshotEdit(
-                "CommonFolderPath",
-                SceneHistoryKind.Organization,
-                snapshot is SceneGroupSnapshot ? "Set Group Folder" : "Set Object Folder",
-                snapshot,
-                ObjectOrganizationUtility.WithDestination(snapshot, snapshot.LayoutId, folderPath));
+            if (targets is null)
+                SetSingleFolder(folder, immediate: true);
+            else
+                _sceneCommands.TrySetObjectFolderWithHistory(targets.Affected.Items, folder);
+        }
+
+        void SetSingleFolder(string folder, bool immediate)
+            => _historyCoordinator.ApplyInspectorSnapshotEdit("CommonFolderPath", SceneHistoryKind.Organization,
+                $"Set {ItemTypeName(snapshot)} Folder", snapshot, ObjectOrganizationUtility.WithDestination(snapshot, snapshot.LayoutId, folder),
+                recordImmediately: immediate);
+
+        void MoveToDestination(Guid? layout, string folder)
+        {
+            if (targets is null)
+                _historyCoordinator.ApplyInspectorSnapshotEdit("CommonDestination", SceneHistoryKind.Organization, $"Move {ItemTypeName(snapshot)}",
+                    snapshot, ObjectOrganizationUtility.WithDestination(snapshot, layout, folder), recordImmediately: true);
+            else
+                _sceneCommands.TrySetObjectDestinationWithHistory(targets.Affected.Items, layout, folder);
         }
     }
 
-    private void DrawInspectorTransform(ObjectSceneItemSnapshot snapshot, bool editGroupPivot = false)
+    private void DrawInspectorTransform(ObjectSceneItemSnapshot snapshot, EditorSceneState.EditorSceneData scene, bool editGroupPivot = false)
     {
-        using var transformTable = EditorPropertyTable.Begin(editGroupPivot ? "inspectorPivot" : "inspectorTransform");
-        if (!transformTable)
+        using var table = EditorPropertyTable.Begin(editGroupPivot ? "inspectorPivot" : "inspectorTransform");
+        if (!table)
+            return;
+
+        var targets = editGroupPivot ? _multiSelection?.Pivots : _multiSelection?.Transforms;
+        if (targets is not null)
         {
+            _transformEditor.DrawInspectorRows(targets, _selectionRows.Axes, scene.ActiveItemLookup);
             return;
         }
 
         using var disabled = ImRaii.Disabled(snapshot is SceneGroupSnapshot && (snapshot.Locked
-            || !editGroupPivot && _sceneState.GetEditorSceneData().Objects.Any(member => member.GroupId == snapshot.Id && member.Locked)));
+            || !editGroupPivot && scene.GroupsWithLockedMembers.Contains(snapshot.Id)));
         _transformEditor.DrawInspectorRows(snapshot, editGroupPivot);
     }
 
@@ -519,46 +546,44 @@ internal sealed partial class SceneItemInspector
         ImGui.TextUnformatted("Object ID");
         string id = snapshot.Id.ToString();
         ImGui.SetNextItemWidth(-1f);
-        ImGui.InputText("##inspectorObjectId", ref id, 64, ImGuiInputTextFlags.ReadOnly);
+        EditorFieldFrame.InputText("##inspectorObjectId", ref id, 64, ImGuiInputTextFlags.ReadOnly);
 
         ImGui.TextUnformatted("Raw Snapshot");
         string json = JsonSerializer.Serialize(snapshot, JsonOptions);
-        ImGui.InputTextMultiline(
+        EditorFieldFrame.FinishInput(ImGui.InputTextMultiline(
             "##inspectorRawSnapshot",
             ref json,
             System.Text.Encoding.UTF8.GetByteCount(json) + 1,
             new Vector2(-1f, EditorLayout.Scaled(200f)),
-            ImGuiInputTextFlags.ReadOnly);
+            ImGuiInputTextFlags.ReadOnly));
     }
 
-    private void DrawObjectCollectionSelectionRow(ObjectSnapshot snapshot)
+    private void DrawObjectCollectionSelectionRow(ObjectSnapshot snapshot, InspectorSelection<ObjectSnapshot>? selection)
     {
-        var collections = _objectCollectionManager.GetCollections();
-        var currentCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId);
-        ObjectCollectionSnapshot currentCollection = default!;
-        var currentCollectionExists = currentCollectionId.Length > 0
-            && SceneItemPresentation.TryResolveObjectCollectionById(collections, currentCollectionId, out currentCollection);
-        string previewLabel;
-        if (currentCollectionId.Length == 0)
-        {
-            previewLabel = "<none>";
-        }
-        else if (currentCollectionExists)
-        {
-            previewLabel = BuildObjectCollectionOptionLabel(currentCollection);
-        }
+        static string CollectionId(ObjectSnapshot item) => ObjectCollectionKeyUtility.NormalizeCollectionId(item.CollectionId);
+
+        string? currentId;
+        if (selection is null)
+            currentId = CollectionId(snapshot);
         else
+            currentId = selection.TryGet(CollectionId, out string sharedId) ? sharedId : null;
+
+        string? currentName = currentId is { Length: > 0 } ? _objectCollectionManager.GetCollectionName(currentId) : null;
+        string? previewLabel = currentId switch
         {
-            previewLabel = $"<missing: {currentCollectionId}>";
-        }
-        EditorPropertyTable.NextRow("Collection");
-        using var combo = ImRaii.Combo("##commonCollection", previewLabel);
+            null => null,
+            "" => "<none>",
+            _ => currentName ?? $"<missing: {currentId}>",
+        };
+        EditorPropertyTable.NextRow(selection is not null && selection.Items.Count < _interaction.Selection.Count
+            ? new EditorPropertyLabel("Collection", selection.Items, _interaction.Selection.Count) : "Collection");
+        using var combo = EditorFieldFrame.Combo("##commonCollection", previewLabel);
         if (!combo)
         {
             return;
         }
 
-        if (currentCollectionId.Length > 0 && !currentCollectionExists)
+        if (currentId is { Length: > 0 } && currentName is null)
         {
             using (ImRaii.Disabled())
             {
@@ -569,10 +594,10 @@ internal sealed partial class SceneItemInspector
             ImGui.Separator();
         }
 
-        var noCollectionSelected = currentCollectionId.Length == 0;
+        bool noCollectionSelected = currentId is "";
         if (ImGui.Selectable("<none>##objectCollectionNone", noCollectionSelected))
         {
-            ApplyInspectorObjectCollectionEdit(snapshot, string.Empty);
+            ApplyCollection(string.Empty);
         }
 
         if (noCollectionSelected)
@@ -580,13 +605,13 @@ internal sealed partial class SceneItemInspector
             ImGui.SetItemDefaultFocus();
         }
 
-        foreach (var collection in collections)
+        foreach ((string collectionId, string name) in _objectCollectionManager.GetCollectionNames())
         {
-            var collectionId = collection.Record.CollectionId;
-            var selected = string.Equals(collectionId, currentCollectionId, StringComparison.OrdinalIgnoreCase);
-            if (ImGui.Selectable($"{BuildObjectCollectionOptionLabel(collection)}##objectCollectionOption:{collectionId}", selected))
+            bool selected = string.Equals(collectionId, currentId, StringComparison.OrdinalIgnoreCase);
+
+            if (ImGui.Selectable($"{name}##objectCollectionOption:{collectionId}", selected))
             {
-                ApplyInspectorObjectCollectionEdit(snapshot, collectionId);
+                ApplyCollection(collectionId);
             }
 
             if (ImGui.IsItemHovered())
@@ -599,135 +624,20 @@ internal sealed partial class SceneItemInspector
                 ImGui.SetItemDefaultFocus();
             }
         }
+
+        void ApplyCollection(string collectionId)
+        {
+            string normalized = ObjectCollectionKeyUtility.NormalizeCollectionId(collectionId);
+
+            if (string.Equals(currentId, normalized, StringComparison.Ordinal))
+                return;
+
+            if (selection is not null)
+                _sceneCommands.ApplyObjectCollectionToSelectedObjects(normalized, selection.Items);
+            else
+                _historyCoordinator.ApplyInspectorSnapshotEdit("CommonCollection", SceneHistoryKind.Appearance,
+                    normalized.Length == 0 ? "Clear Object Collection" : "Set Object Collection", snapshot,
+                    snapshot with { CollectionId = normalized }, recordImmediately: true);
+        }
     }
-
-    private void ApplyInspectorObjectCollectionEdit(ObjectSnapshot snapshot, string collectionId)
-    {
-        var normalizedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(collectionId);
-        if (string.Equals(snapshot.CollectionId, normalizedCollectionId, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        _historyCoordinator.ApplyInspectorSnapshotEdit(
-            "CommonCollection",
-            SceneHistoryKind.Appearance,
-            normalizedCollectionId.Length == 0 ? "Clear Object Collection" : "Set Object Collection",
-            snapshot,
-            snapshot with { CollectionId = normalizedCollectionId },
-            recordImmediately: true);
-    }
-
-    private void DrawBgObjectInspector(ObjectSnapshot snapshot)
-    {
-        var bgObjectModel = (BgObjectModel)snapshot.Model;
-        using var bgObjectInspectorTable = EditorPropertyTable.Begin("bgObjectInspector");
-        if (!bgObjectInspectorTable)
-        {
-            return;
-        }
-
-        var modelPath = bgObjectModel.ModelPath;
-        EditorPropertyTable.NextRow("Model Path");
-        ImGui.SetNextItemWidth(-1f);
-        if (ImGui.InputText("##bgObjectModelPath", ref modelPath, 512))
-        {
-            bgObjectModel = _catalogInfo.ReplaceBgObjectPath(bgObjectModel, modelPath);
-            ApplyInspectorModelEdit(
-                snapshot,
-                "BgObjectModelPath",
-                "Change BgObject Model Path",
-                bgObjectModel);
-        }
-
-        ObjectModelEditor.DrawBgObjectRows(
-            "inspector",
-            ref bgObjectModel,
-            _catalogInfo.ResolveBgObjectCatalogInfo(bgObjectModel.ModelPath),
-            onChanged: (editId, title, updatedModel, recordImmediately) =>
-                ApplyInspectorModelEdit(snapshot, editId, title, updatedModel, recordImmediately));
-    }
-
-    private void DrawFurnitureInspector(ObjectSnapshot snapshot)
-    {
-        var furnitureModel = (FurnitureModel)snapshot.Model;
-        using var furnitureInspectorTable = EditorPropertyTable.Begin("furnitureInspector");
-        if (!furnitureInspectorTable)
-        {
-            return;
-        }
-
-        var sharedGroupPath = furnitureModel.SharedGroupPath;
-        EditorPropertyTable.NextRow("Shared Group Path");
-        ImGui.SetNextItemWidth(-1f);
-        if (ImGui.InputText("##furnitureSharedGroupPath", ref sharedGroupPath, 512))
-        {
-            furnitureModel = _catalogInfo.ResolveFurnitureCatalogVariant(furnitureModel with { SharedGroupPath = sharedGroupPath, MaterialItem = null });
-            ApplyInspectorModelEdit(
-                snapshot,
-                "FurnitureSharedGroupPath",
-                "Change Furniture Shared Group Path",
-                furnitureModel);
-        }
-
-        _furnitureEditor.Draw(
-            "inspector",
-            ref furnitureModel,
-            snapshot.CollectionId,
-            onChanged: (editId, title, updatedModel, recordImmediately) =>
-                ApplyFurnitureInspectorEdit(snapshot, editId, title, updatedModel, recordImmediately));
-    }
-
-    private void DrawLightInspector(ObjectSnapshot snapshot)
-    {
-        var lightModel = (LightModel)snapshot.Model;
-        using var lightModelTable = EditorPropertyTable.Begin("lightModel_inspector");
-        if (!lightModelTable)
-        {
-            return;
-        }
-
-        ObjectModelEditor.DrawLightRows(
-            "inspector",
-            ref lightModel,
-            onChanged: (editId, title, updatedModel, recordImmediately) =>
-                ApplyInspectorModelEdit(snapshot, editId, title, updatedModel, recordImmediately));
-    }
-
-    private void DrawVfxInspector(ObjectSnapshot snapshot)
-    {
-        var vfxModel = (VfxModel)snapshot.Model;
-        using var vfxInspectorTable = EditorPropertyTable.Begin("vfxInspector");
-        if (!vfxInspectorTable)
-        {
-            return;
-        }
-
-        ObjectCatalogVfxInfo? vfxInfo = _catalogInfo.ResolveVfxCatalogInfo(vfxModel.VfxPath);
-        ObjectModelEditor.DrawVfxRows(
-            "inspector",
-            ref vfxModel,
-            vfxInfo?.CanUseReplayLoop != false,
-            _assetSound.HasSound(vfxModel.VfxPath, snapshot.CollectionId),
-            onChanged: (editId, title, updatedModel, recordImmediately) =>
-                ApplyInspectorModelEdit(snapshot, editId, title, updatedModel, recordImmediately));
-    }
-
-    private void ApplyFurnitureInspectorEdit(ObjectSnapshot snapshot, string editId, string title, FurnitureModel model, bool recordImmediately)
-    {
-        if (model.MaterialItem?.ItemId != ((FurnitureModel)snapshot.Model).MaterialItem?.ItemId)
-        {
-            ObjectSnapshot[] partitions = _sceneState.ResolveSelectedCurrentItems().OfType<ObjectSnapshot>()
-                .Where(item => !item.Locked && item.Model is FurnitureModel candidate && _furnitureEditor.SupportsWallpaper(candidate)).ToArray();
-            _historyCoordinator.TryApplySelectedSnapshotUpdate(SceneHistoryKind.Appearance, title, partitions,
-                item => item with { Model = ((FurnitureModel)item.Model) with { MaterialItem = model.MaterialItem } });
-            return;
-        }
-
-        ApplyInspectorModelEdit(snapshot, editId, title, model, recordImmediately);
-    }
-
-    private void ApplyInspectorModelEdit(ObjectSnapshot snapshot, string editId, string title, ObjectData model, bool recordImmediately = false)
-        => _historyCoordinator.ApplyInspectorSnapshotEdit(editId, SceneHistoryKind.Appearance, title,
-            snapshot, snapshot with { Model = model }, recordImmediately);
 }

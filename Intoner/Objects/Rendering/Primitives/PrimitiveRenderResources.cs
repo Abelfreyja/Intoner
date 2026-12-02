@@ -96,22 +96,8 @@ internal sealed partial class PrimitiveRenderResources : GpuUiDeviceResourceHost
             CpuAccessFlags.None,
             ResourceOptionFlags.None,
             0);
-        _rasterizerState = new RasterizerState(device, new RasterizerStateDescription
-        {
-            CullMode = CullMode.None,
-            FillMode = FillMode.Solid,
-            IsDepthClipEnabled = false,
-            IsFrontCounterClockwise = false,
-            IsMultisampleEnabled = false,
-            IsScissorEnabled = false,
-        });
-        _depthStencilState = new DepthStencilState(device, new DepthStencilStateDescription
-        {
-            IsDepthEnabled = false,
-            DepthWriteMask = DepthWriteMask.Zero,
-            DepthComparison = Comparison.Always,
-            IsStencilEnabled = false,
-        });
+        _rasterizerState = GpuRenderStateUtility.CreateRasterizerState(device, depthClip: false);
+        _depthStencilState = GpuRenderStateUtility.CreateDepthState(device);
         _blendState = GpuRenderStateUtility.CreateAlphaBlendState(device);
         CreateTextResources(device);
     }

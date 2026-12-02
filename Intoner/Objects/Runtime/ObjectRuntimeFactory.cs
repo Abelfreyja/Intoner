@@ -352,7 +352,7 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
         ObjectResolvedRootPath projectionResource = default;
 
         if (lightModel.ProjectionTexturePath.Length > 0
-         && (!LightModel.SupportsProjectionTexture(lightModel.LightType)
+         && (LightModel.GetProjectionTextureType(lightModel.LightType) is null
              || !GameAssetPathRules.IsFileKind(lightModel.ProjectionTexturePath, GameAssetFileKind.Tex)))
         {
             return ObjectRuntimeCreateResult.Failed(ObjectRuntimeFailureCodes.InvalidAssetPath);

@@ -54,6 +54,9 @@ internal sealed partial class Gizmo
             var ringInner = innerRadius * 0.92f;
             var ringOuter = radius * 0.98f;
             ReadOnlySpan<GizmoWheelAction> actions = GetWheelActions(RadialActionsPage, ImGui.GetIO().KeyShift);
+            (IReadOnlyList<SceneItemSnapshot> Items, bool Enabled) moveToPlayer = RadialActionsPage
+                ? _host.ResolveMoveToPlayerSelection()
+                : ([], false);
 
             var segmentSweep = (MathF.PI * 2f) / actions.Length;
             var baseAngle = (-MathF.PI / 2f) - (segmentSweep * 0.5f);
@@ -62,7 +65,7 @@ internal sealed partial class Gizmo
 
             for (var index = 0; index < actions.Length; ++index)
             {
-                GizmoWheelSegment segment = GetWheelSegment(actions[index], context);
+                GizmoWheelSegment segment = GetWheelSegment(actions[index], context, moveToPlayer);
                 var startAngle = baseAngle + (segmentSweep * index);
                 var endAngle = startAngle + segmentSweep;
                 var isHovered = GizmoRotationMath.IsPointInRingSegment(mousePos, center, ringInner, ringOuter, startAngle, endAngle);
@@ -136,7 +139,7 @@ internal sealed partial class Gizmo
             {
                 if (hoveredSegment.IsEnabled)
                 {
-                    ExecuteWheelAction(hoveredSegment, context);
+                    ExecuteWheelAction(hoveredSegment, context, moveToPlayer);
                     ImGui.CloseCurrentPopup();
                 }
             }
@@ -163,7 +166,8 @@ internal sealed partial class Gizmo
         return PrimaryWheelActions.AsSpan(combine || Mode == GizmoTransformMode.Universal ? 0 : 1);
     }
 
-    private GizmoWheelSegment GetWheelSegment(GizmoWheelAction action, in GizmoContext context)
+    private GizmoWheelSegment GetWheelSegment(GizmoWheelAction action, in GizmoContext context,
+        (IReadOnlyList<SceneItemSnapshot> Items, bool Enabled) moveToPlayer)
     {
         bool singleSelection = context.SelectionCount == 1;
         switch (action)
@@ -199,10 +203,8 @@ internal sealed partial class Gizmo
                 return new(action, FontAwesomeIcon.Copy, singleSelection ? "Duplicate Selected Item" : "Duplicate Selected Items",
                     ThemeColors.Color(0.35f, 0.75f, 0.95f, 1f));
             case GizmoWheelAction.MoveToPlayer:
-                bool canMoveToPlayer = singleSelection || SceneGroupUtility.ResolveSelectedGroup(context.SelectedSnapshots) is not null;
-                return new(action, FontAwesomeIcon.Running,
-                    canMoveToPlayer ? "Move Selected Item To Player" : "Move to player is only available for one selected item",
-                    ThemeColors.Color(0.50f, 0.90f, 0.60f, 1f), IsEnabled: canMoveToPlayer);
+                return new(action, FontAwesomeIcon.Running, SceneItemPresentation.MoveToPlayerLabel(moveToPlayer.Items),
+                    ThemeColors.Color(0.50f, 0.90f, 0.60f, 1f), IsEnabled: moveToPlayer.Enabled);
             case GizmoWheelAction.Visibility:
                 bool anyVisible = false;
                 for (int index = 0; index < context.SelectedSnapshots.Count; ++index)
@@ -240,7 +242,8 @@ internal sealed partial class Gizmo
         GizmoWheelAction action, GizmoTransformMode mode, FontAwesomeIcon icon, string tooltip, bool enabled = true)
         => new(action, icon, tooltip, EditorColors.TransformModeAccent(mode), (Mode & mode) == mode, enabled, mode);
 
-    private void ExecuteWheelAction(in GizmoWheelSegment segment, in GizmoContext context)
+    private void ExecuteWheelAction(in GizmoWheelSegment segment, in GizmoContext context,
+        (IReadOnlyList<SceneItemSnapshot> Items, bool Enabled) moveToPlayer)
     {
         if (segment.Mode != GizmoTransformMode.None)
         {
@@ -269,9 +272,8 @@ internal sealed partial class Gizmo
             case GizmoWheelAction.Duplicate:
                 _host.TryDuplicateSelectedItems(context.SelectedSnapshots);
                 break;
-            case GizmoWheelAction.MoveToPlayer:
-                _host.TryMoveItemToPlayerWithHistory(SceneGroupUtility.ResolveSelectedGroup(context.SelectedSnapshots)?.Id
-                    ?? context.PrimarySnapshot.Id);
+            case GizmoWheelAction.MoveToPlayer when moveToPlayer.Enabled:
+                _host.TryMoveItemsToPlayerWithHistory(moveToPlayer.Items);
                 break;
             case GizmoWheelAction.Visibility:
                 bool visible = !segment.IsActive;

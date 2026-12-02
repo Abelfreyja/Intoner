@@ -26,7 +26,7 @@ internal sealed partial class SceneItemInspector
             selected.Visible ? "Hide Display" : "Show Display"));
         _displayActions.Add(new("displayLock", selected.Locked ? FontAwesomeIcon.Unlock : FontAwesomeIcon.Lock,
             selected.Locked ? "Unlock Display" : "Lock Display"));
-        _displayActions.Add(new("displayMoveToPlayer", FontAwesomeIcon.Running, "Move Display To Player"));
+        _displayActions.Add(_sceneItems.MoveToPlayerAction(_sceneState.ResolveSelectedCurrentItems()));
         _displayActions.Add(new("displayRemove", FontAwesomeIcon.Trash, "Remove Display",
             IconColor: ThemeColors.DimRed, TooltipTitleColor: ThemeColors.DimRed));
         EditorHeroCard.Draw(
@@ -60,8 +60,8 @@ internal sealed partial class SceneItemInspector
             case "displayLock":
                 _ = _sceneCommands.TrySetSceneItemsLockedWithHistory([selected], !selected.Locked);
                 break;
-            case "displayMoveToPlayer":
-                _ = _historyCoordinator.TryMoveItemToPlayer(selected.Id);
+            case "objectMoveToPlayer":
+                _ = _historyCoordinator.TryMoveItemsToPlayer(_sceneState.ResolveSelectedCurrentItems());
                 break;
             case "displayRemove":
                 _ = _historyCoordinator.TryRemoveSceneItems([selected]);
@@ -83,48 +83,32 @@ internal sealed partial class SceneItemInspector
 
     private void DrawDisplaySnapshotEditor(DisplaySnapshot snapshot)
     {
+        using var inputScope = ImRaii.PushId(_inputScope ? 1 : 0);
+        using var borders = new EditorFieldFrame.InputBorders(default);
         DisplaySnapshot updated = snapshot;
         using (var commonTable = EditorPropertyTable.Begin("displayCommon"))
         {
             if (commonTable)
             {
                 string name = updated.Name;
-                EditorPropertyTable.NextRow("Name");
-                if (ImGui.InputText("##displayName", ref name, 128))
+                if (EditorPropertyTable.InputText("displayName", "Name", ref name, 128))
                 {
                     updated = updated with { Name = name };
-                    _historyCoordinator.ApplyInspectorSnapshotEdit(
-                        "DisplayName",
-                        SceneHistoryKind.Organization,
-                        "Rename Display",
-                        snapshot,
-                        updated);
+                    Record("DisplayName", SceneHistoryKind.Organization, "Rename Display");
                 }
 
                 bool visible = updated.Visible;
                 if (EditorPropertyTable.Checkbox("displayVisible", "Visible", ref visible))
                 {
                     updated = updated with { Visible = visible };
-                    _historyCoordinator.ApplyInspectorSnapshotEdit(
-                        "DisplayVisible",
-                        SceneHistoryKind.Visibility,
-                        "Change Display Visibility",
-                        snapshot,
-                        updated,
-                        true);
+                    Record("DisplayVisible", SceneHistoryKind.Visibility, "Change Display Visibility", immediate: true);
                 }
 
                 bool locked = updated.Locked;
                 if (EditorPropertyTable.Checkbox("displayLocked", "Locked", ref locked))
                 {
                     updated = updated with { Locked = locked };
-                    _historyCoordinator.ApplyInspectorSnapshotEdit(
-                        "DisplayLocked",
-                        SceneHistoryKind.Organization,
-                        "Change Display Lock",
-                        snapshot,
-                        updated,
-                        true);
+                    Record("DisplayLocked", SceneHistoryKind.Organization, "Change Display Lock", immediate: true);
                 }
 
                 SceneTransform transform = _transformEditor.DrawInspectorRows(snapshot);
@@ -136,107 +120,63 @@ internal sealed partial class SceneItemInspector
             }
         }
 
-        DisplaySettings settings = updated.Settings;
-        DrawDisplaySettings(
-            "selected",
-            ref settings,
-            (editId, title, updatedSettings, recordImmediately) =>
-            {
-                updated = updated with { Settings = updatedSettings };
-                _historyCoordinator.ApplyInspectorSnapshotEdit(
-                    editId,
-                    SceneHistoryKind.Appearance,
-                    title,
-                    snapshot,
-                    updated,
-                    recordImmediately);
-            });
+        DrawDisplaySettings(snapshot, updated);
+
+        void Record(string id, SceneHistoryKind kind, string title, bool immediate = false)
+            => _historyCoordinator.ApplyInspectorSnapshotEdit(id, kind, title, snapshot, updated, recordImmediately: immediate);
     }
 
-    private void DrawDisplaySettings(
-        string id,
-        ref DisplaySettings settings,
-        Action<string, string, DisplaySettings, bool>? onChanged)
+    private void DrawDisplaySettings(DisplaySnapshot original, DisplaySnapshot current)
     {
-        using var settingsTable = EditorPropertyTable.Begin($"displaySettings_{id}");
-        if (!settingsTable)
-        {
+        using var table = EditorPropertyTable.Begin("displaySettings");
+        if (!table)
             return;
-        }
 
+        DisplaySettings settings = current.Settings;
         WindowsCaptureTargetDescriptor target = settings.Target;
-        if (DrawDisplayCaptureTargetRow(id, ref target))
-        {
-            settings = settings with { Target = target };
-            onChanged?.Invoke("DisplaySource", "Change Display Source", settings, true);
-        }
+        if (DrawDisplayCaptureTargetRow(ref target))
+            Apply("DisplaySource", "Change Display Source", settings with { Target = target }, immediate: true);
 
         Vector2 size = settings.Size;
-        EditorPropertyTable.NextRow("Surface Size");
-        if (ImGui.DragFloat2($"##displaySize_{id}", ref size, 0.01f, 0.1f, 100f, "%.3f"))
-        {
-            settings = settings with { Size = size };
-            onChanged?.Invoke("DisplaySize", "Resize Display", settings, false);
-        }
+        if (EditorPropertyTable.FloatRow("displaySize", "Surface Size", ref size, 0.1f, 100f, dragSpeed: 0.01f))
+            Apply("DisplaySize", "Resize Display", settings with { Size = size });
 
         Vector4 tint = settings.Tint;
-        EditorPropertyTable.NextRow("Tint");
-        if (ImGui.ColorEdit4($"##displayTint_{id}", ref tint, ImGuiColorEditFlags.Float))
-        {
-            settings = settings with { Tint = tint };
-            onChanged?.Invoke("DisplayTint", "Change Display Tint", settings, false);
-        }
+        if (_models.Colors.Draw("displayTint_selected", "Tint", ref tint, out bool applied, alpha: true))
+            Apply("DisplayTint", "Change Display Tint", settings with { Tint = tint }, immediate: applied);
 
         Vector2 cropMin = new(settings.UvRect.X, settings.UvRect.Y);
-        EditorPropertyTable.NextRow("Crop Min");
-        if (ImGui.DragFloat2($"##displayCropMin_{id}", ref cropMin, 0.005f, 0f, 1f, "%.3f"))
-        {
-            settings = settings with { UvRect = settings.UvRect with { X = cropMin.X, Y = cropMin.Y } };
-            onChanged?.Invoke("DisplayCropMin", "Change Display Crop", settings, false);
-        }
+        if (EditorPropertyTable.FloatRow("displayCropMin", "Crop Min", ref cropMin, 0f, 1f, dragSpeed: 0.005f))
+            Apply("DisplayCropMin", "Change Display Crop", settings with { UvRect = settings.UvRect with { X = cropMin.X, Y = cropMin.Y } });
 
         Vector2 cropMax = new(settings.UvRect.Z, settings.UvRect.W);
-        EditorPropertyTable.NextRow("Crop Max");
-        if (ImGui.DragFloat2($"##displayCropMax_{id}", ref cropMax, 0.005f, 0f, 1f, "%.3f"))
-        {
-            settings = settings with { UvRect = settings.UvRect with { Z = cropMax.X, W = cropMax.Y } };
-            onChanged?.Invoke("DisplayCropMax", "Change Display Crop", settings, false);
-        }
+        if (EditorPropertyTable.FloatRow("displayCropMax", "Crop Max", ref cropMax, 0f, 1f, dragSpeed: 0.005f))
+            Apply("DisplayCropMax", "Change Display Crop", settings with { UvRect = settings.UvRect with { Z = cropMax.X, W = cropMax.Y } });
 
         bool twoSided = settings.TwoSided;
-        if (EditorPropertyTable.Checkbox($"displayTwoSided_{id}", "Two Sided", ref twoSided))
-        {
-            settings = settings with { TwoSided = twoSided };
-            onChanged?.Invoke("DisplayTwoSided", "Change Display Sides", settings, true);
-        }
+        if (EditorPropertyTable.Checkbox("displayTwoSided", "Two Sided", ref twoSided))
+            Apply("DisplayTwoSided", "Change Display Sides", settings with { TwoSided = twoSided }, immediate: true);
 
         bool useSceneDepth = settings.UseSceneDepth;
-        if (EditorPropertyTable.Checkbox($"displaySceneDepth_{id}", "Scene Occlusion", ref useSceneDepth))
-        {
-            settings = settings with { UseSceneDepth = useSceneDepth };
-            onChanged?.Invoke("DisplaySceneDepth", "Change Display Occlusion", settings, true);
-        }
+        if (EditorPropertyTable.Checkbox("displaySceneDepth", "Scene Occlusion", ref useSceneDepth))
+            Apply("DisplaySceneDepth", "Change Display Occlusion", settings with { UseSceneDepth = useSceneDepth }, immediate: true);
 
         bool nameplatesAboveDisplay = settings.NameplatesAboveDisplay;
-        if (EditorPropertyTable.Checkbox(
-                $"displayNameplatesAboveDisplay_{id}",
-                "Nameplates Above Display",
-                ref nameplatesAboveDisplay))
+        if (EditorPropertyTable.Checkbox("displayNameplatesAboveDisplay", "Nameplates Above Display", ref nameplatesAboveDisplay))
+            Apply("DisplayNameplateOrder", "Change Nameplate Order", settings with { NameplatesAboveDisplay = nameplatesAboveDisplay }, immediate: true);
+
+        void Apply(string id, string title, DisplaySettings next, bool immediate = false)
         {
-            settings = settings with { NameplatesAboveDisplay = nameplatesAboveDisplay };
-            onChanged?.Invoke("DisplayNameplateOrder", "Change Nameplate Order", settings, true);
+            settings = next;
+            _historyCoordinator.ApplyInspectorSnapshotEdit(id, SceneHistoryKind.Appearance, title, original, current with { Settings = next }, immediate);
         }
     }
 
-    private bool DrawDisplayCaptureTargetRow(string id, ref WindowsCaptureTargetDescriptor target)
+    private bool DrawDisplayCaptureTargetRow(ref WindowsCaptureTargetDescriptor target)
     {
         IReadOnlyList<WindowsCaptureTarget> targets = _captureTargetService.GetTargets();
-        WindowsCaptureTargetDescriptor currentTarget = target;
         WindowsCaptureTarget resolvedTarget = default;
-        bool available = currentTarget.IsConfigured
-                         && _captureTargetService.TryResolve(
-                             currentTarget,
-                             out resolvedTarget);
+        bool available = target.IsConfigured && _captureTargetService.TryResolve(target, out resolvedTarget);
         string preview = "<none>";
         if (target.IsConfigured)
         {
@@ -244,14 +184,14 @@ internal sealed partial class SceneItemInspector
         }
 
         EditorPropertyTable.NextRow("Capture Source");
-        using var combo = ImRaii.Combo($"##displaySource_{id}", preview);
+        using var combo = EditorFieldFrame.Combo("##displaySource", preview);
         if (!combo)
         {
             return false;
         }
 
         bool changed = false;
-        if (ImGui.Selectable($"<none>##displaySourceNone_{id}", !target.IsConfigured))
+        if (ImGui.Selectable("<none>##displaySourceNone", !target.IsConfigured))
         {
             target = new WindowsCaptureTargetDescriptor();
             changed = true;
@@ -263,9 +203,9 @@ internal sealed partial class SceneItemInspector
                 ? candidate.Handle == resolvedTarget.Handle
                   && candidate.Target.Kind == resolvedTarget.Target.Kind
                 : target.HasSameCaptureSource(candidate.Target);
-            string kind = candidate.Target.Kind == WindowsCaptureTargetKind.Monitor ? "Monitor" : "Window";
+            string kind = SceneItemPresentation.GetDisplaySourceKind(candidate.Target);
             if (ImGui.Selectable(
-                    $"[{kind}] {candidate.Target.Name}##displaySource_{id}:{candidate.Handle:X}",
+                    $"[{kind}] {candidate.Target.Name}##displaySource:{candidate.Handle:X}",
                     selected))
             {
                 target = candidate.Target;

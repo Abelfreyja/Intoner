@@ -26,6 +26,14 @@ internal sealed class SceneItemBoundsLookup
 
 internal static class SceneSelectionTransformMath
 {
+    public static bool HasLockedItems(IReadOnlyList<SceneItemSnapshot> items)
+    {
+        for (int index = 0; index < items.Count; ++index)
+            if (items[index].Locked)
+                return true;
+        return false;
+    }
+
     /// <summary> finds the physical bounds used to manipulate one scene item </summary>
     /// <param name="snapshot">the scene item snapshot</param>
     /// <param name="boundsLookup">the indexed manipulation bounds</param>

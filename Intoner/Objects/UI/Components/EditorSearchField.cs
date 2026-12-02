@@ -1,6 +1,5 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -13,9 +12,6 @@ internal static class EditorSearchField
     private const float SearchInset = 12f;
     private const float InputGap = 4f;
     private const float StatusInset = 12f;
-
-    [StructLayout(LayoutKind.Auto)]
-    private readonly record struct ActionLayout(float StatusRightInset, float Width);
 
     public static float Height => ResolveHeight();
 
@@ -38,22 +34,19 @@ internal static class EditorSearchField
         ImDrawListPtr drawList = ImGui.GetWindowDrawList();
         string before = text;
         Vector2 statusSize = options.StatusText.Length > 0 ? ImGui.CalcTextSize(options.StatusText) : Vector2.Zero;
-        bool hasText = text.Length > 0;
-        ActionLayout actions = MeasureActions(statusSize, hasText, fieldSize.Y);
+        float gap = EditorLayout.Scaled(InputGap);
+        float actionWidth = text.Length > 0 ? fieldSize.Y + gap : gap;
+
+        if (statusSize.X > 0f)
+            actionWidth = statusSize.X + StatusRightInset(text, fieldSize.Y) + gap;
 
         EditorFieldFrame.DrawFill(drawList, fieldMin, fieldMax);
 
         bool inputActive;
         using (ImRaii.PushId(id))
         {
-            inputActive = DrawInput(fieldMin, fieldSize, actions.Width, options, ref text);
-
-            if (hasText != (text.Length > 0))
-            {
-                actions = MeasureActions(statusSize, text.Length > 0, fieldSize.Y);
-            }
-
-            DrawActions(drawList, fieldMin, fieldSize, statusSize, actions, options, ref text);
+            inputActive = DrawInput(fieldMin, fieldSize, actionWidth, options, ref text);
+            DrawActions(drawList, fieldMin, fieldSize, statusSize, options, ref text);
         }
 
         bool active = inputActive || ImGui.IsItemActive();
@@ -72,30 +65,26 @@ internal static class EditorSearchField
         EditorSearchFieldOptions options,
         ref string text)
     {
-        float leftInset = fieldSize.Y + Scaled(InputGap);
+        float leftInset = fieldSize.Y + EditorLayout.Scaled(InputGap);
         float inputPaddingY = MathF.Max(0f, (fieldSize.Y - ImGui.GetTextLineHeight()) * 0.5f);
         float inputWidth = MathF.Max(1f, fieldSize.X - leftInset - actionWidth);
-        bool inputActive;
 
         ImGui.SetCursorScreenPos(new Vector2(fieldMin.X + leftInset, fieldMin.Y));
-        using (ImRaii.ItemWidth(inputWidth))
-        using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 0f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 0f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(0f, inputPaddingY)))
-        using (ImRaii.PushColor(ImGuiCol.FrameBg, Vector4.Zero))
-        using (ImRaii.PushColor(ImGuiCol.FrameBgHovered, Vector4.Zero))
-        using (ImRaii.PushColor(ImGuiCol.FrameBgActive, Vector4.Zero))
-        using (ImRaii.PushColor(ImGuiCol.Text, ThemeColors.Text with { W = 0.96f }))
-        using (ImRaii.PushColor(ImGuiCol.TextDisabled, ThemeColors.TextDisabled with { W = 0.82f }))
-        {
-            ImGui.InputTextWithHint("##input", options.Hint, ref text, options.MaxLength);
-            inputActive = ImGui.IsItemActive();
+        using var width = ImRaii.ItemWidth(inputWidth);
+        using var style = ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 0f)
+            .Push(ImGuiStyleVar.FrameBorderSize, 0f)
+            .Push(ImGuiStyleVar.FramePadding, new Vector2(0f, inputPaddingY));
+        using var colors = ImRaii.PushColor(ImGuiCol.FrameBg, Vector4.Zero)
+            .Push(ImGuiCol.FrameBgHovered, Vector4.Zero)
+            .Push(ImGuiCol.FrameBgActive, Vector4.Zero)
+            .Push(ImGuiCol.Text, ThemeColors.Text with { W = 0.96f })
+            .Push(ImGuiCol.TextDisabled, ThemeColors.TextDisabled with { W = 0.82f });
 
-            if (ImGui.IsItemFocused() && ImGui.IsKeyPressed(ImGuiKey.Escape) && text.Length > 0)
-            {
-                text = string.Empty;
-            }
-        }
+        ImGui.InputTextWithHint("##input", options.Hint, ref text, options.MaxLength);
+        bool inputActive = ImGui.IsItemActive();
+
+        if (ImGui.IsItemFocused() && ImGui.IsKeyPressed(ImGuiKey.Escape) && text.Length > 0)
+            text = string.Empty;
 
         return inputActive;
     }
@@ -105,7 +94,6 @@ internal static class EditorSearchField
         Vector2 fieldMin,
         Vector2 fieldSize,
         Vector2 statusSize,
-        ActionLayout actions,
         EditorSearchFieldOptions options,
         ref string text)
     {
@@ -113,7 +101,7 @@ internal static class EditorSearchField
         Vector2 searchIconPos = new(
             fieldMin.X + (options.CenterSearchIcon
                 ? (fieldSize.Y - searchIconMetrics.Size.X) * 0.5f
-                : Scaled(SearchInset)),
+                : EditorLayout.Scaled(SearchInset)),
             EditorLayout.CenterY(fieldMin.Y, fieldSize.Y, searchIconMetrics.Size.Y));
         EditorIcon.Draw(
             drawList,
@@ -127,7 +115,7 @@ internal static class EditorSearchField
         if (options.StatusText.Length > 0)
         {
             Vector2 statusPos = new(
-                right - actions.StatusRightInset - statusSize.X,
+                right - StatusRightInset(text, fieldSize.Y) - statusSize.X,
                 EditorLayout.CenterY(fieldMin.Y, fieldSize.Y, statusSize.Y));
             Vector4 statusColor = options.StatusIsWarning
                 ? ThemeColors.DimRed with { W = 0.88f }
@@ -167,28 +155,14 @@ internal static class EditorSearchField
         }
     }
 
-    private static ActionLayout MeasureActions(Vector2 statusSize, bool hasText, float iconAreaWidth)
-    {
-        float gap = Scaled(InputGap);
-        float statusInset = hasText ? iconAreaWidth + gap : Scaled(StatusInset);
-        float width = hasText ? iconAreaWidth + gap : gap;
-
-        if (statusSize.X > 0f)
-        {
-            width = statusSize.X + statusInset + gap;
-        }
-
-        return new ActionLayout(statusInset, width);
-    }
+    private static float StatusRightInset(string text, float iconAreaWidth)
+        => text.Length > 0 ? iconAreaWidth + EditorLayout.Scaled(InputGap) : EditorLayout.Scaled(StatusInset);
 
     private static float ResolveHeight(float requestedHeight = 0f)
     {
-        float height = requestedHeight > 0f ? requestedHeight : Scaled(FieldHeight);
-        return MathF.Min(height, MathF.Max(1f, ImGui.GetFrameHeight() + Scaled(10f)));
+        float height = requestedHeight > 0f ? requestedHeight : EditorLayout.Scaled(FieldHeight);
+        return MathF.Min(height, MathF.Max(1f, ImGui.GetFrameHeight() + EditorLayout.Scaled(10f)));
     }
-
-    private static float Scaled(float value)
-        => value * ImGuiHelpers.GlobalScale;
 }
 
 [StructLayout(LayoutKind.Auto)]

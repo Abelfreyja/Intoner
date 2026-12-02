@@ -38,8 +38,11 @@ internal interface IGizmoHost
     /// <summary> removes the provided selected items through the normal history path </summary>
     bool TryRemoveSelectedItems(IReadOnlyList<SceneItemSnapshot> selectedSnapshots);
 
-    /// <summary> moves one selected item to the player through the normal history path </summary>
-    bool TryMoveItemToPlayerWithHistory(Guid itemId);
+    /// <summary> resolves the full editor selection and whether it can be moved to the player </summary>
+    (IReadOnlyList<SceneItemSnapshot> Items, bool Enabled) ResolveMoveToPlayerSelection();
+
+    /// <summary> moves the selected items to the player through the normal history path </summary>
+    bool TryMoveItemsToPlayerWithHistory(IReadOnlyList<SceneItemSnapshot> items);
 
     /// <summary> centers a group pivot without moving its members through the normal history path </summary>
     bool TryCenterGroupPivot(SceneGroupSnapshot group);
@@ -258,7 +261,7 @@ internal sealed partial class Gizmo : IDisposable
         CompleteGizmoSurfaceDrag();
     }
 
-    private bool SupportsScale(SceneItemSnapshot snapshot)
+    internal bool SupportsScale(SceneItemSnapshot snapshot)
         => TryGetManipulation(snapshot, out _, out SceneItemManipulation manipulation) && manipulation.SupportsScale;
 
     internal bool CanUseScaleGizmo(SceneItemSnapshot snapshot)

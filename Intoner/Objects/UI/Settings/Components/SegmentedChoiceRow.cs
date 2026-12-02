@@ -10,47 +10,10 @@ internal static class SegmentedChoiceRow
     private const float ButtonHeight = 34f;
     private const float ProminentButtonHeight = 38f;
 
+    public static float ResolveHeight(bool prominentControl)
+        => Scaled(prominentControl ? ProminentButtonHeight : ButtonHeight);
+
     public static bool Draw<TValue>(
-        SettingDefinition definition,
-        IReadOnlyList<ChoiceOption<TValue>> options,
-        ref TValue value,
-        Vector4 accent,
-        bool prominentControl,
-        bool enabled,
-        Func<TValue, bool> isOptionEnabled,
-        SettingRowLayout layout)
-    {
-        float controlHeight = Scaled(prominentControl ? ProminentButtonHeight : ButtonHeight);
-        float rowHeight = RowChrome.ResolveRowHeight(controlHeight);
-
-        RowChrome.BeginRow(definition, rowHeight);
-        return DrawControl(definition, options, ref value, accent, enabled, isOptionEnabled, rowHeight, controlHeight, layout);
-    }
-
-    private static bool DrawControl<TValue>(
-        SettingDefinition definition,
-        IReadOnlyList<ChoiceOption<TValue>> options,
-        ref TValue value,
-        Vector4 accent,
-        bool enabled,
-        Func<TValue, bool> isOptionEnabled,
-        float rowHeight,
-        float controlHeight,
-        SettingRowLayout layout)
-    {
-        if (options.Count == 0)
-        {
-            return false;
-        }
-
-        float controlWidth = RowChrome.ResolveControlWidth(RowChrome.AvailableControlWidth(), layout);
-
-        RowChrome.AlignControl(rowHeight, controlHeight, controlWidth);
-        bool changed = DrawSegments(definition, options, ref value, accent, enabled, controlWidth, controlHeight, isOptionEnabled);
-        return changed;
-    }
-
-    private static bool DrawSegments<TValue>(
         SettingDefinition definition,
         IReadOnlyList<ChoiceOption<TValue>> options,
         ref TValue value,

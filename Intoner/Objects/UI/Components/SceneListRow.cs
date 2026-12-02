@@ -18,7 +18,17 @@ internal sealed class SceneListRow(EditorListCard listCard)
 
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct FolderAction(
-        string Id, FontAwesomeIcon Icon, string Tooltip, Vector4 Color, bool Highlighted, bool Enabled);
+        string Id, FontAwesomeIcon Icon, string Tooltip, Vector4 Color, bool Highlighted, bool Enabled)
+    {
+        public static FolderAction Visibility(string id, bool visible, string tooltip, bool enabled = true)
+        {
+            if (!enabled)
+                return new(id, FontAwesomeIcon.Eye, tooltip, ThemeColors.TextDisabled, false, false);
+
+            return new(id, visible ? FontAwesomeIcon.Eye : FontAwesomeIcon.EyeSlash, tooltip,
+                visible ? ThemeColors.AccentGreen : ThemeColors.DimRed, !visible, true);
+        }
+    }
 
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct Metrics(
@@ -75,7 +85,6 @@ internal sealed class SceneListRow(EditorListCard listCard)
         public required bool Collapsed { get; init; }
         public bool Selectable { get; init; }
         public bool Selected { get; init; }
-        public bool? Visible { get; init; }
         public bool Locked { get; init; }
         public Status? Status { get; init; }
     }
@@ -161,6 +170,8 @@ internal sealed class SceneListRow(EditorListCard listCard)
     {
         EditorListCard.Interaction interaction = DrawInteraction(folder.Id, folder.Selected, metrics.FolderHeight,
             leftInset, rightInset, ImGuiSelectableFlags.AllowItemOverlap);
+        ImGuiContextPtr imgui = ImGui.GetCurrentContext();
+        bool clickedByPointer = interaction.Clicked && imgui.NavActivatePressedId != imgui.LastItemData.ID;
         using (EditorContextMenu.PopupScope menu = EditorContextMenu.BeginForLastItem($"##{folder.Id}:context"))
         {
             if (menu)
@@ -169,32 +180,35 @@ internal sealed class SceneListRow(EditorListCard listCard)
             }
         }
 
+        DrawFolderChrome(folder, interaction);
         float scale = ImGuiHelpers.GlobalScale;
+        float centerY = (interaction.Min.Y + interaction.Max.Y) * 0.5f;
+        bool hasIndicators = folder.Status.HasValue || folder.Locked;
+        float right = interaction.Max.X - (hasIndicators || actions.IsEmpty ? 10f : 6f) * scale;
+
+        if (hasIndicators && ImGui.IsRectVisible(interaction.Min, interaction.Max))
+        {
+            ImDrawListPtr drawList = ImGui.GetWindowDrawList();
+
+            if (folder.Status is { } status)
+                right = DrawStatusIndicator(drawList, right, centerY, status, 1f);
+
+            float lineHeight = ImGui.GetTextLineHeight();
+            right = DrawLockState(drawList, right, centerY - lineHeight * 0.5f, folder.Locked, lineHeight, 1f);
+        }
+
         float edge = MathF.Max(22f * scale, ImGui.GetTextLineHeight() + 6f * scale);
         float gap = 2f * scale;
-        Vector2 actionStart = new(interaction.Max.X - 6f * scale - actions.Length * (edge + gap) + gap,
-            (interaction.Min.Y + interaction.Max.Y - edge) * 0.5f);
+        Vector2 actionStart = new(right - actions.Length * (edge + gap) + gap, centerY - edge * 0.5f);
         bool clickedActionArea = false;
-        for (int index = 0; index < actions.Length; ++index)
-        {
-            Vector2 min = actionStart + new Vector2(index * (edge + gap), 0f);
-            clickedActionArea |= EditorInputUtility.IsMouseInside(min, min + new Vector2(edge));
-        }
-
-        bool clickedDisclosure = ImGui.GetMousePos().X < interaction.Min.X + 30f * scale;
-        bool clickedSelection = interaction.Clicked && !clickedActionArea && folder.Selectable && !clickedDisclosure;
-        if (interaction.Clicked && allowCollapse && !clickedActionArea && (!folder.Selectable || clickedDisclosure))
-        {
-            folder = folder with { Collapsed = !folder.Collapsed };
-        }
-
-        DrawFolderChrome(folder, interaction);
         Vector2 cursorAfterRow = ImGui.GetCursorPos();
         int clickedAction = -1;
         for (int index = 0; index < actions.Length; ++index)
         {
             FolderAction action = actions[index];
-            ImGui.SetCursorScreenPos(actionStart + new Vector2(index * (edge + gap), 0f));
+            Vector2 min = actionStart + new Vector2(index * (edge + gap), 0f);
+            clickedActionArea |= clickedByPointer && EditorInputUtility.IsMouseInside(min, min + new Vector2(edge));
+            ImGui.SetCursorScreenPos(min);
             using var disabled = ImRaii.Disabled(!action.Enabled);
             if (DrawActionButton(action.Id, action.Icon, action.Tooltip, action.Color, action.Highlighted, edge))
             {
@@ -203,7 +217,15 @@ internal sealed class SceneListRow(EditorListCard listCard)
         }
 
         ImGui.SetCursorPos(cursorAfterRow);
-        float contentRight = actions.IsEmpty ? interaction.Max.X - 10f * scale : actionStart.X - 8f * scale;
+
+        bool clickedDisclosure = clickedByPointer && ImGui.GetMousePos().X < interaction.Min.X + 30f * scale;
+        bool clickedSelection = interaction.Clicked && !clickedActionArea && folder.Selectable && !clickedDisclosure;
+        if (interaction.Clicked && allowCollapse && !clickedActionArea && (!folder.Selectable || clickedDisclosure))
+        {
+            folder = folder with { Collapsed = !folder.Collapsed };
+        }
+
+        float contentRight = actions.IsEmpty ? right : actionStart.X - 8f * scale;
         DrawFolderContent(folder, metrics, interaction, contentRight);
         return new FolderResult(folder.Collapsed, new RowGeometry(interaction.Min, interaction.Max),
             clickedAction, clickedSelection, interaction.RightClicked);
@@ -298,12 +320,6 @@ internal sealed class SceneListRow(EditorListCard listCard)
         float padX = 10f * scale;
         float lineHeight = ImGui.GetTextLineHeight();
         FontAwesomeIcon disclosureIcon = folder.Collapsed ? FontAwesomeIcon.ChevronRight : FontAwesomeIcon.ChevronDown;
-        float stateY = interaction.Min.Y + (rowHeight - lineHeight) * 0.5f;
-        if (folder.Status is { } status)
-            contentRight = DrawStatusIndicator(drawList, contentRight, interaction.Min.Y + rowHeight * 0.5f, status, 1f);
-        contentRight = DrawLockState(drawList, contentRight, stateY, folder.Locked, lineHeight, 1f);
-        if (folder.Visible is { } visible)
-            contentRight = DrawVisibilityState(drawList, contentRight, stateY, visible, lineHeight, 1f);
         FontAwesomeIcon resolvedFolderIcon = folder.TypeIcon
             ?? (folder.Collapsed ? FontAwesomeIcon.Folder : FontAwesomeIcon.FolderOpen);
         EditorIcon.Metrics disclosureMetrics = EditorIcon.Measure(disclosureIcon);
@@ -323,25 +339,33 @@ internal sealed class SceneListRow(EditorListCard listCard)
         }
 
         float labelX = folderIconPos.X + folderIconMetrics.Size.X + (10f * scale);
+
+        if (contentRight <= labelX)
+            return;
+
         if (metrics.Size == SceneListRowSize.Compact)
         {
             float labelRight = DrawFolderMetadata(
                 drawList,
+                labelX,
                 contentRight,
                 interaction.Min.Y + (rowHeight * 0.5f),
                 folder.ChildCount,
                 folder.TypeLabel,
                 folder.Accent);
-            drawList.AddText(
-                new Vector2(labelX, interaction.Min.Y + ((rowHeight - lineHeight) * 0.5f)),
-                ImGui.GetColorU32(ThemeColors.Text),
-                EditorTextUtility.ClipTextToWidth(
-                    folder.Name,
-                    MathF.Max(1f, labelRight - labelX)));
+
+            if (labelRight > labelX)
+            {
+                drawList.AddText(
+                    new Vector2(labelX, interaction.Min.Y + ((rowHeight - lineHeight) * 0.5f)),
+                    ImGui.GetColorU32(ThemeColors.Text),
+                    EditorTextUtility.ClipTextToWidth(folder.Name, labelRight - labelX));
+            }
+
             return;
         }
 
-        float labelWidth = MathF.Max(1f, contentRight - labelX);
+        float labelWidth = contentRight - labelX;
         float textGap = 4f * scale;
         float titleY = interaction.Min.Y + ((rowHeight - ((lineHeight * 2f) + textGap)) * 0.5f);
         drawList.AddText(
@@ -380,6 +404,7 @@ internal sealed class SceneListRow(EditorListCard listCard)
 
     private static float DrawFolderMetadata(
         ImDrawListPtr drawList,
+        float minimumLeft,
         float right,
         float centerY,
         int childCount,
@@ -395,11 +420,19 @@ internal sealed class SceneListRow(EditorListCard listCard)
         Vector2 separatorSize = hasTypeLabel ? ImGui.CalcTextSize(separator) : Vector2.Zero;
         Vector2 countSize = ImGui.CalcTextSize(count);
         Vector2 suffixSize = ImGui.CalcTextSize(suffix);
-        float left = right - typeSize.X - separatorSize.X - countSize.X - suffixSize.X;
-        float textY = centerY - (MathF.Max(typeSize.Y, countSize.Y) * 0.5f);
+        float countLeft = right - countSize.X - suffixSize.X;
+
+        if (countLeft < minimumLeft)
+            return right;
+
+        float typeLeft = countLeft - typeSize.X - separatorSize.X;
+        bool showTypeLabel = hasTypeLabel && typeLeft >= minimumLeft;
+        float left = showTypeLabel ? typeLeft : countLeft;
+        float textHeight = showTypeLabel ? MathF.Max(typeSize.Y, countSize.Y) : countSize.Y;
+        float textY = centerY - (textHeight * 0.5f);
         float textX = left;
 
-        if (hasTypeLabel)
+        if (showTypeLabel)
         {
             drawList.AddText(
                 new Vector2(textX, textY),

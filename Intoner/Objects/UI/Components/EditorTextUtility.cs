@@ -1,3 +1,4 @@
+using Dalamud.Bindings.ImGui;
 using Intoner.UI.Performance;
 using System.Numerics;
 
@@ -15,6 +16,15 @@ internal static class EditorTextUtility
         text ??= string.Empty;
         string visibleText = ClipTextToWidth(text, width);
         return new ClippedText(visibleText, !string.Equals(text, visibleText, StringComparison.Ordinal));
+    }
+
+    public static void DrawClippedText(string text)
+    {
+        ClippedText label = ClipTextToWidthResult(text, ImGui.GetContentRegionAvail().X);
+        ImGui.TextUnformatted(label.Text);
+
+        if (label.IsClipped)
+            IntonerTooltip.Attach(text, hoverFlags: ImGuiHoveredFlags.None);
     }
 
     public static void AttachTooltipIfClipped(Vector2 min, Vector2 size, string text, bool clipped)

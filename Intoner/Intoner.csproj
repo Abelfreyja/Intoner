@@ -35,6 +35,7 @@
     <ProjectReference Include="..\Submodules\Penumbra.String\Penumbra.String.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="images\pixel.png" LogicalName="pixel.png" />
     <EmbeddedResource Include="images\intoner.png" LogicalName="intoner.png" />
     <EmbeddedResource Include="Objects\**\*.hlsl;Objects\**\*.hlsli">
       <LogicalName>$([System.String]::Copy('%(Identity)').Replace('\', '.').Replace('/', '.'))</LogicalName>

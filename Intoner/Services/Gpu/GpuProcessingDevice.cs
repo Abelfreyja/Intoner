@@ -18,6 +18,7 @@ internal sealed partial class GpuProcessingDevice : IDisposable
     private nint _device;
     private nint _deviceContext;
     private bool _initialized;
+    private bool _disposed;
     private bool _available;
 
     public GpuProcessingDevice(ILogger logger, IUiBuilder uiBuilder)
@@ -36,11 +37,10 @@ internal sealed partial class GpuProcessingDevice : IDisposable
 
         lock (_sync)
         {
-            if (!_initialized)
-            {
-                _initialized = true;
-                InitializeUnsafe();
-            }
+            if (_disposed)
+                return false;
+
+            EnsureInitializedUnsafe();
 
             if (!_available || _device == nint.Zero)
             {
@@ -63,11 +63,10 @@ internal sealed partial class GpuProcessingDevice : IDisposable
         nint context = nint.Zero;
         lock (_sync)
         {
-            if (!_initialized)
-            {
-                _initialized = true;
-                InitializeUnsafe();
-            }
+            if (_disposed)
+                return false;
+
+            EnsureInitializedUnsafe();
 
             if (!TryCreateDeviceUnsafe(out device, out context))
             {
@@ -92,7 +91,7 @@ internal sealed partial class GpuProcessingDevice : IDisposable
         nint context = nint.Zero;
         lock (_sync)
         {
-            if (!TryCreateDeviceFromGameAdapter(
+            if (_disposed || !TryCreateDeviceFromGameAdapter(
                     out device,
                     out context,
                     DeviceCreationFlags.BgraSupport))
@@ -109,8 +108,7 @@ internal sealed partial class GpuProcessingDevice : IDisposable
     {
         lock (_sync)
         {
-            _initialized = false;
-            _available = false;
+            _disposed = true;
             ReleaseDeviceUnsafe();
         }
     }
@@ -119,6 +117,9 @@ internal sealed partial class GpuProcessingDevice : IDisposable
     {
         lock (_sync)
         {
+            if (_disposed)
+                return;
+
             _initialized = false;
             _available = false;
             ReleaseDeviceUnsafe();
@@ -134,8 +135,12 @@ internal sealed partial class GpuProcessingDevice : IDisposable
         }
     }
 
-    private void InitializeUnsafe()
+    private void EnsureInitializedUnsafe()
     {
+        if (_initialized)
+            return;
+
+        _initialized = true;
         ReleaseDeviceUnsafe();
 
         try

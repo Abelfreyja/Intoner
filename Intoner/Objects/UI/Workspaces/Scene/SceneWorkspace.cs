@@ -597,14 +597,7 @@ internal sealed class SceneWorkspace
             bool hasItems = allItems.Count > 0;
             bool allVisible = hasItems && allItems.All(static item => item.Visible);
             bool allLocked = hasItems && allItems.All(static item => item.Locked);
-            string visibilityTooltip = "Folder is empty";
-            Vector4 visibilityColor = ThemeColors.TextDisabled;
-
-            if (hasItems)
-            {
-                visibilityTooltip = allVisible ? "Hide folder objects" : "Show folder objects";
-                visibilityColor = allVisible ? ThemeColors.AccentGreen : ThemeColors.DimRed;
-            }
+            string visibilityTooltip = allVisible ? "Hide folder objects" : "Show folder objects";
 
             return new PlacedTreeNode(
                 layoutId,
@@ -621,10 +614,8 @@ internal sealed class SceneWorkspace
                 Detail = BuildPlacedObjectCountLabel(allObjects.Count, activeCount, lockedCount),
                 Actions =
                 [
-                    new($"placedFolderVisibility:{folder}",
-                        !hasItems || allVisible ? FontAwesomeIcon.Eye : FontAwesomeIcon.EyeSlash,
-                        visibilityTooltip, visibilityColor,
-                        hasItems && !allVisible, hasItems),
+                    SceneListRow.FolderAction.Visibility($"placedFolderVisibility:{folder}", allVisible,
+                        hasItems ? visibilityTooltip : "Folder is empty", hasItems),
                     new($"placedFolderLock:{folder}",
                         allLocked ? FontAwesomeIcon.Lock : FontAwesomeIcon.Unlock,
                         allLocked ? "Unlock folder objects" : "Lock folder objects",
@@ -775,33 +766,34 @@ internal sealed class SceneWorkspace
         bool collapsed,
         int depth)
     {
+        SceneListRow.FolderResult result;
+
         if (group.SceneGroup is { } sceneGroup)
         {
-            SceneListRow.FolderResult groupResult = _sceneItems.DrawGroupRow(sceneGroup, group.Detail, group.AllObjects.Count,
+            result = _sceneItems.DrawGroupRow(sceneGroup, group.Detail, group.AllObjects.Count,
                 _activeItems.ContainsKey(sceneGroup.Id), rowMetrics, collapsed, _selectableSceneRowOrder ?? [], depth);
-            if (groupResult.Collapsed != collapsed)
-                TogglePlacedTreeNodeCollapsed(group);
-            return groupResult;
         }
-        bool allVisible = group.AllVisible;
-        bool allLocked = group.AllLocked;
-        SceneListRow.Folder folder = new()
+        else
         {
-            Id = group.RowId,
-            Name = group.DisplayLabel,
-            Detail = rowMetrics.Size == SceneListRowSize.Large
-                ? group.Detail
-                : string.Empty,
-            Accent = group.Accent,
-            ChildCount = group.AllObjects.Count,
-            Collapsed = collapsed,
-        };
-        SceneListRow.FolderResult result = _sceneListRow.DrawFolder(
-            folder, rowMetrics, (Workspace: this, Group: group),
-            static context => context.Workspace.DrawPlacedFolderContextMenu(context.Group),
-            group.Actions,
-            leftInset: depth == 0 ? null : rowMetrics.ChildInset * depth,
-            rightInset: depth == 0 ? null : rowMetrics.ChildRightInset);
+            SceneListRow.Folder folder = new()
+            {
+                Id = group.RowId,
+                Name = group.DisplayLabel,
+                Detail = rowMetrics.Size == SceneListRowSize.Large
+                    ? group.Detail
+                    : string.Empty,
+                Accent = group.Accent,
+                ChildCount = group.AllObjects.Count,
+                Collapsed = collapsed,
+            };
+            result = _sceneListRow.DrawFolder(
+                folder, rowMetrics, (Workspace: this, Group: group),
+                static context => context.Workspace.DrawPlacedFolderContextMenu(context.Group),
+                group.Actions,
+                leftInset: depth == 0 ? null : rowMetrics.ChildInset * depth,
+                rightInset: depth == 0 ? null : rowMetrics.ChildRightInset);
+        }
+
         if (result.Collapsed != collapsed)
         {
             TogglePlacedTreeNodeCollapsed(group);
@@ -809,11 +801,11 @@ internal sealed class SceneWorkspace
 
         if (result.ClickedAction == 0)
         {
-            _ = _sceneCommands.TrySetSceneItemsVisibleWithHistory(group.AllItems, !allVisible);
+            _ = _sceneCommands.TrySetSceneItemsVisibleWithHistory(group.AllItems, !group.AllVisible);
         }
         else if (result.ClickedAction == 1)
         {
-            _ = _sceneCommands.TrySetSceneItemsLockedWithHistory(group.AllItems, !allLocked);
+            _ = _sceneCommands.TrySetSceneItemsLockedWithHistory(group.AllItems, !group.AllLocked);
         }
 
         return result;

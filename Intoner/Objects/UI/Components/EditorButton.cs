@@ -109,7 +109,7 @@ internal static class EditorButton
             fill = Vector4.Lerp(ThemeColors.ButtonDefault, accent, 0.07f) with { W = 0.72f };
             hoverFill = Vector4.Lerp(ThemeColors.ButtonDefault, accent, 0.16f) with { W = 0.82f };
             activeFill = Vector4.Lerp(ThemeColors.ButtonDefault, accent, 0.23f) with { W = 0.88f };
-            borderColor = accent with { W = 0.34f };
+            borderColor = EditorFieldFrame.FormBorderColor(accent);
         }
         else if (style == ButtonStyle.Subtle)
         {
@@ -119,7 +119,7 @@ internal static class EditorButton
             borderColor = ThemeColors.WithAlpha(ThemeColors.Border, 0.34f);
         }
 
-        float rounding = Scaled(style == ButtonStyle.Standard ? 5f : 4f);
+        float rounding = style == ButtonStyle.Standard ? Scaled(5f) : EditorFieldFrame.InsetRounding;
         bool customBorder = style != ButtonStyle.Standard;
         float borderSize = customBorder ? 0f : MathF.Max(1f, Scaled(1f));
 
@@ -150,7 +150,7 @@ internal static class EditorButton
         }
         else if (customBorder)
         {
-            DrawSharpBorder(min, max, borderColor, rounding);
+            EditorFieldFrame.DrawInsetBorder(borderColor);
         }
 
         bool labelClipped = DrawContent(icon, label, iconColor, enabled, style, hovered || active, min, max);
@@ -169,19 +169,6 @@ internal static class EditorButton
         }
 
         return enabled && clicked;
-    }
-
-    private static void DrawSharpBorder(Vector2 min, Vector2 max, Vector4 color, float rounding)
-    {
-        float thickness = MathF.Max(1f, Scaled(0.75f));
-        float inset = thickness * 0.5f;
-        ImGui.GetWindowDrawList().AddRect(
-            min + new Vector2(inset),
-            max - new Vector2(inset),
-            ImGui.GetColorU32(color),
-            MathF.Max(0f, rounding - inset),
-            ImDrawFlags.None,
-            thickness);
     }
 
     private static bool DrawContent(

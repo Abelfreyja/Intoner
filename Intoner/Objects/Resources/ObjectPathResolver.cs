@@ -101,7 +101,8 @@ internal sealed class ObjectPathResolver
             else if (collection.TryResolvePath(normalizedRequestedPath, out ObjectResolvedPath redirectedPath))
             {
                 resolvedPath = redirectedPath;
-                if (!CanUseRootPath(kind, normalizedRequestedPath, redirectedPath))
+                string gamePath = redirectedPath.Kind == ObjectResolvedPathKind.GamePath ? redirectedPath.ResourceGamePath : normalizedRequestedPath;
+                if (!IsValidRootPath(kind, gamePath))
                 {
                     status = ObjectResolvedRootPathStatus.InvalidRedirectKind;
                 }
@@ -141,12 +142,8 @@ internal sealed class ObjectPathResolver
             status);
     }
 
-    private static bool CanUseRootPath(ObjectRootPathKind kind, string requestedPath, ObjectResolvedPath resolvedPath)
-    {
-        string resourcePath = resolvedPath.Kind == ObjectResolvedPathKind.GamePath
-            ? resolvedPath.ResourceGamePath
-            : requestedPath;
-        return kind switch
+    internal static bool IsValidRootPath(ObjectRootPathKind kind, string resourcePath)
+        => kind switch
         {
             ObjectRootPathKind.BgModel => ObjectAssetPathRules.IsCatalogModelPath(resourcePath),
             ObjectRootPathKind.FurnitureSharedGroup => ObjectAssetPathRules.IsCatalogSharedGroupPath(resourcePath),
@@ -154,5 +151,4 @@ internal sealed class ObjectPathResolver
             ObjectRootPathKind.LightProjection => GameAssetPathRules.IsFileKind(resourcePath, GameAssetFileKind.Tex),
             _ => false,
         };
-    }
 }

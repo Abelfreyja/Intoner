@@ -394,6 +394,7 @@ internal static class IntonerServiceCollectionExtensions
         services.AddScoped<ObjectBrowserRowRenderer>();
         services.AddScoped<SceneItemControls>();
         services.AddTransient<FurnitureModelEditor>();
+        services.AddScoped<InspectorModelEditor>();
         services.AddScoped<SceneItemInspector>();
         services.AddScoped<CreateWorkspace>();
         services.AddScoped<CreatePlacementControls>();

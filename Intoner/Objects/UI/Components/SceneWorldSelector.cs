@@ -13,62 +13,116 @@ namespace Intoner.Objects.UI.Components
     internal sealed class SceneWorldSelector
     {
         private readonly ISceneLocationService _locations;
-        private readonly ObjectWorldSelection?[] _originals;
-        private readonly Dictionary<uint, SceneWorldInfo[]> _worldsByDataCenter;
-        private readonly HashSet<uint> _dataCenterIds;
-        private readonly HashSet<ushort> _worldIds;
-        private readonly HashSet<uint> _expandedDataCenters = [];
-        private Dictionary<uint, SceneWorldInfo[]> _filteredWorlds;
+        private readonly Selection[] _selections;
+        private readonly Dictionary<uint, DataCenterRow> _dataCenters;
+        private int _visibleRows;
         private string _filter = string.Empty;
-        private string _worldPreview;
-        private bool _allDataCenters;
+        private readonly Dictionary<ushort, bool?> _worldStates = [];
+        private string _worldPreview = string.Empty;
 
         public SceneWorldSelector(ISceneLocationService locations, IEnumerable<ObjectWorldSelection?> originals)
         {
             _locations = locations;
-            _originals = originals.Distinct().ToArray();
-            bool mixed = _originals.Length > 1;
-            Value = mixed ? null : _originals[0];
-            OriginalLabel = mixed ? "Mixed selection" : SceneItemPresentation.DescribeWorldSelection(Value, locations).Worlds;
-            _worldPreview = Value?.AllDataCenters == true ? "All data centers" : OriginalLabel;
-            _allDataCenters = Value?.AllDataCenters ?? false;
-            _dataCenterIds = Value?.DataCenterIds.ToHashSet() ?? [];
-            _worldIds = Value?.WorldIds.ToHashSet() ?? [];
-            _worldsByDataCenter = locations.PublicWorlds.GroupBy(static world => world.DataCenterId)
-                .ToDictionary(static group => group.Key, static group => group.ToArray());
-            _filteredWorlds = _worldsByDataCenter;
+            _selections = originals.Distinct().Select(static original => new Selection(original)).ToArray();
+            _dataCenters = locations.PublicWorlds.GroupBy(static world => world.DataCenterId)
+                .ToDictionary(static group => group.Key, static group => new DataCenterRow(group.ToArray()));
+            _visibleRows = locations.PublicWorlds.Count + _dataCenters.Count;
+
+            if (_selections.Length > 1)
+            {
+                foreach (DataCenterRow row in _dataCenters.Values)
+                    row.Expanded = _selections.Any(selection => !selection.AllDataCenters && selection.DataCenterState(row.Worlds) != false);
+            }
+
+            RefreshWorldChange();
+            OriginalLabel = _worldPreview;
         }
 
-        public ObjectWorldSelection? Value { get; private set; }
         public bool Changed { get; private set; }
-        public bool HasInvalidSelection => Changed && Value is null;
+        public bool HasInvalidSelection { get; private set; }
         public string OriginalLabel { get; }
+
+        public ObjectWorldSelection? GetChange(ObjectWorldSelection? original)
+        {
+            if (!Changed)
+            {
+                return null;
+            }
+
+            Selection selection = _selections.First(candidate => candidate.Original == original);
+            return selection.Value == original ? null : selection.Value;
+        }
+
+        public bool? AllDataCentersState { get; private set; }
+
+        public bool? GetDataCenterState(uint id) => _dataCenters[id].Included;
+
+        public bool? GetWorldState(SceneWorldInfo world)
+        {
+            if (!_worldStates.TryGetValue(world.Id, out bool? state))
+            {
+                state = SharedState(world, static (selection, row) => selection.IncludesWorld(row));
+                _worldStates.Add(world.Id, state);
+            }
+
+            return state;
+        }
+
+        private bool? SharedState<TRow>(TRow row, Func<Selection, TRow, bool?> read)
+        {
+            bool? first = read(_selections[0], row);
+            for (int i = 1; first.HasValue && i < _selections.Length; ++i)
+            {
+                if (read(_selections[i], row) != first)
+                    return null;
+            }
+
+            return first;
+        }
 
         public void SelectAllDataCenters(bool selected)
         {
-            _allDataCenters = selected;
-            _dataCenterIds.Clear();
-            _worldIds.Clear();
+            foreach (Selection selection in _selections)
+            {
+                selection.AllDataCenters = selected;
+                selection.DataCenters.Clear();
+                selection.Worlds.Clear();
+                RefreshSelection(selection);
+            }
+
             RefreshWorldChange();
         }
 
         public void SelectDataCenter(uint id, bool selected)
         {
-            if (!_worldsByDataCenter.TryGetValue(id, out SceneWorldInfo[]? worlds))
+            if (!_dataCenters.TryGetValue(id, out DataCenterRow? row))
             {
                 return;
             }
 
-            ExpandAllDataCenters();
-            _worldIds.ExceptWith(worlds.Select(static world => world.Id));
+            foreach (Selection selection in _selections)
+            {
+                if (selection.DataCenterState(row.Worlds) == selected)
+                {
+                    continue;
+                }
 
-            if (selected)
-            {
-                _dataCenterIds.Add(id);
-            }
-            else
-            {
-                _dataCenterIds.Remove(id);
+                ExpandAllDataCenters(selection);
+                foreach (SceneWorldInfo world in row.Worlds)
+                {
+                    selection.Worlds.Remove(world.Id);
+                }
+
+                if (selected)
+                {
+                    selection.DataCenters.Add(id);
+                }
+                else
+                {
+                    selection.DataCenters.Remove(id);
+                }
+
+                RefreshSelection(selection);
             }
 
             RefreshWorldChange();
@@ -77,60 +131,97 @@ namespace Intoner.Objects.UI.Components
         public void SelectWorld(ushort id, bool selected)
         {
             if (!_locations.TryResolveWorld(id, out SceneWorldInfo? world)
-                || !_worldsByDataCenter.TryGetValue(world.DataCenterId, out SceneWorldInfo[]? worlds))
+                || !_dataCenters.TryGetValue(world.DataCenterId, out DataCenterRow? row))
             {
                 return;
             }
 
-            ExpandAllDataCenters();
+            foreach (Selection selection in _selections)
+            {
+                if (selection.IncludesWorld(world) == selected)
+                {
+                    continue;
+                }
 
-            if (_dataCenterIds.Remove(world.DataCenterId))
-            {
-                _worldIds.UnionWith(worlds.Select(static item => item.Id));
-            }
+                ExpandAllDataCenters(selection);
 
-            if (selected)
-            {
-                _worldIds.Add(id);
-            }
-            else
-            {
-                _worldIds.Remove(id);
+                if (selection.DataCenters.Remove(world.DataCenterId))
+                {
+                    foreach (SceneWorldInfo sibling in row.Worlds)
+                    {
+                        selection.Worlds.Add(sibling.Id);
+                    }
+                }
+
+                if (selected)
+                {
+                    selection.Worlds.Add(id);
+                }
+                else
+                {
+                    selection.Worlds.Remove(id);
+                }
+
+                RefreshSelection(selection);
             }
 
             RefreshWorldChange();
         }
 
-        private void ExpandAllDataCenters()
+        private void ExpandAllDataCenters(Selection selection)
         {
-            if (_allDataCenters)
+            if (selection.AllDataCenters)
             {
-                _dataCenterIds.UnionWith(_worldsByDataCenter.Keys);
-                _allDataCenters = false;
+                selection.DataCenters.UnionWith(_dataCenters.Keys);
+                selection.AllDataCenters = false;
             }
+        }
+
+        private void RefreshSelection(Selection selection)
+        {
+            selection.Value = null;
+
+            if (selection.AllDataCenters || selection.DataCenters.Count != 0 || selection.Worlds.Count != 0)
+            {
+                ObjectWorldSelection candidate = new(selection.AllDataCenters, selection.DataCenters.ToImmutableArray(), selection.Worlds.ToImmutableArray());
+
+                if (_locations.IsValidWorldSelection(candidate))
+                {
+                    selection.Value = candidate;
+                }
+            }
+
+            selection.Invalid = selection.Value is null;
         }
 
         private void RefreshWorldChange()
         {
-            Value = null;
-            Changed = true;
-            _worldPreview = "Select worlds";
+            foreach (DataCenterRow row in _dataCenters.Values)
+                row.Included = SharedState(row.Worlds, static (selection, worlds) => selection.DataCenterState(worlds));
 
-            if (!_allDataCenters && _dataCenterIds.Count == 0 && _worldIds.Count == 0)
+            _worldStates.Clear();
+            bool all = _selections[0].AllDataCenters;
+            AllDataCentersState = _selections.All(selection => selection.AllDataCenters == all) ? all : null;
+            HasInvalidSelection = _selections.Any(static selection => selection.Invalid);
+            Changed = HasInvalidSelection || _selections.Any(static selection => selection.Original != selection.Value);
+            _worldPreview = DescribeSelection();
+        }
+
+        private string DescribeSelection()
+        {
+            return string.Join(" / ", _selections.Select(DescribeValue).Distinct(StringComparer.Ordinal));
+
+            string DescribeValue(Selection selection)
             {
-                return;
+                if (selection.Invalid)
+                {
+                    return "Select worlds";
+                }
+
+                return selection.AllDataCenters
+                    ? "All data centers"
+                    : SceneItemPresentation.DescribeWorldSelection(selection.Value, _locations).Worlds;
             }
-
-            ObjectWorldSelection selection = new(_allDataCenters, _dataCenterIds.ToImmutableArray(), _worldIds.ToImmutableArray());
-
-            if (!_locations.IsValidWorldSelection(selection))
-            {
-                return;
-            }
-
-            Value = selection;
-            Changed = _originals.Any(original => original != selection);
-            _worldPreview = _allDataCenters ? "All data centers" : SceneItemPresentation.DescribeWorldSelection(selection, _locations).Worlds;
         }
 
         public bool Draw(string label)
@@ -158,8 +249,12 @@ namespace Intoner.Objects.UI.Components
 
             if (appearing)
             {
-                _filter = string.Empty;
-                _filteredWorlds = _worldsByDataCenter;
+                if (_filter.Length != 0)
+                {
+                    _filter = string.Empty;
+                    UpdateFilter();
+                }
+
                 ImGui.SetKeyboardFocusHere();
             }
 
@@ -167,27 +262,15 @@ namespace Intoner.Objects.UI.Components
                 new EditorSearchFieldOptions("Search worlds or DCs", ThemeColors.AccentPrimary));
 
             if (filterChanged)
-            {
                 UpdateFilter();
-
-                if (_filter.Length > 0)
-                {
-                    _expandedDataCenters.UnionWith(_filteredWorlds.Keys);
-                }
-            }
 
             bool changed = false;
             ImGui.Dummy(new Vector2(0f, MathF.Max(0f,
                 ImGui.GetStyle().WindowPadding.Y - (ImGui.GetStyle().ItemSpacing.Y * 2f))));
-            int rowCount = 1;
-            foreach (SceneWorldInfo[] worlds in _filteredWorlds.Values)
-            {
-                rowCount += worlds.Length + 1;
-            }
 
             float availableHeight = popupSize.Y - (ImGui.GetCursorScreenPos().Y - ImGui.GetWindowPos().Y) - ImGui.GetStyle().WindowPadding.Y;
             float listHeight = MathF.Max(1f, MathF.Min(availableHeight,
-                Math.Clamp(rowCount, 1, 8) * (EditorContextMenu.ItemHeight + ImGui.GetStyle().ItemSpacing.Y) + EditorContextMenu.SeparatorHeight));
+                Math.Min(1 + _visibleRows, 8) * (EditorContextMenu.ItemHeight + ImGui.GetStyle().ItemSpacing.Y) + EditorContextMenu.SeparatorHeight));
             using var background = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
             using var listPadding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, Vector2.Zero);
             using var list = EditorScrollList.Begin("worldChoices", new Vector2(0f, listHeight),
@@ -203,58 +286,49 @@ namespace Intoner.Objects.UI.Components
                 ImGui.SetScrollY(0f);
             }
 
-            if (EditorContextMenu.DrawChoice("allDataCenters", "All data centers", _allDataCenters,
+            bool? allDataCenters = AllDataCentersState;
+
+            if (EditorContextMenu.DrawChoice("allDataCenters", "All data centers", allDataCenters,
                     ThemeColors.AccentPrimary, closeOnActivation: false))
             {
-                SelectAllDataCenters(!_allDataCenters);
+                SelectAllDataCenters(allDataCenters != true);
                 changed = true;
             }
 
             EditorContextMenu.DrawSeparator();
 
-            if (_filteredWorlds.Count == 0)
+            if (_visibleRows == 0)
             {
                 EditorContextMenu.DrawHint("No matching worlds");
             }
 
-            foreach ((uint id, SceneWorldInfo[] worlds) in _filteredWorlds)
+            foreach ((uint id, DataCenterRow row) in _dataCenters)
             {
+                if (row.VisibleWorlds.Length == 0)
+                    continue;
+
                 using var dataCenterId = ImRaii.PushId((int)id);
-                bool selected = _allDataCenters || _dataCenterIds.Contains(id);
-                bool partial = !selected && HasSelectedWorld(_worldsByDataCenter[id]);
+                bool? selected = row.Included;
 
-                bool expanded = _expandedDataCenters.Contains(id);
-
-                if (EditorContextMenu.DrawTreeChoice("includeDataCenter", worlds[0].DataCenterName,
-                        partial ? null : selected, ref expanded, ThemeColors.AccentPrimary))
+                if (EditorContextMenu.DrawTreeChoice("includeDataCenter", row.Worlds[0].DataCenterName,
+                        selected, ref row.Expanded, ThemeColors.AccentPrimary))
                 {
-                    SelectDataCenter(id, !selected);
+                    SelectDataCenter(id, selected != true);
                     changed = true;
                 }
 
-                if (expanded)
-                {
-                    _expandedDataCenters.Add(id);
-                }
-                else
-                {
-                    _expandedDataCenters.Remove(id);
-                }
-
-                if (!expanded)
-                {
+                if (!row.Expanded)
                     continue;
-                }
 
                 using var indent = ImRaii.PushIndent(EditorContextMenu.ChildIndent, scaled: false);
-                foreach (SceneWorldInfo world in worlds)
+                foreach (SceneWorldInfo world in row.VisibleWorlds)
                 {
-                    bool included = _allDataCenters || _dataCenterIds.Contains(id) || _worldIds.Contains(world.Id);
+                    bool? included = GetWorldState(world);
 
                     if (EditorContextMenu.DrawChoice(world.Name, world.Name, included,
                             ThemeColors.AccentPrimary, closeOnActivation: false))
                     {
-                        SelectWorld(world.Id, !included);
+                        SelectWorld(world.Id, included != true);
                         changed = true;
                     }
                 }
@@ -267,36 +341,67 @@ namespace Intoner.Objects.UI.Components
         {
             string[] tokens = SearchTermUtility.BuildSearchTokens(_filter);
 
-            if (tokens.Length == 0)
+            _visibleRows = 0;
+            foreach (DataCenterRow row in _dataCenters.Values)
             {
-                _filteredWorlds = _worldsByDataCenter;
-                return;
-            }
+                row.Filter(tokens);
+                if (row.VisibleWorlds.Length == 0)
+                    continue;
 
-            _filteredWorlds = [];
-            foreach ((uint id, SceneWorldInfo[] worlds) in _worldsByDataCenter)
-            {
-                SceneWorldInfo[] matches = worlds.Where(world => SearchTermUtility.MatchesSearchText(
-                    SearchTermUtility.BuildSearchText([world.Name, world.DataCenterName]), tokens)).ToArray();
-
-                if (matches.Length > 0)
-                {
-                    _filteredWorlds.Add(id, matches);
-                }
+                _visibleRows += row.VisibleWorlds.Length + 1;
+                if (_filter.Length > 0)
+                    row.Expanded = true;
             }
         }
 
-        private bool HasSelectedWorld(ReadOnlySpan<SceneWorldInfo> worlds)
+        private sealed class DataCenterRow(SceneWorldInfo[] worlds)
         {
-            foreach (SceneWorldInfo world in worlds)
+            public readonly SceneWorldInfo[] Worlds = worlds;
+            public SceneWorldInfo[] VisibleWorlds { get; private set; } = worlds;
+            public bool Expanded;
+            public bool? Included;
+            private string[]? _searchText;
+
+            public void Filter(string[] tokens)
             {
-                if (_worldIds.Contains(world.Id))
+                if (tokens.Length == 0)
                 {
-                    return true;
+                    VisibleWorlds = Worlds;
+                    return;
                 }
+
+                _searchText ??= Array.ConvertAll(Worlds, static world =>
+                    SearchTermUtility.NormalizeSearchText(SearchTermUtility.BuildSearchText([world.Name, world.DataCenterName])));
+                VisibleWorlds = Worlds.Where((_, index) => SearchTermUtility.MatchesNormalizedSearchText(_searchText[index], tokens)).ToArray();
+            }
+        }
+
+        private sealed class Selection(ObjectWorldSelection? original)
+        {
+            public readonly ObjectWorldSelection? Original = original;
+            public readonly HashSet<uint> DataCenters = original?.DataCenterIds.ToHashSet() ?? [];
+            public readonly HashSet<ushort> Worlds = original?.WorldIds.ToHashSet() ?? [];
+            public bool AllDataCenters = original?.AllDataCenters == true;
+            public ObjectWorldSelection? Value = original;
+            public bool Invalid;
+
+            public bool? DataCenterState(ReadOnlySpan<SceneWorldInfo> worlds)
+            {
+                if (IncludesDataCenter(worlds[0].DataCenterId))
+                    return true;
+
+                foreach (var world in worlds)
+                    if (Worlds.Contains(world.Id))
+                        return null;
+
+                return false;
             }
 
-            return false;
+            private bool IncludesDataCenter(uint id)
+                => AllDataCenters || DataCenters.Contains(id);
+
+            public bool IncludesWorld(SceneWorldInfo world)
+                => IncludesDataCenter(world.DataCenterId) || Worlds.Contains(world.Id);
         }
     }
 }
