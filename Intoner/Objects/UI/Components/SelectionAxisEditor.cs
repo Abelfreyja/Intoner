@@ -24,7 +24,7 @@ internal sealed class SelectionAxisEditor<TItem> where TItem : ObjectSceneItemSn
         public string Text = string.Empty;
         public bool Moved { get; private set; }
 
-        public bool UpdateDelta(float raw, float min, float max)
+        public bool UpdateDelta(float raw, FloatDragSettings drag)
         {
             RawDelta = raw;
             Moved = true;
@@ -33,7 +33,7 @@ internal sealed class SelectionAxisEditor<TItem> where TItem : ObjectSceneItemSn
             if (resolveDrag is not null)
                 (delta, reapply) = resolveDrag(axis, raw);
             else if (initial is { } start)
-                delta = Math.Clamp(start + raw, min, max) - start;
+                delta = drag.Clamp(start + raw) - start;
 
             bool changed = !EqualityComparer<float>.Default.Equals(delta, Delta);
             Delta = delta;
@@ -70,7 +70,7 @@ internal sealed class SelectionAxisEditor<TItem> where TItem : ObjectSceneItemSn
     }
 
     public void Draw(string label, IReadOnlyList<string> axes, InspectorSelection<TItem> selection, InspectorAxes values,
-        Action<int, float, InspectorAxisAction> apply, float min, float max, float speed,
+        Action<int, float, InspectorAxisAction> apply, FloatDragSettings drag,
         Func<int, float, (float Delta, bool Reapply)>? resolveDrag = null)
     {
         int frame = ImGui.GetFrameCount();
@@ -88,7 +88,7 @@ internal sealed class SelectionAxisEditor<TItem> where TItem : ObjectSceneItemSn
                 if (selection.HasSameSnapshots(edit.Selection))
                 {
                     edit.Frame = frame;
-                    DrawNumber(edit, min, max);
+                    DrawNumber(edit, drag);
                     return;
                 }
 
@@ -98,7 +98,7 @@ internal sealed class SelectionAxisEditor<TItem> where TItem : ObjectSceneItemSn
             float? first = values[axis];
             float delta = edit?.RawDelta ?? 0f;
             string display = edit is { Moved: true } ? edit.FormatDelta() : first?.ToString("0.###", CultureInfo.InvariantCulture) ?? string.Empty;
-            bool moved = ImGui.DragFloat("##axis", ref delta, speed, 0, 0, display, ImGuiSliderFlags.NoInput);
+            bool moved = ImGui.DragFloat("##axis", ref delta, drag.Speed, 0, 0, display, ImGuiSliderFlags.NoInput);
             if (display.Length == 0)
                 EditorFieldFrame.DrawMixedInput();
 
@@ -115,7 +115,7 @@ internal sealed class SelectionAxisEditor<TItem> where TItem : ObjectSceneItemSn
                     Reset();
                 else
                 {
-                    bool changed = (moved || edit.Moved) && edit.UpdateDelta(delta, min, max);
+                    bool changed = (moved || edit.Moved) && edit.UpdateDelta(delta, drag);
 
                     if (ImGui.IsItemDeactivated())
                     {
@@ -136,7 +136,7 @@ internal sealed class SelectionAxisEditor<TItem> where TItem : ObjectSceneItemSn
         });
     }
 
-    private void DrawNumber(Gesture edit, float min, float max)
+    private void DrawNumber(Gesture edit, FloatDragSettings drag)
     {
         if (edit.Mode == Mode.FocusInput)
         {
@@ -148,7 +148,7 @@ internal sealed class SelectionAxisEditor<TItem> where TItem : ObjectSceneItemSn
         {
             _active = null;
             if (float.TryParse(edit.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out float value)
-                && float.IsFinite(value) && value >= min && value <= max)
+                && float.IsFinite(value) && value >= drag.Min && value <= drag.Max)
                 edit.Apply(value, InspectorAxisAction.Set);
         }
         else if (ImGui.IsKeyPressed(ImGuiKey.Escape) || ImGui.IsItemDeactivated())

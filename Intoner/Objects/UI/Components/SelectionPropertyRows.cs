@@ -170,6 +170,7 @@ internal sealed class SelectionPropertyRows<TItem> where TItem : ObjectSceneItem
         if (Colors.DrawSwatch(label, cached.Palette, alpha, maxComponent) is { } edit)
             selection.Apply($"Set {label.Text}", x => write(x, edit.ApplyTo(read(x))));
 
+        FloatDragSettings drag = EditorColorField.ChannelDrag(maxComponent);
         Axes.Draw(label.Text, EditorPropertyTable.ColorLabels, selection, cached.Axes, (axis, value, action) =>
         {
             if (action is InspectorAxisAction.Drag or InspectorAxisAction.Cancel || !ReferenceEquals(cached.Selection, _palettes[key].Selection))
@@ -178,10 +179,10 @@ internal sealed class SelectionPropertyRows<TItem> where TItem : ObjectSceneItem
             selection.Apply($"Set {label.Text}", x =>
             {
                 Vector4 c = read(x);
-                c[axis] = Math.Clamp(action == InspectorAxisAction.Release ? c[axis] + value : value, 0, maxComponent);
+                c[axis] = drag.Clamp(action == InspectorAxisAction.Release ? c[axis] + value : value);
                 return write(x, c);
             });
-        }, 0f, maxComponent, .005f);
+        }, drag);
 
         if (alpha)
             Slider("Alpha", selection, x => read(x).W, value => selection.Apply($"Set {label.Text} Alpha", x => write(x, read(x) with { W = value })), 0f, 1f);

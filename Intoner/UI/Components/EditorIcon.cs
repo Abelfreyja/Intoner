@@ -21,20 +21,37 @@ internal static class EditorIcon
 
     public static void DrawInline(FontAwesomeIcon icon, Vector4 color)
     {
-        using (ImRaii.PushFont(UiBuilder.IconFont))
-        using (ImRaii.PushColor(ImGuiCol.Text, color))
-        {
-            ImGui.TextUnformatted(icon.ToIconString());
-        }
+        using var font = ImRaii.PushFont(UiBuilder.IconFont);
+        float inset = InlineLeftInset(icon);
+
+        if (inset > 0f)
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + inset);
+
+        ImGui.TextColored(color, icon.ToIconString());
     }
+
+    public static Vector2 MeasureInline(FontAwesomeIcon icon)
+    {
+        using var font = ImRaii.PushFont(UiBuilder.IconFont);
+        Vector2 size = ImGui.CalcTextSize(icon.ToIconString());
+        return new Vector2(size.X + InlineLeftInset(icon), size.Y);
+    }
+
+    private static float InlineLeftInset(FontAwesomeIcon icon)
+    {
+        ImFontGlyphPtr glyph = FindGlyph(icon);
+        return glyph.IsNull || glyph.X0 >= 0f ? 0f : MathF.Ceiling(-glyph.X0 * (ImGui.GetFontSize() / UiBuilder.IconFont.FontSize));
+    }
+
+    private static unsafe ImFontGlyphPtr FindGlyph(FontAwesomeIcon icon)
+        => (ImFontGlyphPtr)UiBuilder.IconFont.FindGlyph(icon.ToIconChar());
 
     [StructLayout(LayoutKind.Auto)]
     internal readonly record struct Metrics(Vector2 BoundsMin, Vector2 Size, float Scale);
 
-    public static unsafe Metrics Measure(FontAwesomeIcon icon, float scale = 1f)
+    public static Metrics Measure(FontAwesomeIcon icon, float scale = 1f)
     {
-        string text = icon.ToIconString();
-        ImFontGlyphPtr glyph = (ImFontGlyphPtr)UiBuilder.IconFont.FindGlyph(text[0]);
+        ImFontGlyphPtr glyph = FindGlyph(icon);
         if (!glyph.IsNull)
         {
             return new Metrics(
@@ -49,7 +66,7 @@ internal static class EditorIcon
             fontSize,
             float.MaxValue,
             0f,
-            text,
+            icon.ToIconString(),
             out _);
         return new Metrics(Vector2.Zero, fallbackSize, scale);
     }

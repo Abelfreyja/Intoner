@@ -38,7 +38,7 @@ internal sealed class SceneTransformEditor
         _gizmo              = gizmo;
     }
 
-    private sealed record TransformField(ObjectTransformPart Part, float Speed, float Min, float Max, string Format, Func<SceneItemSnapshot, Vector3> Read)
+    private sealed record TransformField(ObjectTransformPart Part, FloatDragSettings Drag, Func<SceneItemSnapshot, Vector3> Read)
     {
         public string Label { get; } = Part.ToString();
 
@@ -58,9 +58,6 @@ internal sealed class SceneTransformEditor
             return GizmoInputUtility.IsTransformSnapActive(enabled) ? step : 0;
         }
 
-        public Vector3 Snap(Vector3 value, SceneTransformSnapSettings settings)
-            => SceneTransformSnapUtility.SnapVector(value, SnapStep(settings));
-
         public SceneTransform SetPositionOrRotation(SceneTransform transform, Vector3 value)
             => Part == ObjectTransformPart.Position
                 ? transform with { Position = value }
@@ -77,18 +74,18 @@ internal sealed class SceneTransformEditor
                 float original = start[axis];
                 float lower = uniformScale && !SceneTransformMath.IsUniformScale(start)
                     ? SceneTransformMath.MinimumUniformScaleDelta(original, SceneTransformMath.MinimumUniformScaleFactor(start))
-                    : MathF.Min(0f, Min - original);
+                    : MathF.Min(0f, Drag.Min - original);
                 minimum = float.MaxNumber(minimum, lower);
-                maximum = float.MinNumber(maximum, MathF.Max(0f, Max - original));
+                maximum = float.MinNumber(maximum, MathF.Max(0f, Drag.Max - original));
             }
 
             return (minimum, maximum);
         }
     }
 
-    private static readonly TransformField Position = new(ObjectTransformPart.Position, .05f, -10000, 10000, "%.3f", static item => item.Transform.Position);
-    private static readonly TransformField Rotation = new(ObjectTransformPart.Rotation, .5f, -360, 360, "%.1f", static item => item.Transform.RotationDegrees);
-    private static readonly TransformField Scale = new(ObjectTransformPart.Scale, .01f, SceneTransformMath.MinimumScale, 100, "%.3f", static item => item.Transform.Scale);
+    private static readonly TransformField Position = new(ObjectTransformPart.Position, new(-10000, 10000, .05f), static item => item.Transform.Position);
+    private static readonly TransformField Rotation = new(ObjectTransformPart.Rotation, new(-360, 360, .5f), static item => item.Transform.RotationDegrees);
+    private static readonly TransformField Scale = new(ObjectTransformPart.Scale, new(SceneTransformMath.MinimumScale, 100, .01f), static item => item.Transform.Scale);
 
     internal void DrawScaleClipboardRow(string id, ref Vector3 value)
         => DrawTransformClipboardRow(id, Scale, ref value);
@@ -145,7 +142,7 @@ internal sealed class SceneTransformEditor
             if (!DrawTransformClipboardRow(ids.Input, field, ref value))
                 return;
 
-            transform = field.SetPositionOrRotation(snapshot.Transform, field.Snap(value, _gizmo.Settings.TransformSnapSettings));
+            transform = field.SetPositionOrRotation(snapshot.Transform, value);
             ApplyInspectorTransformEdit(ids.Edit, $"{action} {target}", field.HistoryKind, snapshot, transform, editGroupPivot);
         }
     }
@@ -174,7 +171,7 @@ internal sealed class SceneTransformEditor
 
             axes.Draw(field.Label, EditorPropertyTable.AxisLabels, selection, values,
                 (axis, value, action) => ApplySelectionTransform(field, targets, axis, new Vector3(value), action, activeItems),
-                field.Min, field.Max, field.Speed, ResolveDrag);
+                field.Drag, ResolveDrag);
 
             (float Delta, bool Reapply) ResolveDrag(int axis, float rawDelta)
             {
@@ -251,7 +248,12 @@ internal sealed class SceneTransformEditor
         }
 
         if (!relative)
-            input = Vector3.Clamp(field.Snap(input, _gizmo.Settings.TransformSnapSettings), new Vector3(field.Min), new Vector3(field.Max));
+        {
+            if (field.Part == ObjectTransformPart.Scale)
+                input = SceneTransformSnapUtility.SnapVector(input, field.SnapStep(_gizmo.Settings.TransformSnapSettings));
+
+            input = field.Drag.Clamp(input);
+        }
 
         ObjectSceneItemSnapshot[] roots = new ObjectSceneItemSnapshot[start.Items.Count];
         for (int i = 0; i < roots.Length; ++i)
@@ -341,7 +343,7 @@ internal sealed class SceneTransformEditor
         Vector3? paste = TransformClipboardControls.NextRow(_objectClipboard, id, field.Part, value, uniformScale);
         if (paste is { } next)
         {
-            value = Vector3.Clamp(next, new Vector3(field.Min), new Vector3(field.Max));
+            value = field.Drag.Clamp(next);
             onActivated?.Invoke(-1);
         }
 
@@ -352,13 +354,17 @@ internal sealed class SceneTransformEditor
             using var borderSize = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, EditorLayout.Scaled(1f));
             ImGui.SetNextItemWidth(MathF.Max(1f, ImGui.GetContentRegionAvail().X));
             float scale = value.X;
-            changed = EditorPropertyTable.DrawFloatInput(id, ref scale, field.Speed, field.Min, field.Max, "%.3f x", onActivated);
+            changed = EditorPropertyTable.DrawDragFloatInput(id, ref scale, field.Drag, "%.3f x");
+
+            if (onActivated is not null && ImGui.IsItemActivated())
+                onActivated(-1);
+
             value = new Vector3(scale);
         }
         else
         {
-            changed = EditorPropertyTable.DrawDragFloat3Inputs(id, ref value, field.Speed, field.Min, field.Max, field.Format,
-                EditorPropertyTable.AxisLabels, onActivated);
+            float snapStep = field.Part == ObjectTransformPart.Scale ? 0f : field.SnapStep(_gizmo.Settings.TransformSnapSettings);
+            changed = EditorPropertyTable.DrawDragFloat3Inputs(id, ref value, field.Drag, EditorPropertyTable.AxisLabels, onActivated, snapStep);
         }
 
         return changed || paste.HasValue;

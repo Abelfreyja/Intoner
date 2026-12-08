@@ -36,6 +36,9 @@ internal sealed partial class EditorToolbar
     private readonly Action _drawScaleTooltip;
     private ToolbarDockPosition _toolbarDockPosition = ToolbarDockPosition.Top;
     private bool _openToolbarDockPopupNextFrame;
+    private static readonly EditorContextMenu.OptionsMenu FurniturePivot = new("##furniturePivot", FontAwesomeIcon.Crosshairs, "Furniture pivot", 240f);
+    private const string BoundsCenterLabel = "Bounds center";
+    private const string FurnitureOriginLabel = "Furniture origin";
     private const string ToolbarDockPopupId = "##objectToolbarDockPopup";
     private const int ToolbarRailMaxColumns = 3;
     private const int ToolbarGroupSeparatorCount = 3;
@@ -255,18 +258,23 @@ internal sealed partial class EditorToolbar
         DrawBoundsToolbarButton(surface.Mode);
         surface.AdvanceItem();
 
-        using (ImRaii.Disabled(!_gizmo.CanToggleTransformSpace))
+        var space = TransformSpace;
+        bool enabled = _gizmo.CanToggleTransformSpace;
+        using (ImRaii.Disabled(!enabled))
         {
             DrawHeaderActionButton(
                 "##objectBoundsSpace",
-                GetBoundsSpaceToggleIcon(),
-                GetBoundsSpaceToggleLabel(),
+                space.Icon,
+                space.Label,
                 string.Empty,
-                false,
+                FurniturePivot.IsOpen,
                 _toggleTransformSpace,
-                EditorColors.BoundsSpaceAccent(_gizmo.Settings.BoundsOverlaySpace),
+                space.Accent,
                 drawTooltip: _drawTransformSpaceTooltip,
                 mode: surface.Mode);
+
+            if (_gizmo.HousingModeActive && enabled)
+                DrawFurniturePivotPopup(space.Accent);
         }
     }
 
@@ -305,8 +313,8 @@ internal sealed partial class EditorToolbar
 
         DrawHeaderGizmoModeButton(
             "##objectGizmoScale",
-            FontAwesomeIcon.CompressArrowsAlt,
-            "Scale",
+            ScaleOptions.Icon,
+            ScaleOptions.Title,
             string.Empty,
             GizmoTransformMode.Scale,
             selected,
@@ -974,25 +982,42 @@ internal sealed partial class EditorToolbar
     private static float ResolveHorizontalToolbarRowHeight()
         => ResolveToolbarDockPadEdge();
 
-    private FontAwesomeIcon GetBoundsSpaceToggleIcon()
+    private (FontAwesomeIcon Icon, string Label, Vector4 Accent) TransformSpace
         => _gizmo.Settings.BoundsOverlaySpace == BoundsOverlaySpace.World
-            ? FontAwesomeIcon.Globe
-            : FontAwesomeIcon.Cube;
-
-    private string GetBoundsSpaceToggleLabel()
-        => _gizmo.Settings.BoundsOverlaySpace == BoundsOverlaySpace.World
-            ? "World"
-            : "Local";
+            ? (FontAwesomeIcon.Globe, "World", ThemeColors.AccentBlue)
+            : (FontAwesomeIcon.Cube, "Local", ThemeColors.AccentOrange);
 
     private void DrawTransformSpaceTooltip()
     {
         KeyboardGesture? gesture = _shortcuts.GetGesture(EditorShortcuts.ToggleTransformSpace);
-        DrawToolbarTextTooltip(
-            GetBoundsSpaceToggleIcon(),
-            GetBoundsSpaceToggleLabel(),
-            EditorShortcuts.ToggleTransformSpace.Description,
-            EditorColors.BoundsSpaceAccent(_gizmo.Settings.BoundsOverlaySpace),
-            gesture is { } binding ? [new IntonerTooltipKeyHint(binding, "to switch transform space")] : []);
+        string pivotLabel = _gizmo.UseFurnitureOrigin ? FurnitureOriginLabel : BoundsCenterLabel;
+        var space = TransformSpace;
+        EditorToolbarTooltip.Draw(space.Icon, space.Label, space.Accent,
+            _gizmo.HousingModeActive ? [new("Left click", "Switch transform space"), new("Right click", "Choose furniture pivot")] : [],
+            _gizmo.HousingModeActive ? [new(FurniturePivot.Icon, FurniturePivot.Title, null, pivotLabel)] : [],
+            gesture is { } binding ? [new IntonerTooltipKeyHint(binding, "to switch transform space")] : [],
+            EditorShortcuts.ToggleTransformSpace.Description);
+    }
+
+    private void DrawFurniturePivotPopup(Vector4 accent)
+    {
+        using var popup = FurniturePivot.Begin(accent);
+
+        if (!popup)
+            return;
+
+        bool useOrigin = _gizmo.UseFurnitureOrigin;
+        DrawChoice(FontAwesomeIcon.Cube, BoundsCenterLabel, false);
+        EditorContextMenu.DrawSeparator();
+        DrawChoice(FontAwesomeIcon.Crosshairs, FurnitureOriginLabel, true);
+
+        void DrawChoice(FontAwesomeIcon icon, string label, bool origin)
+        {
+            bool selected = origin == useOrigin;
+
+            if (EditorContextMenu.DrawOption(icon, label, selected, accent) && !selected)
+                _configurationService.TryUpdate(config => config.HousingMode.UseFurnitureOrigin = origin);
+        }
     }
 
     private void DrawHeaderGizmoModeButton(
@@ -1020,7 +1045,7 @@ internal sealed partial class EditorToolbar
                 drawTooltip is null && selected is null
                     ? $"{tooltip}\nSelect a placed item to use the gizmo"
                     : tooltip,
-                mode == GizmoTransformMode.Scale && ImGui.IsPopupOpen(ScaleOptionsPopupId),
+                mode == GizmoTransformMode.Scale && ScaleOptions.IsOpen,
                 () => ToggleGizmoMode(mode),
                 buttonAccentColor,
                 useNeutralHoverFill: true,

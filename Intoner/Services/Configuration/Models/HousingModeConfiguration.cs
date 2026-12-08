@@ -25,6 +25,7 @@ internal sealed class HousingModeConfiguration
     public required ObjectWorkspaceMode Mode { get; set; }
     public required ObjectHousingSize Size { get; set; }
     public required ObjectHousingArea Area { get; set; }
+    public bool UseFurnitureOrigin { get; set; } = true;
 
     public static HousingModeConfiguration CreateDefault()
         => new()
@@ -40,6 +41,7 @@ internal sealed class HousingModeConfiguration
             Mode = Mode,
             Size = Size,
             Area = Area,
+            UseFurnitureOrigin = UseFurnitureOrigin,
         };
 }
 

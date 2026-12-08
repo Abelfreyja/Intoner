@@ -2,7 +2,6 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
-using Intoner.Services.Input;
 using System.Numerics;
 using System.Runtime.InteropServices;
 
@@ -19,7 +18,6 @@ internal static class EditorContextMenu
     private const float RowGap = 8f;
     private const float IconColumnWidth = 18f;
     private const float SeparatorSpacing = 2f;
-    private const float ToggleHintSpacerHeight = 2f;
     private const float SubMenuOverlap = 1f;
     private const double SubMenuCloseDelaySeconds = 0.15;
     private const ImGuiWindowFlags PopupFlags = ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings;
@@ -51,6 +49,26 @@ internal static class EditorContextMenu
     private enum ChoiceMode { None, Single, Multiple }
 
     private readonly record struct RowInteraction(bool Activated, bool Hovered, Vector2 Min, Vector2 Max, bool CheckboxActivated = false);
+
+    internal readonly record struct OptionsMenu(string Id, FontAwesomeIcon Icon, string Title, float Width)
+    {
+        public bool IsOpen => ImGui.IsPopupOpen(Id);
+
+        public PopupScope Begin(Vector4 accent)
+        {
+            bool open = ImGui.IsItemClicked(ImGuiMouseButton.Right);
+
+            if (!open && !IsOpen)
+                return default;
+
+            var popup = BeginDropdownForLastItem(Id, open, EditorLayout.Scaled(Width), tooltipAccent: accent);
+
+            if (popup)
+                IntonerTooltipContent.Header(Icon, Title, accentOverride: accent);
+
+            return popup;
+        }
+    }
 
     /// <summary> begins a right click menu for the previously drawn item </summary>
     public static PopupScope BeginForLastItem(string id)
@@ -146,27 +164,8 @@ internal static class EditorContextMenu
         return closeOnActivation ? CloseOnActivation(interaction.Activated) : interaction.Activated;
     }
 
-    public static bool DrawToggleWithHint(
-        string id, FontAwesomeIcon icon, string label, ref bool value, Vector4 accent,
-        KeyboardGesture? overrideGesture, string enabledHint, string disabledHint,
-        bool enabled = true, string? tooltip = null)
-    {
-        bool changed = DrawItem(icon, label, selected: value, enabled: enabled, id: id, tooltip: tooltip,
-            constrainWidth: true, accent: accent, closeOnActivation: false);
-
-        if (changed)
-        {
-            value = !value;
-        }
-
-        if (IntonerTooltipKeyHint.HoldOverride(overrideGesture, value, enabledHint, disabledHint) is { } hint)
-        {
-            ImGuiHelpers.ScaledDummy(0f, ToggleHintSpacerHeight);
-            IntonerTooltipContent.KeyHint(hint, accent);
-        }
-
-        return changed;
-    }
+    public static bool DrawOption(FontAwesomeIcon icon, string label, bool selected, Vector4 accent, bool enabled = true, string? tooltip = null)
+        => DrawItem(icon, label, selected, enabled, tooltip: tooltip, constrainWidth: true, accent: accent, closeOnActivation: false);
 
     public static bool DrawChoice(string id, string label, bool? selected, Vector4 accent,
         string? count = null, float? height = null, bool closeOnActivation = true, ImTextureID? itemIcon = null)

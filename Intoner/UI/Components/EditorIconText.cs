@@ -64,7 +64,7 @@ internal static class EditorIconText
     {
         float textWidth = MathF.Max(ImGui.CalcTextSize(title).X, ImGui.CalcTextSize(subtitle).X);
         return icon is { } glyph
-            ? MeasureIconSize(glyph).X + ResolveIconSpacing(iconSpacing) + textWidth
+            ? EditorIcon.MeasureInline(glyph).X + ResolveIconSpacing(iconSpacing) + textWidth
             : textWidth;
     }
 
@@ -79,7 +79,7 @@ internal static class EditorIconText
 
         if (icon is { } glyph)
         {
-            iconSize = MeasureIconSize(glyph);
+            iconSize = EditorIcon.MeasureInline(glyph);
             availableWidth -= iconSize.X + ResolveIconSpacing(options.IconSpacing);
         }
 
@@ -110,12 +110,7 @@ internal static class EditorIconText
             : default;
         if (icon is { } glyph)
         {
-            using (ImRaii.PushFont(UiBuilder.IconFont))
-            using (ImRaii.PushColor(ImGuiCol.Text, accent))
-            {
-                ImGui.TextUnformatted(glyph.ToIconString());
-            }
-
+            EditorIcon.DrawInline(glyph, accent);
             ImGui.SameLine(0f, ResolveIconSpacing(options.IconSpacing));
         }
 
@@ -138,12 +133,6 @@ internal static class EditorIconText
         }
 
         options.DrawAfterSubtitle?.Invoke();
-    }
-
-    private static Vector2 MeasureIconSize(FontAwesomeIcon icon)
-    {
-        using var font = ImRaii.PushFont(UiBuilder.IconFont);
-        return ImGui.CalcTextSize(icon.ToIconString());
     }
 
     private static float ResolveIconSpacing(float? spacing)

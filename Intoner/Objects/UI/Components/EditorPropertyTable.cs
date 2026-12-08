@@ -6,8 +6,16 @@ using Intoner.Objects.Models;
 using Intoner.Scene;
 using Intoner.UI;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.UI.Components;
+
+[StructLayout(LayoutKind.Auto)]
+internal readonly record struct FloatDragSettings(float Min, float Max, float Speed)
+{
+    public float Clamp(float value) => Math.Clamp(value, Min, Max);
+    public Vector3 Clamp(Vector3 value) => Vector3.Clamp(value, new Vector3(Min), new Vector3(Max));
+}
 
 internal readonly record struct EditorPropertyLabel(string Text, IReadOnlyList<SceneItemSnapshot>? AppliesTo = null,
     int SelectedCount = 0, ObjectKind? Kind = null)
@@ -149,7 +157,7 @@ internal static class EditorPropertyTable
         if (dragSpeed > 0f)
         {
             ImGui.SetNextItemWidth(MathF.Max(1f, ImGui.GetContentRegionAvail().X));
-            return EditorFieldFrame.FinishInput(ImGui.DragFloat($"##{id}", ref value, dragSpeed, min, max, format));
+            return EditorFieldFrame.FinishInput(DrawDragFloatInput(id, ref value, new(min, max, dragSpeed), format));
         }
 
         return EditorFieldFrame.FinishInput(ImGui.SliderFloat($"##{id}", ref value, min, max, format));
@@ -164,7 +172,20 @@ internal static class EditorPropertyTable
         return EditorFieldFrame.FinishInput(changed, paired: true);
     }
 
-    internal static bool DrawDragFloat3Inputs(string id, ref Vector3 value, float speed, float min, float max, string format, IReadOnlyList<string> labels, Action<int>? onActivated = null)
+    internal static bool DrawDragFloatInput(string id, ref float value, FloatDragSettings drag, string format = "%.3f", float snapStep = 0f)
+    {
+        string label = $"##{id}";
+        bool wasTyping = snapStep > 0f && ImGuiP.TempInputIsActive(ImGui.GetID(label));
+        bool changed = ImGui.DragFloat(label, ref value, drag.Speed, drag.Min, drag.Max, format);
+
+        if (changed && snapStep > 0f && !wasTyping && !ImGuiP.TempInputIsActive(ImGuiP.GetItemID()))
+            value = drag.Clamp(SceneTransformSnapUtility.SnapValue(value, snapStep));
+
+        return changed;
+    }
+
+    internal static bool DrawDragFloat3Inputs(string id, ref Vector3 value, FloatDragSettings drag, IReadOnlyList<string> labels,
+        Action<int>? onActivated = null, float snapStep = 0f)
     {
         Vector3 next = value;
         bool changed = false;
@@ -173,7 +194,11 @@ internal static class EditorPropertyTable
             float component = next[axis];
             char suffix = char.ToLowerInvariant(labels[axis][0]);
             string inputId = $"{id}_{suffix}";
-            changed |= DrawFloatInput(inputId, ref component, speed, min, max, format, onActivated, axis);
+            changed |= DrawDragFloatInput(inputId, ref component, drag, snapStep: snapStep);
+
+            if (onActivated is not null && ImGui.IsItemActivated())
+                onActivated(axis);
+
             next[axis] = component;
         });
         value = next;
@@ -210,17 +235,6 @@ internal static class EditorPropertyTable
             ImGui.SetNextItemWidth(width);
             draw(axis);
         }
-    }
-
-    internal static bool DrawFloatInput(string id, ref float value, float speed, float min, float max, string format,
-        Action<int>? onActivated, int axis = -1)
-    {
-        bool changed = ImGui.DragFloat($"##{id}", ref value, speed, min, max, format);
-
-        if (onActivated is not null && ImGui.IsItemActivated())
-            onActivated(axis);
-
-        return changed;
     }
 
     public static bool EnumRow<T>(string id, EditorPropertyLabel title, ref T current, bool mixed = false) where T : struct, Enum

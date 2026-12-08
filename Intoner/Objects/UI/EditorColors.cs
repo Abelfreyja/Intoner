@@ -91,9 +91,4 @@ internal static class EditorColors
             GizmoAxis.Z => ThemeColors.Color(0.35f, 0.60f, 1.00f, 1f),
             _ => ThemeColors.Text,
         };
-
-    public static Vector4 BoundsSpaceAccent(BoundsOverlaySpace space)
-        => space == BoundsOverlaySpace.World
-            ? ThemeColors.AccentBlue
-            : ThemeColors.AccentOrange;
 }

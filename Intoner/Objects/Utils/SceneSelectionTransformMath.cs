@@ -1,3 +1,4 @@
+using Intoner.Objects.Models;
 using Intoner.Scene;
 using System.Numerics;
 
@@ -72,15 +73,20 @@ internal static class SceneSelectionTransformMath
     /// <summary> resolves the shared pivot for a selection from world bounds or average position </summary>
     /// <param name="selectedItems">the selected scene item snapshots</param>
     /// <param name="boundsLookup">the indexed manipulation bounds</param>
+    /// <param name="useFurnitureOrigin">use the placement origin for a single furnishing</param>
     /// <returns>the shared selection pivot position</returns>
     public static Vector3 ResolveSelectionPivotPosition(
         IReadOnlyList<SceneItemSnapshot> selectedItems,
-        SceneItemBoundsLookup boundsLookup)
+        SceneItemBoundsLookup boundsLookup,
+        bool useFurnitureOrigin = false)
     {
         if (selectedItems.Count == 0)
         {
             return Vector3.Zero;
         }
+
+        if (useFurnitureOrigin && selectedItems is [ObjectSnapshot { Kind: ObjectKind.Furniture } furniture])
+            return furniture.Transform.Position;
 
         if (SceneGroupUtility.ResolveSelectedGroup(selectedItems) is { } group)
         {

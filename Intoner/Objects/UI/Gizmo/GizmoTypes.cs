@@ -305,7 +305,8 @@ internal readonly record struct GizmoFrameRequest(
     long SceneRevision,
     Vector2 MousePosition,
     bool PointerAvailable,
-    bool AnchoredScaling = false);
+    bool AnchoredScaling = false,
+    bool UseFurnitureOrigin = false);
 
 [StructLayout(LayoutKind.Auto)]
 internal readonly record struct GizmoCachedFrame(GizmoFrameRequest Request, GizmoFrame Frame)

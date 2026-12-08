@@ -290,8 +290,11 @@ internal static class IntonerTooltipContent
         ImGui.TextUnformatted(label);
     }
 
-    public static void KeyHint(IntonerTooltipKeyHint hint, Vector4? accentOverride = null)
-        => KeyHint(hint.Prefix, hint.Keys, hint.Description, accentOverride);
+    public static void KeyHint(IntonerTooltipKeyHint? hint, Vector4? accentOverride = null, float topSpacing = 0f)
+    {
+        if (hint is { } value)
+            KeyHint(value.Prefix, value.Keys, value.Description, accentOverride, topSpacing);
+    }
 
     public static void KeyHint(
         string prefix,

@@ -71,6 +71,8 @@ internal sealed partial class Gizmo : IDisposable
     private SceneEditSession? _surfaceEdit;
 
     public GizmoSettings Settings { get; } = new();
+    internal bool HousingModeActive { get; private set; }
+    internal bool UseFurnitureOrigin { get; private set; }
 
     internal GizmoScaling Scaling { get; }
 
@@ -214,7 +216,7 @@ internal sealed partial class Gizmo : IDisposable
         _surfaceService = surfaceService;
         _configuration = configuration;
         Scaling = new GizmoScaling(Settings, shortcuts, sceneItemService, SupportsScale);
-        _appearance = configuration.Current.Rendering.GizmoAppearance;
+        OnGizmoConfigurationChanged();
         _configuration.ConfigurationChanged += OnGizmoConfigurationChanged;
     }
 
@@ -225,8 +227,14 @@ internal sealed partial class Gizmo : IDisposable
         ResetGizmoSurfaceDrag();
     }
 
+    [MemberNotNull(nameof(_appearance))]
     private void OnGizmoConfigurationChanged()
-        => _appearance = _configuration.Current.Rendering.GizmoAppearance;
+    {
+        IntonerConfiguration configuration = _configuration.Current;
+        _appearance = configuration.Rendering.GizmoAppearance;
+        HousingModeActive = configuration.HousingMode.Mode == ObjectWorkspaceMode.Housing;
+        UseFurnitureOrigin = HousingModeActive && configuration.HousingMode.UseFurnitureOrigin;
+    }
 
     public void NormalizeMode(IReadOnlyList<SceneItemSnapshot> selectedItems)
     {
@@ -354,7 +362,7 @@ internal sealed partial class Gizmo : IDisposable
             _host.GetSceneRevision(),
             mousePos,
             pointerAvailable,
-            Scaling.Anchored);
+            Scaling.Anchored, UseFurnitureOrigin);
 
     private bool TryPrepareGizmoContext(
         IReadOnlyList<SceneItemSnapshot> selectedItems,
@@ -416,7 +424,7 @@ internal sealed partial class Gizmo : IDisposable
         }
 
         SceneItemBoundsLookup boundsLookup = GetBoundsLookup(boundsSnapshots);
-        var pivotPosition = SceneSelectionTransformMath.ResolveSelectionPivotPosition(selectedItems, boundsLookup);
+        Vector3 pivotPosition = SceneSelectionTransformMath.ResolveSelectionPivotPosition(selectedItems, boundsLookup, UseFurnitureOrigin);
         var viewport = ImGui.GetMainViewport();
         if (!SceneViewportProjection.TryProjectWorldPointToViewport(
                 viewProjection,
