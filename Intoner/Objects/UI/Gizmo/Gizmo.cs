@@ -71,7 +71,6 @@ internal sealed partial class Gizmo : IDisposable
     private SceneEditSession? _surfaceEdit;
 
     public GizmoSettings Settings { get; } = new();
-    internal bool HousingModeActive { get; private set; }
     internal bool UseFurnitureOrigin { get; private set; }
 
     internal GizmoScaling Scaling { get; }
@@ -232,8 +231,7 @@ internal sealed partial class Gizmo : IDisposable
     {
         IntonerConfiguration configuration = _configuration.Current;
         _appearance = configuration.Rendering.GizmoAppearance;
-        HousingModeActive = configuration.HousingMode.Mode == ObjectWorkspaceMode.Housing;
-        UseFurnitureOrigin = HousingModeActive && configuration.HousingMode.UseFurnitureOrigin;
+        UseFurnitureOrigin = configuration.HousingMode.ActiveFurnitureOrigin;
     }
 
     public void NormalizeMode(IReadOnlyList<SceneItemSnapshot> selectedItems)

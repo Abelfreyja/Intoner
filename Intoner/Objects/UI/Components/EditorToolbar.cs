@@ -273,7 +273,7 @@ internal sealed partial class EditorToolbar
                 drawTooltip: _drawTransformSpaceTooltip,
                 mode: surface.Mode);
 
-            if (_gizmo.HousingModeActive && enabled)
+            if (enabled)
                 DrawFurniturePivotPopup(space.Accent);
         }
     }
@@ -993,8 +993,8 @@ internal sealed partial class EditorToolbar
         string pivotLabel = _gizmo.UseFurnitureOrigin ? FurnitureOriginLabel : BoundsCenterLabel;
         var space = TransformSpace;
         EditorToolbarTooltip.Draw(space.Icon, space.Label, space.Accent,
-            _gizmo.HousingModeActive ? [new("Left click", "Switch transform space"), new("Right click", "Choose furniture pivot")] : [],
-            _gizmo.HousingModeActive ? [new(FurniturePivot.Icon, FurniturePivot.Title, null, pivotLabel)] : [],
+            [new("Left click", "Switch transform space"), new("Right click", "Choose furniture pivot")],
+            [new(FurniturePivot.Icon, FurniturePivot.Title, null, pivotLabel)],
             gesture is { } binding ? [new IntonerTooltipKeyHint(binding, "to switch transform space")] : [],
             EditorShortcuts.ToggleTransformSpace.Description);
     }
@@ -1016,7 +1016,7 @@ internal sealed partial class EditorToolbar
             bool selected = origin == useOrigin;
 
             if (EditorContextMenu.DrawOption(icon, label, selected, accent) && !selected)
-                _configurationService.TryUpdate(config => config.HousingMode.UseFurnitureOrigin = origin);
+                _configurationService.TryUpdate(config => config.HousingMode.ActiveFurnitureOrigin = origin);
         }
     }
 
