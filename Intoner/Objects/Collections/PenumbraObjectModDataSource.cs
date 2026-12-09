@@ -252,8 +252,6 @@ internal sealed class PenumbraObjectModDataSource : IObjectModDataSource
             List<ObjectCollectionModSettings> orderedEntries = OrderEntriesForPriorityConflictResolution(
                 enabledEntries,
                 modRootInventory);
-            int usableModCount = 0;
-            int missingModCount = 0;
             int failedModCount = 0;
             foreach (ObjectCollectionModSettings entry in orderedEntries)
             {
@@ -263,8 +261,7 @@ internal sealed class PenumbraObjectModDataSource : IObjectModDataSource
                 {
                     if (modMissing)
                     {
-                        ++missingModCount;
-                        resolveWarnings.Add($"Penumbra mod '{entry.ModDirectory}' is missing");
+                        resolveWarnings.Add($"skipped missing Penumbra mod '{entry.ModDirectory}' in collection '{collection.Name}'");
                     }
                     else
                     {
@@ -297,7 +294,6 @@ internal sealed class PenumbraObjectModDataSource : IObjectModDataSource
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
-                ++usableModCount;
                 preparedMods.Add(preparedMod);
             }
 
@@ -322,29 +318,23 @@ internal sealed class PenumbraObjectModDataSource : IObjectModDataSource
                 }
             }
 
-            if (usableModCount == 0)
+            if (preparedMods.Count == 0)
             {
-                ObjectCollectionResolveState failureState = failedModCount == 0 && missingModCount > 0
-                    ? ObjectCollectionResolveState.ModMissing
-                    : ObjectCollectionResolveState.ResolveFailed;
-                string failureText = failedModCount == 0 && missingModCount > 0
-                    ? "all assigned Penumbra mods are missing"
-                    : "no assigned Penumbra mods could be resolved";
-                return CompleteResolve(
-                    cancellationToken,
-                    failureState,
-                    failureText,
-                    warnings: warnings);
+                return failedModCount == 0
+                    ? CompleteResolve(cancellationToken, ObjectCollectionResolveState.ModMissing,
+                        "all assigned Penumbra mods are missing", warnings: warnings)
+                    : CompleteResolve(cancellationToken, ObjectCollectionResolveState.ResolveFailed,
+                        "no assigned Penumbra mods could be resolved", warnings: warnings);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
             return CompleteResolve(
                 cancellationToken,
                 ObjectCollectionResolveState.Ready,
-                $"prepared object redirect data from {usableModCount} Penumbra mods",
+                $"prepared object redirect data from {preparedMods.Count} Penumbra mods",
                 warnings: warnings,
                 redirects: new ObjectModRedirectSnapshot(preparedMods, sourceChanges),
-                isComplete: missingModCount == 0 && failedModCount == 0);
+                isComplete: failedModCount == 0);
         }
         catch (OperationCanceledException)
         {
@@ -547,10 +537,12 @@ internal sealed class PenumbraObjectModDataSource : IObjectModDataSource
 
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (mod is not null)
+                if (mod is null)
                 {
-                    matches.Add((mod.Identifier, mod.ModPath, mod.Index));
+                    throw new InvalidOperationException($"Penumbra listed mod '{identifier}' but could not open it");
                 }
+
+                matches.Add((identifier, mod.ModPath, mod.Index));
             }
 
             return matches;
@@ -663,7 +655,7 @@ internal sealed class PenumbraObjectModDataSource : IObjectModDataSource
         return Task.FromResult(new ObjectModResolveResult
         {
             IsComplete = isComplete && !keepLastGoodSnapshot
-                && resolveState is ObjectCollectionResolveState.Ready or ObjectCollectionResolveState.Inactive,
+                && resolveState is ObjectCollectionResolveState.Ready or ObjectCollectionResolveState.Inactive or ObjectCollectionResolveState.ModMissing,
             ResolveState = resolveState,
             StatusText = statusText,
             KeepLastGoodSnapshot = keepLastGoodSnapshot,

@@ -316,7 +316,7 @@ internal sealed class TemporarySourceBuilder : ITemporarySourceBuilder
         List<TemporarySourceBuildDiagnostic> diagnostics)
     {
         bool failed = !result.IsComplete || result.KeepLastGoodSnapshot
-            || result.ResolveState is not (ObjectCollectionResolveState.Ready or ObjectCollectionResolveState.Inactive);
+            || result.ResolveState is not (ObjectCollectionResolveState.Ready or ObjectCollectionResolveState.Inactive or ObjectCollectionResolveState.ModMissing);
         foreach (string warning in result.Warnings)
         {
             diagnostics.Add(CreateDiagnostic(
