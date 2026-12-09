@@ -4,10 +4,8 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
-using Intoner.Objects.Utils;
 using Intoner.Scene;
 using Microsoft.Extensions.Logging;
-using System.Numerics;
 using DrawObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.DrawObject;
 using RenderLight = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Light;
 using RenderLightFalloffType = FFXIVClientStructs.FFXIV.Client.Graphics.Render.LightFalloffType;
@@ -79,46 +77,8 @@ internal sealed unsafe class LightObjectRuntime : DrawObjectRuntime
 
     public override void AppendSelectionDraws(SceneSelectionCollector collector)
     {
-        if (_light == null || !Snapshot.Visible)
-        {
-            return;
-        }
-
-        var lightModel = (LightModel)Snapshot.Model;
-        switch (lightModel.LightType)
-        {
-            case LightType.AreaLight:
-                collector.AddPrimitive(
-                    Snapshot,
-                    SceneSelectionPrimitiveKind.Sphere,
-                    CreateScaledWorldTransform(Snapshot.Transform, new Vector3(MathF.Max(0.25f, lightModel.Shape.Range))));
-                break;
-            case LightType.SpotLight:
-                {
-                    var range = MathF.Max(0.25f, lightModel.Shape.Range);
-                    var radius = MathF.Max(0.1f, MathF.Tan(MathF.Max(1f, lightModel.Shape.LightAngle) * (MathF.PI / 360f)) * range);
-                    collector.AddPrimitive(
-                        Snapshot,
-                        SceneSelectionPrimitiveKind.Cone,
-                        CreateScaledWorldTransform(Snapshot.Transform, new Vector3(radius, radius, range)));
-                    break;
-                }
-            case LightType.FlatLight:
-                collector.AddPrimitive(
-                    Snapshot,
-                    SceneSelectionPrimitiveKind.Box,
-                    ObjectShapeMath.CreateForwardSkewedBoxTransform(
-                        Snapshot.Transform,
-                        lightModel.Shape.Range,
-                        lightModel.Shape.AngleDegrees));
-                break;
-            default:
-                collector.AddPrimitive(
-                    Snapshot,
-                    SceneSelectionPrimitiveKind.Sphere,
-                    CreateScaledWorldTransform(Snapshot.Transform, new Vector3(2f)));
-                break;
-        }
+        if (_light != null && Snapshot.Visible)
+            LightGeometry.AppendDraw(Snapshot, collector);
     }
 
     protected override ObjectRuntimeUpdateResult ValidateSnapshotUpdate(ObjectSnapshot snapshot)
@@ -280,10 +240,4 @@ internal sealed unsafe class LightObjectRuntime : DrawObjectRuntime
 
         return flags;
     }
-
-    private static Matrix4x4 CreateScaledWorldTransform(SceneTransform transform, Vector3 localScale)
-        => SceneTransformMath.CreateWorldTransform(
-            transform.Position,
-            SceneTransformMath.CreateRotationQuaternion(transform.RotationDegrees),
-            Vector3.Multiply(transform.Scale, localScale));
 }

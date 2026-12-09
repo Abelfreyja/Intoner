@@ -1,61 +1,32 @@
 using Intoner.Scene;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
 
 namespace Intoner.Objects.Models;
 
 internal sealed record ObjectBoundsSnapshot : SceneItemBoundsSnapshot
 {
-    public ObjectBoundsSnapshot(
-        Guid id,
-        string name,
-        ObjectKind kind,
-        Vector3 min,
-        Vector3 max,
-        OrientedBounds? localBounds,
-        ObjectPlacementClearance? placementClearance,
-        ObjectPlacementSurfaceSupport placementSurfaceSupport,
-        IReadOnlyList<ObjectOverlayShapeSnapshot>? overlayShapes)
-        : base(
-            id,
-            ResolveCategory(kind),
-            min,
-            max,
-            localBounds is { } bounds
-                ? new SceneOrientedBounds(bounds.Transform, bounds.HalfExtents)
-                : null,
-            kind is ObjectKind.BgObject or ObjectKind.Furniture)
+    public ObjectBoundsSnapshot(ObjectSnapshot item, Vector3 min, Vector3 max, SceneOrientedBounds? localBounds,
+        ObjectPlacementClearance? clearance, ObjectPlacementSurfaceSupport surfaceSupport)
+        : base(item.Id, ResolveCategory(item.Kind), min, max, localBounds, item.Kind is ObjectKind.BgObject or ObjectKind.Furniture)
     {
-        Name = name;
-        Kind = kind;
-        PlacementClearance = placementClearance;
-        PlacementSurfaceSupport = placementSurfaceSupport;
-        OverlayShapes = overlayShapes;
+        Name = item.Name;
+        Kind = item.Kind;
+        PlacementClearance = clearance;
+        PlacementSurfaceSupport = surfaceSupport;
     }
 
     public string Name { get; }
     public ObjectKind Kind { get; }
     public ObjectPlacementClearance? PlacementClearance { get; }
     public ObjectPlacementSurfaceSupport PlacementSurfaceSupport { get; }
-    public IReadOnlyList<ObjectOverlayShapeSnapshot>? OverlayShapes { get; init; }
 
-    public bool HasSameContent(ObjectBoundsSnapshot other)
-        => HasSameContent(other.Id, other.Name, other.Kind, other.Min, other.Max, other.OrientedBounds,
-            other.PlacementClearance, other.PlacementSurfaceSupport, other.OverlayShapes);
-
-    public bool HasSameContent(Guid id, string name, ObjectKind kind, Vector3 min, Vector3 max,
-        SceneOrientedBounds? orientedBounds, ObjectPlacementClearance? placementClearance,
-        ObjectPlacementSurfaceSupport placementSurfaceSupport, IReadOnlyList<ObjectOverlayShapeSnapshot>? overlayShapes)
-        => Id == id
-           && string.Equals(Name, name, StringComparison.Ordinal)
-           && Kind == kind
-           && Min == min
-           && Max == max
-           && OrientedBounds == orientedBounds
-           && PlacementClearance == placementClearance
-           && PlacementSurfaceSupport == placementSurfaceSupport
-           && OverlayShapesEqual(OverlayShapes, overlayShapes);
+    public static ObjectBoundsSnapshot ReuseOrCreate(ObjectBoundsSnapshot? previous, ObjectSnapshot item, Vector3 min, Vector3 max,
+        SceneOrientedBounds? localBounds, ObjectPlacementClearance? clearance, ObjectPlacementSurfaceSupport surfaceSupport)
+        => previous is not null && previous.Id == item.Id && string.Equals(previous.Name, item.Name, StringComparison.Ordinal) && previous.Kind == item.Kind
+            && previous.Min == min && previous.Max == max && previous.OrientedBounds == localBounds
+            && previous.PlacementClearance == clearance && previous.PlacementSurfaceSupport == surfaceSupport
+                ? previous : new(item, min, max, localBounds, clearance, surfaceSupport);
 
     private static SceneBoundsCategory ResolveCategory(ObjectKind kind)
         => kind switch
@@ -66,31 +37,6 @@ internal sealed record ObjectBoundsSnapshot : SceneItemBoundsSnapshot
             ObjectKind.Light => SceneBoundsCategory.Light,
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
         };
-
-    private static bool OverlayShapesEqual(
-        IReadOnlyList<ObjectOverlayShapeSnapshot>? left,
-        IReadOnlyList<ObjectOverlayShapeSnapshot>? right)
-    {
-        if (ReferenceEquals(left, right))
-        {
-            return true;
-        }
-
-        if (left is null || right is null || left.Count != right.Count)
-        {
-            return false;
-        }
-
-        for (int index = 0; index < left.Count; ++index)
-        {
-            if (left[index] != right[index])
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
 }
 
 [StructLayout(LayoutKind.Auto)]
@@ -127,20 +73,6 @@ internal enum ObjectPlacementSurfaceSupport
     Tabletop = 1 << 0,
     Wall = 1 << 1,
 }
-
-internal enum ObjectOverlayShapeKind
-{
-    Sphere,
-    Cone,
-    Box,
-}
-
-internal sealed record ObjectOverlayShapeSnapshot(
-    ObjectOverlayShapeKind Kind,
-    Matrix4x4 Transform,
-    float Extent,
-    float AngleDegrees,
-    float OpacityScale = 1f);
 
 internal enum ObjectSceneSourceKind
 {
@@ -184,9 +116,6 @@ internal readonly record struct ObjectSceneSource(
 
     public bool IsRuntimeOnly
         => Lifetime == ObjectSceneLifetimeKind.RuntimeOnly;
-
-    public bool UsesUserHousingPolicy
-        => IsLocalPersistent;
 }
 
 internal enum ObjectRuntimeStateKind

@@ -89,13 +89,8 @@ internal sealed class EditorSceneSelection
 
         if (clickedItems.Count > 0)
         {
-            SceneItemSnapshot item = clickedItems[0];
-            if (!item.Locked)
-            {
-                _interaction.SelectionChanged(_interaction.Selection.TrySelect(
-                    _interaction.Selection.ResolveWorldSelectionId(item.Id), pointer.ToggleSelection));
-            }
-
+            _interaction.SelectionChanged(_interaction.Selection.TrySelect(
+                _interaction.Selection.ResolveWorldSelectionId(clickedItems[0].Id), pointer.ToggleSelection));
             return;
         }
 
@@ -135,10 +130,7 @@ internal sealed class EditorSceneSelection
         List<Guid> ids = new(hits.Count);
         foreach (SceneItemSnapshot hit in hits)
         {
-            if (!hit.Locked)
-            {
-                ids.Add(_interaction.Selection.ResolveWorldSelectionId(hit.Id));
-            }
+            ids.Add(_interaction.Selection.ResolveWorldSelectionId(hit.Id));
         }
 
         _interaction.SelectionChanged(toggleSelection

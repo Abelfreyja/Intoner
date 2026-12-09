@@ -264,26 +264,11 @@ internal sealed class ObjectManager : IObjectManager
 
             bool wasEnabled = _layoutManager.IsLayoutEnabled(layoutId);
 
-            if (enabled)
+            if (enabled && !_objectIdentityService.TryValidateSavedLayoutSet(_layoutManager.GetLayouts(), out Guid conflictingId))
             {
-                List<ObjectSnapshot> workspaceSnapshots = _persistenceState.GetPersistedSnapshots().ToList();
-
-                if (!wasEnabled)
-                {
-                    workspaceSnapshots.AddRange(layout.Objects);
-                }
-
-                if (!_housingModePolicy.TryValidateLayout(workspaceSnapshots, out string validationMessage))
-                {
-                    return PersistentMutationResult.Failed(PersistentMutationStatus.InvalidRequest, validationMessage);
-                }
-
-                if (!_objectIdentityService.TryValidateSavedLayoutSet(_layoutManager.GetLayouts(), out Guid conflictingId))
-                {
-                    return PersistentMutationResult.Failed(
-                        PersistentMutationStatus.Conflict,
-                        $"layout contains object id {conflictingId:D} already owned by another active scene source");
-                }
+                return PersistentMutationResult.Failed(
+                    PersistentMutationStatus.Conflict,
+                    $"layout contains object id {conflictingId:D} already owned by another active scene source");
             }
 
             if (wasEnabled == enabled)

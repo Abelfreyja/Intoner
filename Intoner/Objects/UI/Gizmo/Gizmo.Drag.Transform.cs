@@ -55,7 +55,6 @@ internal sealed partial class Gizmo
 
         if (surfaceDrag)
         {
-            HandleGizmoSurfaceDragKeyboardShortcuts(context);
             UpdateGizmoSurfaceDrag(context);
             ImGui.SetNextFrameWantCaptureKeyboard(true);
         }

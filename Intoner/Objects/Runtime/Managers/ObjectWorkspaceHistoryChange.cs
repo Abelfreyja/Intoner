@@ -7,7 +7,7 @@ using System.Runtime.InteropServices;
 namespace Intoner.Objects.Runtime;
 
 [StructLayout(LayoutKind.Auto)]
-internal readonly record struct ObjectWorkspaceHistoryVersion(long Content, long Identities, ObjectHousingModeState Housing);
+internal readonly record struct ObjectWorkspaceHistoryVersion(long Content, long Identities);
 
 /// <summary> captures stored owner state and workspace selection for layout history </summary>
 internal sealed record ObjectWorkspaceHistoryState(

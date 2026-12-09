@@ -364,7 +364,7 @@ internal sealed class ObjectSceneState : IObjectSceneState
 
         for (int index = 0; index < current.Count; ++index)
         {
-            if (!ReferenceEquals(current[index], next[index]) && !current[index].HasSameContent(next[index]))
+            if (current[index] != next[index])
             {
                 return false;
             }
@@ -510,26 +510,12 @@ internal sealed class ObjectSceneState : IObjectSceneState
 
 internal sealed class ObjectSceneEntry
 {
-    private ObjectSnapshot? _overlaySource;
-    private IReadOnlyList<ObjectOverlayShapeSnapshot>? _overlayShapes;
-
     public required IObjectRuntime Runtime { get; init; }
     public required ObjectSceneSource Source { get; init; }
     public SceneResourceCollectionState ResourceCollection { get; init; }
 
     public ObjectSnapshot Snapshot
         => Runtime.Snapshot;
-
-    public IReadOnlyList<ObjectOverlayShapeSnapshot>? GetOverlayShapes(ObjectSnapshot snapshot)
-    {
-        if (!ReferenceEquals(_overlaySource, snapshot))
-        {
-            _overlayShapes = ObjectScene.CreateOverlayShapes(snapshot);
-            _overlaySource = snapshot;
-        }
-
-        return _overlayShapes;
-    }
 }
 
 internal enum SceneResourceCollectionStatus

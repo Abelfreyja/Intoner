@@ -17,7 +17,7 @@ internal interface ISceneSelectionService
     /// <param name="viewportSize"> the viewport size in pixels </param>
     /// <param name="start"> one rectangle corner, equal corners query one pixel </param>
     /// <param name="end"> the opposite corner, both corners are included and clipped to the viewport </param>
-    /// <param name="snapshots"> distinct hits in scene item order, including locked items that can occlude other items </param>
+    /// <param name="snapshots"> distinct hits in scene item order, excluding locked items and members of locked groups </param>
     /// <returns> true for a completed query, including an empty result; false leaves selection unchanged </returns>
     bool TrySelectActiveItems(Vector2 viewportPos, Vector2 viewportSize, Vector2 start, Vector2 end,
         out IReadOnlyList<SceneItemSnapshot> snapshots);
@@ -94,7 +94,7 @@ internal sealed class SceneSelectionService : ISceneSelectionService, IDisposabl
 
         if (_disposed
             || !SceneSelectionQuery.TryCreate(viewportPos, viewportSize, start, end, out var query)
-            || !TryCollectSelectionContext(out var context))
+            || FrameworkThreadUtility.Run(_framework, CollectSelectionContext) is not { } context)
         {
             return false;
         }
@@ -133,47 +133,18 @@ internal sealed class SceneSelectionService : ISceneSelectionService, IDisposabl
         }
     }
 
-    private bool TryCollectSelectionContext(out SelectionContext context)
-    {
-        context = FrameworkThreadUtility.Run(_framework, CollectSelectionContextUnsafe);
-        return context.IsValid;
-    }
-
-    private SelectionContext CollectSelectionContextUnsafe()
+    private SelectionContext? CollectSelectionContext()
     {
         if (!SceneViewportProjection.TryGetActiveCameraProjection(out var viewProjection, out var viewMatrix, out var nearPlane))
         {
-            return SelectionContext.Invalid;
+            return null;
         }
 
         var reverseDepth = SceneViewportProjection.TryResolveReverseDepth(viewProjection, viewMatrix, nearPlane, out var resolvedReverseDepth)
             && resolvedReverseDepth;
 
-        var collector = new SceneSelectionCollector();
-        var selectableIds = _sceneItemService.GetPlacedItems()
-            .Select(static snapshot => snapshot.Id)
-            .ToHashSet();
-        AppendSelectableDraws(
-            _sceneItemService.GetRuntimeItems(),
-            selectableIds,
-            collector);
-
+        var collector = SceneSelectionCollector.Capture(_sceneItemService, SceneGeometryPurpose.Selection);
         return new SelectionContext(viewProjection, reverseDepth, collector);
-    }
-
-    internal static void AppendSelectableDraws(
-        IReadOnlyList<ISceneItemRuntime> runtimes,
-        IReadOnlySet<Guid> selectableIds,
-        SceneSelectionCollector collector)
-    {
-        foreach (ISceneItemRuntime item in runtimes)
-        {
-            if (selectableIds.Contains(item.Snapshot.Id)
-                && item is ISceneSelectableRuntime selectable)
-            {
-                selectable.AppendSelectionDraws(collector);
-            }
-        }
     }
 
     private bool TryExecuteSelectionQuery(SelectionContext context, SceneSelectionQuery query,
@@ -193,10 +164,10 @@ internal sealed class SceneSelectionService : ISceneSelectionService, IDisposabl
             List<SceneItemSnapshot> hits = new(selectionIds.Count);
             foreach (uint selectionId in selectionIds.Order())
             {
-                if (context.Collector.TryGetSnapshot(selectionId, out SceneItemSnapshot snapshot))
+                if (context.Collector.GetHit(selectionId) is { } hit)
                 {
-                    hits.Add(snapshot);
-                    renderer.TouchSelectionPaths(context.Collector, selectionId);
+                    hits.Add(hit.Snapshot);
+                    renderer.TouchSelectionPaths(hit);
                 }
             }
 
@@ -261,12 +232,6 @@ internal sealed class SceneSelectionService : ISceneSelectionService, IDisposabl
     private readonly record struct SelectionContext(
         Matrix4x4 ViewProjection,
         bool UseReverseDepth,
-        SceneSelectionCollector Collector)
-    {
-        public static SelectionContext Invalid { get; } = new(default, false, new SceneSelectionCollector());
-
-        public bool IsValid
-            => ViewProjection != default;
-    }
+        SceneSelectionCollector Collector);
 }
 

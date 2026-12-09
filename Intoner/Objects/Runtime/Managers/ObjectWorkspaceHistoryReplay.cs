@@ -28,21 +28,18 @@ internal sealed class ObjectWorkspaceHistoryReplay : IObjectWorkspaceHistoryRepl
     private readonly IObjectPersistenceState _persistenceState;
     private readonly IObjectFolderService _objectFolderService;
     private readonly IObjectIdentityService _objectIdentityService;
-    private readonly IObjectHousingModePolicy _housingModePolicy;
     private readonly IObjectRevisionTracker _revisionTracker;
     private readonly IObjectSceneState _sceneState;
 
     public ObjectWorkspaceHistoryReplay(ObjectStateLock stateLock, IObjectLayoutManager layoutManager,
         IObjectPersistenceState persistenceState, IObjectFolderService objectFolderService,
-        IObjectIdentityService objectIdentityService, IObjectHousingModePolicy housingModePolicy,
-        IObjectRevisionTracker revisionTracker, IObjectSceneState sceneState)
+        IObjectIdentityService objectIdentityService, IObjectRevisionTracker revisionTracker, IObjectSceneState sceneState)
     {
         _stateLock = stateLock.Value;
         _layoutManager = layoutManager;
         _persistenceState = persistenceState;
         _objectFolderService = objectFolderService;
         _objectIdentityService = objectIdentityService;
-        _housingModePolicy = housingModePolicy;
         _revisionTracker = revisionTracker;
         _sceneState = sceneState;
     }
@@ -50,7 +47,7 @@ internal sealed class ObjectWorkspaceHistoryReplay : IObjectWorkspaceHistoryRepl
     {
         lock (_stateLock)
         {
-            return new ObjectWorkspaceHistoryVersion(unchecked(_revisionTracker.GetPersistentSceneRevision() + _revisionTracker.GetSavedLayoutsRevision()), _objectIdentityService.Revision, _housingModePolicy.GetState());
+            return new ObjectWorkspaceHistoryVersion(unchecked(_revisionTracker.GetPersistentSceneRevision() + _revisionTracker.GetSavedLayoutsRevision()), _objectIdentityService.Revision);
         }
     }
 
@@ -184,12 +181,6 @@ internal sealed class ObjectWorkspaceHistoryReplay : IObjectWorkspaceHistoryRepl
                 current.Layouts.Select(static layout => layout.Id).ToHashSet(), out _, allGroups))
         {
             return SceneHistoryResult.Conflict("An object identity is now owned by another source.");
-        }
-
-        if (change.SelectionChanged && !_housingModePolicy.TryValidateLayout(
-                [.. standaloneObjects, .. enabledLayoutIds.SelectMany(id => layouts[id].Objects)], out string reason))
-        {
-            return SceneHistoryResult.Conflict(reason);
         }
 
         prepared = new PreparedHistoryChange(nextLayouts, enabledLayoutIds, creationLayoutId, standaloneObjects, standaloneGroups, folders);

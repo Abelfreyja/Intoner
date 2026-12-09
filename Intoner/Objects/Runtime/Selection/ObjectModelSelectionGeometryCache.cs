@@ -43,11 +43,8 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
         _disposeToken = _disposeCancellation.Token;
     }
 
-    public bool TryGetGeometry(string modelPath, out SceneSelectionGeometry geometry)
-        => TryGetGeometryCore(modelPath, false, out geometry);
-
-    public bool TryGetRaycastGeometry(string modelPath, out SceneSelectionGeometry geometry)
-        => TryGetGeometryCore(modelPath, true, out geometry);
+    public Task<SceneSelectionGeometry?> GetRaycastGeometryAsync(string modelPath)
+        => FindGeometry(modelPath, true)?.Geometry ?? Task.FromResult<SceneSelectionGeometry?>(null);
 
     public SceneGeometryAvailability RequestRaycastGeometry(string modelPath, out SceneSelectionGeometry geometry)
     {
@@ -94,19 +91,19 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
             : SceneGeometryAvailability.Unavailable;
     }
 
-    private bool TryGetGeometryCore(string modelPath, bool requestAcceleration, out SceneSelectionGeometry geometry)
+    private CacheEntry? FindGeometry(string modelPath, bool requestAcceleration)
+    {
+        if (!ObjectResourcePathUtility.TryNormalizeTrackedPath(modelPath, out string path))
+            return null;
+
+        lock (_cacheLock)
+            return GetEntry(path, requestAcceleration);
+    }
+
+    public bool TryGetGeometry(string modelPath, out SceneSelectionGeometry geometry)
     {
         geometry = null!;
-        if (!ObjectResourcePathUtility.TryNormalizeTrackedPath(modelPath, out string normalizedPath))
-        {
-            return false;
-        }
-
-        CacheEntry? entry;
-        lock (_cacheLock)
-        {
-            entry = GetEntry(normalizedPath, requestAcceleration);
-        }
+        CacheEntry? entry = FindGeometry(modelPath, false);
 
         if (entry is null)
         {

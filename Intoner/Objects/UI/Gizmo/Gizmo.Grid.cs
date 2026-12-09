@@ -167,8 +167,8 @@ internal sealed partial class Gizmo
     private Vector3? ResolvePreferredTranslationSnapGridPlaneNormal(in GizmoContext context)
     {
         if (!SurfaceDragState.Matches(context.PrimarySnapshot.Id)
-            || !TryResolveCurrentPlacementHit(context, out var hit)
-            || !NumericsUtility.TryNormalize(hit.Normal, out var surfaceNormal))
+            || !TryQuerySurfaceHit(context, out var hit) || hit is not { } surface
+            || !NumericsUtility.TryNormalize(surface.Normal, out var surfaceNormal))
         {
             return null;
         }

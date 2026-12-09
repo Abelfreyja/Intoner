@@ -66,7 +66,7 @@ internal readonly record struct SceneBoundsInteractionSettings(
         => (BoundsFilter & category) == category;
 
     public bool ShouldDraw(SceneBoundsCategory category, bool selected)
-        => Includes(category) && (!ShowSelectedOnly || selected);
+        => (BoundsFilter & category) != SceneBoundsCategory.None && (!ShowSelectedOnly || selected);
 }
 
 internal enum SceneSurfaceTargetShape

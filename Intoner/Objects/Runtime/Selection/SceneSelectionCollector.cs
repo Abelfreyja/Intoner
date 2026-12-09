@@ -1,3 +1,4 @@
+using Intoner.Objects.Models;
 using System.Numerics;
 using System.Runtime.InteropServices;
 
@@ -24,20 +25,30 @@ internal readonly record struct SceneSelectionPrimitiveDraw(
     SceneSelectionPrimitiveKind PrimitiveKind,
     Matrix4x4 WorldTransform);
 
-internal sealed class SceneSelectionCollector
+internal enum SceneGeometryPurpose
 {
-    private sealed class SelectionEntry
+    Selection,
+    SurfacePlacement,
+}
+
+internal sealed class SceneSelectionCollector(SceneGeometryPurpose purpose = SceneGeometryPurpose.Selection)
+{
+    public SceneGeometryPurpose Purpose { get; } = purpose;
+
+    internal sealed class Hit(uint id, SceneItemSnapshot snapshot)
     {
-        public required uint SelectionId { get; init; }
-        public required SceneItemSnapshot Snapshot { get; init; }
-        public HashSet<string>? ModelPaths { get; set; }
+        public uint Id { get; } = id;
+        public SceneItemSnapshot Snapshot { get; } = snapshot;
+        public HashSet<string>? ModelPaths { get; private set; }
+
+        public void AddModelPath(string path)
+            => (ModelPaths ??= new(StringComparer.OrdinalIgnoreCase)).Add(path);
     }
 
-    private readonly Dictionary<Guid, SelectionEntry> _entriesByItemId = [];
-    private readonly Dictionary<uint, SelectionEntry> _entriesBySelectionId = [];
+    private readonly Dictionary<Guid, Hit> _hitsByItem = [];
+    private readonly List<Hit> _hits = [];
     private readonly List<SceneSelectionModelDraw> _modelDraws = [];
     private readonly List<SceneSelectionPrimitiveDraw> _primitiveDraws = [];
-    private uint _nextSelectionId = 1;
 
     public IReadOnlyList<SceneSelectionModelDraw> ModelDraws
         => _modelDraws;
@@ -47,6 +58,31 @@ internal sealed class SceneSelectionCollector
 
     public bool HasDraws
         => _modelDraws.Count > 0 || _primitiveDraws.Count > 0;
+
+    public static SceneSelectionCollector Capture(ISceneItemService scene, SceneGeometryPurpose purpose, IReadOnlySet<Guid>? excluded = null)
+    {
+        var collector = new SceneSelectionCollector(purpose);
+        var placed = scene.GetPlacedItemsById();
+        foreach (ISceneItemRuntime runtime in scene.GetRuntimeItems())
+        {
+            if (runtime is not ISceneSelectableRuntime selectable)
+                continue;
+
+            SceneItemSnapshot current = runtime.Snapshot;
+            if (excluded?.Contains(current.Id) == true || !placed.TryGetValue(current.Id, out var saved))
+                continue;
+            if (purpose == SceneGeometryPurpose.Selection
+                && (!CanPick(saved) || !ReferenceEquals(saved, current) && !CanPick(current)))
+                continue;
+
+            selectable.AppendSelectionDraws(collector);
+        }
+        return collector;
+
+        bool CanPick(SceneItemSnapshot item)
+            => !item.Locked && (item is not ObjectSnapshot { GroupId: Guid groupId }
+                || placed.TryGetValue(groupId, out var group) && !group.Locked);
+    }
 
     public void AddModel(SceneItemSnapshot snapshot, string modelPath, SceneTransform transform)
         => AddModel(snapshot, modelPath, SceneTransformMath.CreateWorldTransform(transform));
@@ -58,69 +94,32 @@ internal sealed class SceneSelectionCollector
             return;
         }
 
-        var selectionEntry = GetOrCreateSelectionEntry(snapshot);
-        _modelDraws.Add(new SceneSelectionModelDraw(
-            selectionEntry.SelectionId,
-            snapshot.Id,
-            modelPath,
-            worldTransform));
-        RegisterModelPath(selectionEntry, modelPath);
+        _modelDraws.Add(new(GetSelectionId(snapshot, modelPath), snapshot.Id, modelPath, worldTransform));
     }
 
     public void AddPrimitive(SceneItemSnapshot snapshot, SceneSelectionPrimitiveKind primitiveKind, Matrix4x4 worldTransform)
         => _primitiveDraws.Add(new SceneSelectionPrimitiveDraw(
-            GetOrCreateSelectionEntry(snapshot).SelectionId,
+            GetSelectionId(snapshot),
             snapshot.Id,
             primitiveKind,
             worldTransform));
 
-    public bool TryGetSnapshot(uint selectionId, out SceneItemSnapshot snapshot)
+    public Hit? GetHit(uint id)
+        => id > 0 && id <= _hits.Count ? _hits[(int)id - 1] : null;
+
+    private uint GetSelectionId(SceneItemSnapshot snapshot, string? modelPath = null)
     {
-        if (_entriesBySelectionId.TryGetValue(selectionId, out var selectionEntry))
+        if (Purpose == SceneGeometryPurpose.SurfacePlacement)
+            return 0;
+
+        if (!_hitsByItem.TryGetValue(snapshot.Id, out var hit))
         {
-            snapshot = selectionEntry.Snapshot;
-            return true;
+            hit = new Hit((uint)_hits.Count + 1, snapshot);
+            _hits.Add(hit);
+            _hitsByItem.Add(snapshot.Id, hit);
         }
-
-        snapshot = default!;
-        return false;
-    }
-
-    public void TouchModelPaths(uint selectionId, Action<string> touch)
-    {
-        if (!_entriesBySelectionId.TryGetValue(selectionId, out var selectionEntry)
-            || selectionEntry.ModelPaths is null)
-        {
-            return;
-        }
-
-        foreach (var modelPath in selectionEntry.ModelPaths)
-        {
-            touch(modelPath);
-        }
-    }
-
-    private SelectionEntry GetOrCreateSelectionEntry(SceneItemSnapshot snapshot)
-    {
-        if (_entriesByItemId.TryGetValue(snapshot.Id, out var selectionEntry))
-        {
-            return selectionEntry;
-        }
-
-        selectionEntry = new SelectionEntry
-        {
-            SelectionId = _nextSelectionId++,
-            Snapshot = snapshot,
-        };
-
-        _entriesByItemId[snapshot.Id] = selectionEntry;
-        _entriesBySelectionId[selectionEntry.SelectionId] = selectionEntry;
-        return selectionEntry;
-    }
-
-    private static void RegisterModelPath(SelectionEntry selectionEntry, string modelPath)
-    {
-        selectionEntry.ModelPaths ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        selectionEntry.ModelPaths.Add(modelPath);
+        if (modelPath is not null)
+            hit.AddModelPath(modelPath);
+        return hit.Id;
     }
 }

@@ -317,9 +317,8 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
         IReadOnlyList<ObjectBoundsSnapshot> previousBounds = _sceneState.GetBoundsSnapshots();
         for (int index = 0; index < entries.Count; ++index)
         {
-            ObjectSceneEntry entry = entries[index];
             ObjectBoundsSnapshot? previous = _boundsBuffer.Count < previousBounds.Count ? previousBounds[_boundsBuffer.Count] : null;
-            if (!TryCreateBoundsSnapshot(entry, previous, out ObjectBoundsSnapshot boundsSnapshot))
+            if (!TryCreateBoundsSnapshot(entries[index].Runtime, previous, out ObjectBoundsSnapshot boundsSnapshot))
             {
                 continue;
             }
@@ -506,15 +505,13 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
             string.IsNullOrEmpty(failureCode) ? ObjectRuntimeStateKind.Active : ObjectRuntimeStateKind.LoadFailed,
             failureCode);
 
-    private static bool TryCreateBoundsSnapshot(ObjectSceneEntry entry, ObjectBoundsSnapshot? previous, out ObjectBoundsSnapshot boundsSnapshot)
+    private static bool TryCreateBoundsSnapshot(IObjectRuntime runtime, ObjectBoundsSnapshot? previous, out ObjectBoundsSnapshot boundsSnapshot)
     {
-        IObjectRuntime runtime = entry.Runtime;
         var snapshot = runtime.Snapshot;
         (bool hasWorldBounds, bool hasLocalBounds) = runtime.GetBounds(out AxisAlignedBounds worldBounds, out OrientedBounds localBounds);
         var hasPlacementClearance = runtime.TryGetPlacementClearance(out ObjectPlacementClearance placementClearance);
-        var overlayShapes = entry.GetOverlayShapes(snapshot);
 
-        if (!hasWorldBounds && !hasLocalBounds && !hasPlacementClearance && overlayShapes is null)
+        if (!hasWorldBounds && !hasLocalBounds && !hasPlacementClearance && snapshot.Kind != ObjectKind.Light)
         {
             boundsSnapshot = default!;
             return false;
@@ -534,25 +531,9 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
             max = axisBounds.Max;
         }
 
-        ObjectPlacementSurfaceSupport surfaceSupport = runtime.PlacementSurfaceSupport;
-        if (previous is not null && previous.HasSameContent(snapshot.Id, snapshot.Name, snapshot.Kind, min, max,
-                hasLocalBounds ? new SceneOrientedBounds(localBounds.Transform, localBounds.HalfExtents) : null,
-                hasPlacementClearance ? placementClearance : null, surfaceSupport, overlayShapes))
-        {
-            boundsSnapshot = previous;
-            return true;
-        }
-
-        boundsSnapshot = new ObjectBoundsSnapshot(
-            snapshot.Id,
-            snapshot.Name,
-            snapshot.Kind,
-            min,
-            max,
-            hasLocalBounds ? localBounds : null,
-            hasPlacementClearance ? placementClearance : null,
-            surfaceSupport,
-            overlayShapes);
+        boundsSnapshot = ObjectBoundsSnapshot.ReuseOrCreate(previous, snapshot, min, max,
+            hasLocalBounds ? new SceneOrientedBounds(localBounds.Transform, localBounds.HalfExtents) : null,
+            hasPlacementClearance ? placementClearance : null, runtime.PlacementSurfaceSupport);
         return true;
     }
 
@@ -587,62 +568,6 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
             snapshot.Id,
             ObjectRuntimeStateKind.Inactive,
             null);
-    }
-
-    internal static IReadOnlyList<ObjectOverlayShapeSnapshot>? CreateOverlayShapes(ObjectSnapshot snapshot)
-    {
-        if (snapshot.Kind != ObjectKind.Light || snapshot.Model is not LightModel lightModel)
-        {
-            return null;
-        }
-
-        var transform = ObjectShapeMath.CreateRigidTransform(snapshot.Transform.Position, snapshot.Transform.RotationDegrees);
-        var range = MathF.Max(lightModel.Shape.Range, 0.01f);
-        return lightModel.LightType switch
-        {
-            LightType.WorldLight => [],
-            LightType.AreaLight => [new ObjectOverlayShapeSnapshot(ObjectOverlayShapeKind.Sphere, transform, range, 0f)],
-            LightType.SpotLight => CreateSpotLightOverlayShapes(transform, range, lightModel.Shape),
-            LightType.FlatLight => CreateFlatLightOverlayShapes(snapshot.Transform, range, lightModel.Shape),
-            _ => [],
-        };
-    }
-
-    private static ObjectOverlayShapeSnapshot[] CreateSpotLightOverlayShapes(Matrix4x4 transform, float range, LightShape shape)
-    {
-        var lightAngle = Math.Clamp(shape.LightAngle, 0f, 180f);
-        var falloffAngle = Math.Clamp(lightAngle + shape.FalloffAngle, 0f, 180f);
-        if (falloffAngle <= lightAngle + 0.01f)
-        {
-            return [new ObjectOverlayShapeSnapshot(ObjectOverlayShapeKind.Cone, transform, range, lightAngle)];
-        }
-
-        return
-        [
-            new ObjectOverlayShapeSnapshot(ObjectOverlayShapeKind.Cone, transform, range, lightAngle),
-            new ObjectOverlayShapeSnapshot(ObjectOverlayShapeKind.Cone, transform, range, falloffAngle, 0.4f),
-        ];
-    }
-
-    private static ObjectOverlayShapeSnapshot[] CreateFlatLightOverlayShapes(SceneTransform transform, float range, LightShape shape)
-    {
-        Matrix4x4 coreTransform = ObjectShapeMath.CreateForwardSkewedBoxTransform(transform, range, shape.AngleDegrees);
-        float falloffPadding = MathF.Max(shape.FalloffAngle / 50f, 0f);
-        if (falloffPadding <= 0.0001f)
-        {
-            return [new ObjectOverlayShapeSnapshot(ObjectOverlayShapeKind.Box, coreTransform, 0f, 0f)];
-        }
-
-        return
-        [
-            new ObjectOverlayShapeSnapshot(ObjectOverlayShapeKind.Box, coreTransform, 0f, 0f),
-            new ObjectOverlayShapeSnapshot(
-                ObjectOverlayShapeKind.Box,
-                ObjectShapeMath.CreateForwardSkewedBoxTransform(transform, range, shape.AngleDegrees, falloffPadding),
-                0f,
-                0f,
-                0.4f),
-        ];
     }
 
     private static AxisAlignedBounds CreateAxisAlignedBounds(OrientedBounds bounds)

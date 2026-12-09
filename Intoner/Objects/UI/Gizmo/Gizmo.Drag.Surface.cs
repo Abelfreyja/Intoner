@@ -1,5 +1,6 @@
 using FFXIVClientStructs.FFXIV.Client.System.Input;
 using Intoner.Scene;
+using System.Collections.Immutable;
 using System.Numerics;
 
 namespace Intoner.Objects.UI;
@@ -16,45 +17,36 @@ internal sealed partial class Gizmo
             return;
         }
 
-        bool itemTargetsEnabled = Settings.SurfaceItemTargetsEnabled;
-        SceneSurfaceTargetShape targetShape = Settings.SurfaceTargetShape;
-        HashSet<Guid> selectedItemIds = context.EditSnapshots
-            .Select(static snapshot => snapshot.Id)
-            .ToHashSet();
-        SceneSurfaceTargetSnapshot surfaceTargets = CaptureSurfaceTargets(selectedItemIds, itemTargetsEnabled, targetShape);
-        State.BeginSurfaceDrag(
-            context.EditSnapshots,
-            context.BoundsLookup,
-            context.PrimarySnapshot,
-            context.PivotPosition,
-            selectedItemIds,
-            surfaceTargets,
-            itemTargetsEnabled,
-            targetShape);
+        SceneSurfaceTargetShape? target = Settings.SurfaceItemTargetsEnabled ? Settings.SurfaceTargetShape : null;
+        State.BeginSurfaceDrag(context, target, _surfaceService);
         SurfaceDragKeyboardInputLease = _keyboardInput.BeginSuppression(GizmoConstants.SurfaceDragSuppressedKeys);
     }
 
     private void UpdateGizmoSurfaceDrag(in GizmoContext context)
     {
-        if (!TryResolveCurrentPlacementHit(context, out var hit))
-        {
+        if (!TryQuerySurfaceHit(context, out var hit))
             return;
-        }
 
-        if (SurfaceDragState.IsMultiSelection)
+        int yaw = SurfaceDragKeyboardInputLease?.ConsumePressedCount(SeVirtualKey.R) ?? 0;
+        int pitch = SurfaceDragKeyboardInputLease?.ConsumePressedCount(SeVirtualKey.T) ?? 0;
+        bool single = SurfaceDragState.IsSingleSelection;
+
+        if (single && SurfaceAlignToNormal)
+            pitch = 0;
+
+        SurfaceDragState.AddRotationSteps(yaw, pitch);
+
+        if (hit is { } surface)
         {
-            UpdateMultiGizmoSurfaceDrag(context, hit);
-            return;
+            if (single)
+                UpdateSingleGizmoSurfaceDrag(context, surface);
+            else
+                UpdateMultiGizmoSurfaceDrag(context, surface);
         }
-
-        UpdateSingleGizmoSurfaceDrag(context, hit);
-    }
-
-    private void UpdateSingleGizmoSurfaceDrag(in GizmoContext context, SceneSurfaceHit hit)
-    {
-        var result = ResolveSingleSurfaceDragResult(context, hit);
-        var transform = ResolveSingleSurfaceDragTransform(result);
-        _ = TryApplyAndRecordSingleSurfaceDragTransform(context, transform, hit);
+        else if (single && !SurfaceAlignToNormal && (yaw != 0 || pitch != 0))
+        {
+            RotateSurfaceDragWithoutHit(context);
+        }
     }
 
     private void UpdateMultiGizmoSurfaceDrag(in GizmoContext context, SceneSurfaceHit hit)
@@ -82,60 +74,8 @@ internal sealed partial class Gizmo
             context.CameraRight,
             out result);
 
-    private void HandleGizmoSurfaceDragKeyboardShortcuts(in GizmoContext context)
+    private void RotateSurfaceDragWithoutHit(in GizmoContext context)
     {
-        if (!SurfaceDragState.Matches(context.PrimarySnapshot.Id))
-        {
-            return;
-        }
-
-        var yawSteps = SurfaceDragKeyboardInputLease?.ConsumePressedCount(SeVirtualKey.R) ?? 0;
-        var pitchSteps = SurfaceDragKeyboardInputLease?.ConsumePressedCount(SeVirtualKey.T) ?? 0;
-        if (SurfaceDragState.IsSingleSelection && SurfaceAlignToNormal)
-        {
-            pitchSteps = 0;
-        }
-
-        if (yawSteps == 0 && pitchSteps == 0)
-        {
-            return;
-        }
-
-        if (SurfaceDragState.IsMultiSelection)
-        {
-            HandleMultiGizmoSurfaceDragKeyboardShortcuts(context, yawSteps, pitchSteps);
-            return;
-        }
-
-        HandleSingleGizmoSurfaceDragKeyboardShortcuts(context, yawSteps, pitchSteps);
-    }
-
-    private void HandleMultiGizmoSurfaceDragKeyboardShortcuts(in GizmoContext context, int yawSteps, int pitchSteps)
-    {
-        SurfaceDragState.AddRotationSteps(yawSteps, pitchSteps);
-        if (!TryResolveCurrentPlacementHit(context, out var hit)
-            || !TryResolveMultiGizmoSurfaceDragResult(context, hit, out var result))
-        {
-            return;
-        }
-
-        _ = TryApplySurfaceDragSelectionResult(result, hit);
-    }
-
-    private void HandleSingleGizmoSurfaceDragKeyboardShortcuts(in GizmoContext context, int yawSteps, int pitchSteps)
-    {
-        SurfaceDragState.AddRotationSteps(yawSteps, pitchSteps);
-
-        if (TryResolveCurrentPlacementHit(context, out var hit))
-        {
-            _ = TryApplySurfaceDragSingleResult(context, ResolveSingleSurfaceDragResult(context, hit), hit);
-            return;
-        }
-        else if (SurfaceAlignToNormal)
-        {
-            return;
-        }
-
         var rotationQuaternion = GizmoSurfaceDragSolver.ResolveRotationSteps(
             SurfaceDragState.StartRotationQuaternion,
             SurfaceDragState.RotationSteps,
@@ -151,8 +91,9 @@ internal sealed partial class Gizmo
         _ = TryApplyAndRecordSingleSurfaceDragTransform(context, transform, hit: null);
     }
 
-    private GizmoSurfaceDragSingleResult ResolveSingleSurfaceDragResult(in GizmoContext context, SceneSurfaceHit hit)
-        => GizmoSurfaceDragSolver.ResolveSingle(
+    private void UpdateSingleGizmoSurfaceDrag(in GizmoContext context, SceneSurfaceHit hit)
+    {
+        var result = GizmoSurfaceDragSolver.ResolveSingle(
             hit,
             SurfaceDragState.StartSnapshot,
             SurfaceDragState.StartRotationQuaternion,
@@ -163,18 +104,12 @@ internal sealed partial class Gizmo
             context.Manipulation.UsesSurfaceOrigin(SurfaceDragState.StartSnapshot, hit),
             context.ManipulationOptions.ForceSurfaceAlignment,
             SurfaceAlignToNormal);
-
-    private bool TryApplySurfaceDragSingleResult(
-        in GizmoContext context,
-        in GizmoSurfaceDragSingleResult result,
-        SceneSurfaceHit hit)
-        => TryApplyAndRecordSingleSurfaceDragTransform(context, ResolveSingleSurfaceDragTransform(result), hit);
-
-    private SceneTransform ResolveSingleSurfaceDragTransform(in GizmoSurfaceDragSingleResult result)
-        => result.Transform with
+        var transform = result.Transform with
         {
-            RotationDegrees = ResolveSingleSurfaceDragRotationDegrees(result),
+            RotationDegrees = SceneTransformMath.ToRotationDegrees(result.RotationQuaternion, SurfaceDragState.LastResolvedRotationDegrees),
         };
+        _ = TryApplyAndRecordSingleSurfaceDragTransform(context, transform, hit);
+    }
 
     private bool TryApplyAndRecordSingleSurfaceDragTransform(
         in GizmoContext context,
@@ -251,19 +186,19 @@ internal sealed partial class Gizmo
         return true;
     }
 
-    private Vector3 ResolveSingleSurfaceDragRotationDegrees(in GizmoSurfaceDragSingleResult result)
-        => SceneTransformMath.ToRotationDegrees(result.RotationQuaternion, SurfaceDragState.LastResolvedRotationDegrees);
-
     private Vector3 ResolveSurfaceDragSelectionRotationDegrees(in GizmoSurfaceDragSelectionResult result)
         => SceneTransformMath.ToRotationDegrees(result.GroupRotation, SurfaceDragState.LastResolvedRotationDegrees);
 
-    private bool TryResolveCurrentPlacementHit(in GizmoContext context, out SceneSurfaceHit hit)
+    private bool TryQuerySurfaceHit(in GizmoContext context, out SceneSurfaceHit? hit)
     {
-        hit = SceneSurfaceHit.Empty;
-        if (!TryBuildCurrentMouseRay(context.ViewportPos, context.ViewportSize, out var rayOrigin, out var rayDirection))
-        {
+        hit = null;
+        ImmutableArray<SceneSurfaceGeometryTarget> targets = default;
+
+        if (SurfaceDragState.GeometryTargets is { } geometry && !geometry.TryGetTargets(out targets))
             return false;
-        }
+
+        if (!TryBuildCurrentMouseRay(context.ViewportPos, context.ViewportSize, out var rayOrigin, out var rayDirection))
+            return true;
 
         bool hasWorldHit = context.Manipulation.TryResolveSurfaceHit(
             context.PrimarySnapshot,
@@ -277,57 +212,17 @@ internal sealed partial class Gizmo
             hasWorldHit = true;
         }
 
-        if (SurfaceDragState.ItemTargetsEnabled
-            && TryResolveItemTargetHit(
-                context,
-                rayOrigin,
-                rayDirection,
-                hasWorldHit ? worldHit.Distance : float.PositiveInfinity,
-                out hit))
-        {
-            return true;
-        }
+        float maxDistance = hasWorldHit ? worldHit.Distance : float.PositiveInfinity;
 
-        hit = worldHit;
-        return hasWorldHit;
-    }
+        if (!targets.IsDefault && SceneGeometryRaycaster.TryRaycastNearest(targets.AsSpan(),
+                new(rayOrigin, rayDirection), maxDistance, out var geometryHit))
+            hit = geometryHit;
+        else if (SurfaceDragState.ExcludedBoundsIds is { } excluded && SceneBoundsRaycaster.TryRaycastNearest(
+                context.BoundsSnapshots, excluded, rayOrigin, rayDirection, out var boundsHit, maxDistance))
+            hit = boundsHit;
+        else if (hasWorldHit)
+            hit = worldHit;
 
-    private bool TryResolveItemTargetHit(
-        in GizmoContext context,
-        Vector3 rayOrigin,
-        Vector3 rayDirection,
-        float maxDistance,
-        out SceneSurfaceHit hit)
-    {
-        if (SurfaceDragState.TargetShape == SceneSurfaceTargetShape.Geometry)
-        {
-            return _surfaceService.TryRaycastGeometryTargets(
-                SurfaceDragState.SurfaceTargets,
-                rayOrigin,
-                rayDirection,
-                maxDistance,
-                out hit);
-        }
-
-        return SceneBoundsRaycaster.TryRaycastNearest(
-            context.BoundsSnapshots,
-            SurfaceDragState.SelectedItemIds,
-            rayOrigin,
-            rayDirection,
-            out hit,
-            maxDistance);
-    }
-
-    private SceneSurfaceTargetSnapshot CaptureSurfaceTargets(
-        IReadOnlySet<Guid> selectedItemIds,
-        bool itemTargetsEnabled,
-        SceneSurfaceTargetShape targetShape)
-    {
-        if (!itemTargetsEnabled || targetShape != SceneSurfaceTargetShape.Geometry)
-        {
-            return SceneSurfaceTargetSnapshot.Empty;
-        }
-
-        return _surfaceService.CaptureGeometryTargets(selectedItemIds);
+        return true;
     }
 }

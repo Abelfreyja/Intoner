@@ -36,6 +36,9 @@ internal interface ISceneItemService
     /// <summary> gets all persisted scene items </summary>
     IReadOnlyList<SceneItemSnapshot> GetPlacedItems();
 
+    /// <summary> gets persisted scene items indexed by ID for the current revision </summary>
+    IReadOnlyDictionary<Guid, SceneItemSnapshot> GetPlacedItemsById();
+
     /// <summary> gets all stored items, including disabled layouts </summary>
     IReadOnlyList<SceneItemSnapshot> GetStoredItems();
 
@@ -134,6 +137,9 @@ internal sealed class SceneItemService : ISceneItemService
     public IReadOnlyList<SceneItemSnapshot> GetPlacedItems()
         => GetPlacedQuery().Items;
 
+    public IReadOnlyDictionary<Guid, SceneItemSnapshot> GetPlacedItemsById()
+        => GetPlacedQuery().ItemsById;
+
     private SceneQueryResult<SceneItemSnapshot> GetPlacedQuery()
         => GetCachedQuery(
             _placedItems,
@@ -143,7 +149,7 @@ internal sealed class SceneItemService : ISceneItemService
             static item => item.CreatedAtUtc);
 
     public bool TryGetPlacedItem(Guid id, out SceneItemSnapshot snapshot)
-        => GetPlacedQuery().ItemsById.TryGetValue(id, out snapshot!);
+        => GetPlacedItemsById().TryGetValue(id, out snapshot!);
 
     public bool TryResolvePlacedItems<TSnapshot>(IReadOnlyList<TSnapshot> requested,
         out IReadOnlyList<TSnapshot> resolved) where TSnapshot : SceneItemSnapshot
@@ -152,7 +158,7 @@ internal sealed class SceneItemService : ISceneItemService
         if (requested.Count == 0)
             return true;
 
-        IReadOnlyDictionary<Guid, SceneItemSnapshot> current = GetPlacedQuery().ItemsById;
+        IReadOnlyDictionary<Guid, SceneItemSnapshot> current = GetPlacedItemsById();
         TSnapshot[] snapshots = new TSnapshot[requested.Count];
         for (int index = 0; index < requested.Count; ++index)
         {
@@ -280,7 +286,7 @@ internal sealed class SceneItemService : ISceneItemService
                 return SceneMutationStatus.Rejected;
             if (expectedUnchanged.Count > 0)
             {
-                IReadOnlyDictionary<Guid, SceneItemSnapshot> current = GetPlacedQuery().ItemsById;
+                IReadOnlyDictionary<Guid, SceneItemSnapshot> current = GetPlacedItemsById();
                 if (expectedUnchanged.Any(expected => current.GetValueOrDefault(expected.Id) != expected))
                     return SceneMutationStatus.Rejected;
             }

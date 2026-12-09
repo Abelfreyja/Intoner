@@ -31,9 +31,7 @@ internal sealed class EditorSceneOverlay
     private readonly BoundsAnnotationRenderer _boundsAnnotationRenderer = new();
     private readonly List<BoundsAnnotation> _boundsAnnotations = [];
     private IReadOnlyList<SceneItemBoundsSnapshot>? _editorBoundsSource;
-    private IReadOnlyDictionary<Guid, SceneItemSnapshot>? _editorBoundsItems;
-    private IReadOnlyDictionary<Guid, SceneItemSnapshot>? _editorBoundsActiveItems;
-    private readonly Dictionary<Guid, Guid> _boundsMemberGroups = [];
+    private EditorSceneState.EditorSceneData? _boundsScene;
     private readonly HashSet<Guid> _boundsGroupIds = [];
     private IReadOnlyList<SceneItemBoundsSnapshot> _editorBoundsSnapshots = [];
     private IReadOnlyList<SceneItemBoundsSnapshot> _editorOverlayBoundsSnapshots = [];
@@ -63,67 +61,153 @@ internal sealed class EditorSceneOverlay
     }
 
     private IReadOnlyList<SceneItemBoundsSnapshot> GetEditorBoundsSnapshots(
-        IReadOnlyList<SceneItemBoundsSnapshot> boundsSnapshots,
-        IReadOnlyDictionary<Guid, SceneItemSnapshot> placedItems,
-        IReadOnlyDictionary<Guid, SceneItemSnapshot> activeItems)
+        IReadOnlyList<SceneItemBoundsSnapshot> boundsSnapshots, EditorSceneState.EditorSceneData scene)
     {
-        if (!ReferenceEquals(_editorBoundsSource, boundsSnapshots) || !ReferenceEquals(_editorBoundsItems, placedItems)
-            || !ReferenceEquals(_editorBoundsActiveItems, activeItems))
+        if (ReferenceEquals(_editorBoundsSource, boundsSnapshots) && _boundsScene is { } previous
+            && (ReferenceEquals(previous, scene) || HasSameBoundsInputs(boundsSnapshots, previous, scene)))
         {
-            _editorBoundsSource = boundsSnapshots;
-            _editorBoundsItems = placedItems;
-            _editorBoundsActiveItems = activeItems;
-            _boundsMemberGroups.Clear();
-            _boundsGroupIds.Clear();
-            List<SceneItemBoundsSnapshot> editorBounds = boundsSnapshots.Where(bounds => placedItems.ContainsKey(bounds.Id)).ToList();
-            _editorBoundsSnapshots = editorBounds.ToArray();
-            Dictionary<Guid, List<SceneItemBoundsSnapshot>> groupMembers = [];
-            foreach (SceneItemBoundsSnapshot bounds in editorBounds)
-            {
-                if (placedItems[bounds.Id] is not ObjectSnapshot { GroupId: { } groupId })
-                    continue;
-                if (!groupMembers.TryGetValue(groupId, out List<SceneItemBoundsSnapshot>? members))
-                {
-                    members = [];
-                    groupMembers.Add(groupId, members);
-                }
-                members.Add(bounds);
-            }
-            foreach ((Guid groupId, List<SceneItemBoundsSnapshot> members) in groupMembers)
-            {
-                SceneItemSnapshot? item = activeItems.GetValueOrDefault(groupId) ?? placedItems.GetValueOrDefault(groupId);
-                if (item is not SceneGroupSnapshot group || SceneGroupBoundsGeometry.Create(group, members) is not { } groupBounds)
-                    continue;
-                editorBounds.Add(groupBounds);
-                _boundsGroupIds.Add(groupId);
-                foreach (SceneItemBoundsSnapshot member in members)
-                    _boundsMemberGroups.Add(member.Id, groupId);
-            }
-            _editorOverlayBoundsSnapshots = editorBounds;
+            _boundsScene = scene;
+            return _editorBoundsSnapshots;
         }
 
-        return _editorBoundsSnapshots;
+        _editorBoundsSource = boundsSnapshots;
+        _boundsScene = scene;
+        _boundsGroupIds.Clear();
+        List<SceneItemBoundsSnapshot> physical = new(boundsSnapshots.Count);
+        Dictionary<Guid, List<SceneItemBoundsSnapshot>> groupMembers = [];
+        foreach (var bounds in boundsSnapshots)
+        {
+            if (!scene.ItemLookup.TryGetValue(bounds.Id, out var item))
+                continue;
+            physical.Add(bounds);
+            if (item is not ObjectSnapshot { GroupId: { } groupId })
+                continue;
+            if (!groupMembers.TryGetValue(groupId, out var members))
+            {
+                members = [];
+                groupMembers.Add(groupId, members);
+            }
+            members.Add(bounds);
+        }
+
+        List<SceneItemBoundsSnapshot>? overlays = null;
+        foreach ((Guid id, var members) in groupMembers)
+        {
+            if (scene.FindCurrentItem(id) is not SceneGroupSnapshot group || SceneGroupBoundsGeometry.Create(group, members) is not { } bounds)
+                continue;
+            overlays ??= new(physical);
+            overlays.Add(bounds);
+            _boundsGroupIds.Add(id);
+        }
+        _editorBoundsSnapshots = physical;
+        _editorOverlayBoundsSnapshots = overlays ?? physical;
+        return physical;
     }
 
-    private void SubmitBoundsOverlay(IReadOnlyList<SceneItemBoundsSnapshot> boundsSnapshots)
+    private static bool HasSameBoundsInputs(IReadOnlyList<SceneItemBoundsSnapshot> bounds,
+        EditorSceneState.EditorSceneData previous, EditorSceneState.EditorSceneData current)
     {
-        if (!_gizmo.Settings.BoundsInteractionSettings.BoundsEnabled || boundsSnapshots.Count == 0)
+        for (int i = 0; i < bounds.Count; ++i)
         {
-            return;
+            Guid itemId = bounds[i].Id;
+            bool wasPlaced = previous.ItemLookup.TryGetValue(itemId, out var before);
+            bool isPlaced = current.ItemLookup.TryGetValue(itemId, out var after);
+            Guid? group = (after as ObjectSnapshot)?.GroupId;
+
+            if (wasPlaced != isPlaced || (before as ObjectSnapshot)?.GroupId != group)
+                return false;
+
+            if (group is { } id && (previous.FindCurrentItem(id) as SceneGroupSnapshot)?.Transform.RotationDegrees
+                != (current.FindCurrentItem(id) as SceneGroupSnapshot)?.Transform.RotationDegrees)
+                return false;
         }
+
+        return true;
+    }
+
+    private void SubmitBoundsOverlay(IReadOnlyList<SceneItemBoundsSnapshot> boundsSnapshots, EditorSceneState.EditorSceneData scene)
+    {
+        SceneBoundsInteractionSettings settings = _gizmo.Settings.BoundsInteractionSettings;
+
+        if (!settings.BoundsEnabled || boundsSnapshots.Count == 0)
+            return;
 
         float thickness = MathF.Max(1.5f * ImGuiHelpers.GlobalScale, 1f);
         DrawBatch batch = _drawManager.BeginPass(DrawPassKind.Bounds, "Bounds", DrawLayer.CurrentWindow);
-        AddBoundsDrawPass(batch, boundsSnapshots, thickness, EditorSelectionRole.None);
-        AddBoundsDrawPass(batch, boundsSnapshots, thickness, EditorSelectionRole.Secondary);
-        AddBoundsDrawPass(batch, boundsSnapshots, thickness, EditorSelectionRole.Primary);
+        var selection = _interaction.Selection;
+        DrawRole(EditorSelectionRole.None);
+        DrawRole(EditorSelectionRole.Secondary);
+        DrawRole(EditorSelectionRole.Primary);
+
+        void DrawRole(EditorSelectionRole role)
+        {
+            bool selected = role != EditorSelectionRole.None;
+            float opacity = selected ? settings.SelectedBoundsOpacity : settings.InactiveBoundsOpacity;
+            foreach (SceneItemBoundsSnapshot bounds in boundsSnapshots)
+            {
+                if (selection.GetRole(bounds.Id) != role || !settings.ShouldDraw(bounds.Category, selected))
+                    continue;
+
+                Guid owner = selection.ResolveWorldSelectionId(bounds.Id);
+                if (owner != bounds.Id && _boundsGroupIds.Contains(owner) && !selection.IsExplicitlySelected(bounds.Id))
+                    continue;
+
+                if (selected && bounds is ObjectBoundsSnapshot { Kind: ObjectKind.Light } && selection.IsExplicitlySelected(bounds.Id))
+                    continue;
+
+                Vector4 color = _boundsGroupIds.Contains(bounds.Id) && role != EditorSelectionRole.Primary
+                    ? EditorColors.GroupAccent with { W = opacity }
+                    : EditorColors.BoundsOverlay(bounds.Category, opacity, role);
+
+                AddBoundsShape(batch, bounds, scene, color, thickness);
+            }
+        }
+    }
+
+    private void AddBoundsShape(DrawBatch batch, SceneItemBoundsSnapshot bounds, EditorSceneState.EditorSceneData scene, Vector4 color, float thickness)
+    {
+        if (bounds is ObjectBoundsSnapshot { Kind: ObjectKind.Light })
+        {
+            if (scene.ActiveItemLookup.GetValueOrDefault(bounds.Id) is ObjectSnapshot light)
+                LightOverlay.DrawOrigin(batch, light.Transform, color, thickness);
+
+            return;
+        }
+
+        Span<Vector3> corners = stackalloc Vector3[BoundsOverlayGeometry.BoxCornerCount];
+        BoundsOverlayGeometry.CopyBoxCorners(bounds, _gizmo.Settings.BoundsOverlaySpace, corners);
+        ShapeBuilder.AddBox(batch, corners, color, thickness);
+    }
+
+    private void SubmitSelectedLights(IReadOnlyDictionary<Guid, SceneItemSnapshot> active)
+    {
+        var selection = _interaction.Selection;
+        var ids = selection.SelectedItemIds;
+        for (int last = ids.Count - 1; last >= 0; --last)
+        {
+            if (active.GetValueOrDefault(ids[last]) is not ObjectSnapshot { Model: LightModel model } light)
+                continue;
+
+            float scale = ImGuiHelpers.GlobalScale;
+            DrawBatch batch = _drawManager.BeginPass(DrawPassKind.Bounds, "Selected Lights", DrawLayer.CurrentWindow);
+            LightOverlay.DrawRange(batch, light.Transform, model, scale);
+            for (int i = 0; i <= last; ++i)
+            {
+                if (active.GetValueOrDefault(ids[i]) is ObjectSnapshot { Model: LightModel } selected)
+                {
+                    Vector4 color = EditorColors.BoundsOverlay(SceneBoundsCategory.Light, 0.95f, selection.GetRole(selected.Id));
+                    LightOverlay.DrawOrigin(batch, selected.Transform, color, 2f * scale);
+                }
+            }
+            break;
+        }
     }
 
     private void SubmitHousingPlacementOverlay(
-        IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots,
+        EditorSceneFrame frame,
         IReadOnlyDictionary<Guid, PlacementEvaluation> evaluations)
     {
-        if (boundsSnapshots.Count == 0 || evaluations.Count == 0)
+        if (frame.ObjectBounds.Count == 0 || evaluations.Count == 0)
         {
             return;
         }
@@ -131,7 +215,7 @@ internal sealed class EditorSceneOverlay
         float thickness = MathF.Max(2.25f * ImGuiHelpers.GlobalScale, 1.4f);
         Vector4 color = EditorColors.HousingPlacementInvalid;
         DrawBatch batch = _drawManager.BeginPass(DrawPassKind.HousingPlacement, "Housing Placement", DrawLayer.CurrentWindow);
-        foreach (ObjectBoundsSnapshot boundsSnapshot in boundsSnapshots)
+        foreach (ObjectBoundsSnapshot boundsSnapshot in frame.ObjectBounds)
         {
             if (!evaluations.TryGetValue(boundsSnapshot.Id, out PlacementEvaluation? evaluation)
                 || evaluation.Status != PlacementValidationStatus.Invalid)
@@ -139,7 +223,7 @@ internal sealed class EditorSceneOverlay
                 continue;
             }
 
-            AddBoundsOverlayBox(batch, boundsSnapshot, color, thickness);
+            AddBoundsShape(batch, boundsSnapshot, frame.Scene, color, thickness);
         }
     }
 
@@ -194,88 +278,13 @@ internal sealed class EditorSceneOverlay
             context);
     }
 
-    private void AddBoundsDrawPass(
-        DrawBatch batch,
-        IReadOnlyList<SceneItemBoundsSnapshot> boundsSnapshots,
-        float thickness,
-        EditorSelectionRole selectionRole)
-    {
-        SceneBoundsInteractionSettings settings = _gizmo.Settings.BoundsInteractionSettings;
-        bool selected = selectionRole != EditorSelectionRole.None;
-        float opacity = selected ? settings.SelectedBoundsOpacity : settings.InactiveBoundsOpacity;
-        foreach (SceneItemBoundsSnapshot boundsSnapshot in boundsSnapshots)
-        {
-            if (_boundsMemberGroups.TryGetValue(boundsSnapshot.Id, out Guid groupId)
-                && (!_interaction.Selection.Contains(boundsSnapshot.Id) || _interaction.Selection.Contains(groupId)))
-                continue;
-            bool isGroup = _boundsGroupIds.Contains(boundsSnapshot.Id);
-            bool shouldDraw = isGroup
-                ? (settings.BoundsFilter & boundsSnapshot.Category) != SceneBoundsCategory.None && (!settings.ShowSelectedOnly || selected)
-                : settings.ShouldDraw(boundsSnapshot.Category, selected);
-            if (_interaction.Selection.GetRole(boundsSnapshot.Id) != selectionRole
-                || !shouldDraw)
-            {
-                continue;
-            }
-
-            AddBoundsOverlayBox(
-                batch,
-                boundsSnapshot,
-                isGroup && selectionRole != EditorSelectionRole.Primary
-                    ? EditorColors.GroupAccent with { W = opacity }
-                    : EditorColors.BoundsOverlay(boundsSnapshot.Category, opacity, selectionRole),
-                thickness);
-        }
-    }
-
-    private void AddBoundsOverlayBox(
-        DrawBatch batch,
-        SceneItemBoundsSnapshot boundsSnapshot,
-        Vector4 color,
-        float thickness)
-    {
-        if (boundsSnapshot is ObjectBoundsSnapshot { OverlayShapes: { } overlayShapes })
-        {
-            foreach (ObjectOverlayShapeSnapshot overlayShape in overlayShapes)
-            {
-                AddOverlayShape(
-                    batch,
-                    overlayShape,
-                    color with { W = color.W * Math.Clamp(overlayShape.OpacityScale, 0f, 1f) },
-                    thickness);
-            }
-
-            return;
-        }
-
-        Span<Vector3> worldCorners = stackalloc Vector3[BoundsOverlayGeometry.BoxCornerCount];
-        BoundsOverlayGeometry.CopyBoxCorners(boundsSnapshot, _gizmo.Settings.BoundsOverlaySpace, worldCorners);
-        ShapeBuilder.AddBox(batch, worldCorners, color, thickness);
-    }
-
-    private static void AddOverlayShape(DrawBatch batch, ObjectOverlayShapeSnapshot overlayShape, Vector4 color, float thickness)
-    {
-        switch (overlayShape.Kind)
-        {
-            case ObjectOverlayShapeKind.Sphere:
-                ShapeBuilder.AddSphere(batch, overlayShape.Transform, overlayShape.Extent, color, thickness);
-                break;
-            case ObjectOverlayShapeKind.Cone:
-                ShapeBuilder.AddCone(batch, overlayShape.Transform, overlayShape.Extent, overlayShape.AngleDegrees, color, thickness);
-                break;
-            case ObjectOverlayShapeKind.Box:
-                ShapeBuilder.AddBox(batch, overlayShape.Transform, color, thickness);
-                break;
-        }
-    }
-
     public bool IsWorldPicking => _worldPicker.BlocksSceneInput;
     public bool HasWorldPickerBounds => IsWorldPicking || (_worldPicker.IsOpen && (_worldPicker.State.LiveSelection is { HasBounds: true } || _worldPicker.BrowserHover is { HasBounds: true }));
     public bool IsSelecting => IsWorldPicking || _sceneSelection.IsActive || _viewportMouseInput.IsCapturing;
 
     public EditorSceneFrame PrepareFrame(bool allowSceneInteraction, bool processPointer = true)
     {
-        EditorSceneFrame frame = CaptureFrame();
+        EditorSceneFrame frame = RefreshFrame();
 
         if (IsWorldPicking)
         {
@@ -297,23 +306,18 @@ internal sealed class EditorSceneOverlay
         return RefreshFrame(frame);
     }
 
-    internal EditorSceneFrame RefreshFrame(EditorSceneFrame frame)
-        => ReferenceEquals(frame.Scene, _sceneState.GetEditorSceneData())
-            && frame.SelectionRevision == _interaction.Selection.Revision
-            && ReferenceEquals(frame.ObjectBounds, _sceneView.GetObjectBoundsSnapshots())
-            && ReferenceEquals(frame.SceneBounds, GetEditorBoundsSnapshots(
-                _sceneItemService.GetBoundsSnapshots(), frame.Scene.ItemLookup, frame.Scene.ActiveItemLookup))
-                ? frame : CaptureFrame();
-
-    private EditorSceneFrame CaptureFrame()
+    internal EditorSceneFrame RefreshFrame(EditorSceneFrame? previous = null)
     {
         EditorSceneState.EditorSceneData scene = _sceneState.GetEditorSceneData();
         IReadOnlyList<ObjectBoundsSnapshot> objectBounds = _sceneView.GetObjectBoundsSnapshots();
-        IReadOnlyList<SceneItemBoundsSnapshot> sceneBounds = GetEditorBoundsSnapshots(_sceneItemService.GetBoundsSnapshots(), scene.ItemLookup, scene.ActiveItemLookup);
-        _sceneState.EvaluatePlacement(objectBounds);
+        IReadOnlyList<SceneItemBoundsSnapshot> sceneBounds = GetEditorBoundsSnapshots(_sceneItemService.GetBoundsSnapshots(), scene);
+        if (previous is { } frame && ReferenceEquals(frame.Scene, scene) && frame.SelectionRevision == _interaction.Selection.Revision
+            && ReferenceEquals(frame.ObjectBounds, objectBounds) && ReferenceEquals(frame.SceneBounds, sceneBounds))
+            return frame;
+
+        _sceneState.EvaluatePlacement(scene.CurrentObjects, objectBounds);
         _interaction.SelectionChanged(_interaction.Selection.TryPrune(scene.SelectableItemIds));
-        IReadOnlyList<SceneItemSnapshot> activeSelection = _interaction.Selection.HasSelection
-            ? _interaction.Selection.ResolveSelectedItems(scene.ActiveItemLookup) : [];
+        IReadOnlyList<SceneItemSnapshot> activeSelection = _sceneState.ResolveSelectedCurrentItems(scene, activeOnly: true);
 
         if (SceneSelectionTransformMath.HasLockedItems(activeSelection)
             && SceneGroupUtility.ResolveSelectedGroup(activeSelection) is not { Locked: false })
@@ -334,8 +338,15 @@ internal sealed class EditorSceneOverlay
         }
 
         frame = RefreshFrame(frame);
-        DrawSceneTools(frame.ActiveSelection, frame.SceneBounds, frame.ObjectBounds, _sceneState.PlacementEvaluations,
-            drawGizmo ? CreateGizmoDrawOptions(obscuredArea) : null);
+        _drawManager.BeginFrame();
+        SubmitBoundsOverlay(_editorOverlayBoundsSnapshots, frame.Scene);
+        SubmitSelectedLights(frame.Scene.ActiveItemLookup);
+        SubmitWorldPickerBounds();
+        var evaluations = _sceneState.PlacementEvaluations;
+        SubmitHousingPlacementOverlay(frame, evaluations);
+        DrawCurrentWindowLayer(frame.ObjectBounds, evaluations);
+        if (drawGizmo)
+            _gizmo.Draw(frame.ActiveSelection, frame.SceneBounds, CreateGizmoDrawOptions(obscuredArea));
     }
 
     public void DrawWorldPicker()
@@ -392,24 +403,6 @@ internal sealed class EditorSceneOverlay
         if (!IsWorldPicking)
         {
             _viewportMouseInput.Cancel();
-        }
-    }
-
-    private void DrawSceneTools(
-        IReadOnlyList<SceneItemSnapshot> activeSelectedItems,
-        IReadOnlyList<SceneItemBoundsSnapshot> sceneBoundsSnapshots,
-        IReadOnlyList<ObjectBoundsSnapshot> objectBoundsSnapshots,
-        IReadOnlyDictionary<Guid, PlacementEvaluation> placementEvaluations,
-        GizmoDrawOptions? gizmoOptions)
-    {
-        _drawManager.BeginFrame();
-        SubmitBoundsOverlay(_editorOverlayBoundsSnapshots);
-        SubmitWorldPickerBounds();
-        SubmitHousingPlacementOverlay(objectBoundsSnapshots, placementEvaluations);
-        DrawCurrentWindowLayer(objectBoundsSnapshots, placementEvaluations);
-        if (gizmoOptions.HasValue)
-        {
-            _gizmo.Draw(activeSelectedItems, sceneBoundsSnapshots, gizmoOptions.Value);
         }
     }
 

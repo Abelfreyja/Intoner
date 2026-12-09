@@ -1,44 +1,15 @@
 using Dalamud.Plugin.Services;
-using Intoner.Objects.Utils;
 using Intoner.Utils;
+using System.Collections.Immutable;
 using System.Numerics;
-using System.Runtime.InteropServices;
 
 namespace Intoner.Scene;
 
-[StructLayout(LayoutKind.Auto)]
-internal readonly record struct SceneSurfaceGeometryTarget(
-    Guid ItemId,
-    SceneGeometryRaycastTarget RaycastTarget);
-
-internal sealed class SceneSurfaceTargetSnapshot
-{
-    public static SceneSurfaceTargetSnapshot Empty { get; } = new([]);
-
-    public SceneSurfaceTargetSnapshot(IReadOnlyList<SceneSurfaceGeometryTarget> geometryTargets)
-    {
-        GeometryTargets = geometryTargets;
-    }
-
-    public IReadOnlyList<SceneSurfaceGeometryTarget> GeometryTargets { get; }
-
-    public bool HasTargets
-        => GeometryTargets.Count > 0;
-}
-
-/// <summary> captures and raycasts active local scene items used as surface drag targets </summary>
+/// <summary> resolves world surfaces and captures local scene geometry for surface dragging </summary>
 internal interface ISceneSurfaceService
 {
     /// <summary> captures active persisted item geometry while excluding the items being dragged </summary>
-    SceneSurfaceTargetSnapshot CaptureGeometryTargets(IReadOnlySet<Guid> excludedItemIds);
-
-    /// <summary> raycasts a captured geometry target set </summary>
-    bool TryRaycastGeometryTargets(
-        SceneSurfaceTargetSnapshot targets,
-        Vector3 rayOrigin,
-        Vector3 rayDirection,
-        float maxDistance,
-        out SceneSurfaceHit hit);
+    SceneSurfaceTargets CaptureGeometryTargets(IReadOnlySet<Guid> excludedItemIds);
 
     /// <summary> resolves the nearest native world surface hit </summary>
     bool TryResolveWorldHit(Vector3 rayOrigin, Vector3 rayDirection, out SceneSurfaceHit hit);
@@ -63,111 +34,57 @@ internal sealed class SceneSurfaceService : ISceneSurfaceService
         _placementService = placementService;
     }
 
-    public SceneSurfaceTargetSnapshot CaptureGeometryTargets(IReadOnlySet<Guid> excludedItemIds)
-    {
-        var draws = FrameworkThreadUtility.Run(_framework, () => CaptureDrawsUnsafe(excludedItemIds));
-        return BuildTargetSnapshot(draws.ModelDraws, draws.PrimitiveDraws);
-    }
-
-    public bool TryRaycastGeometryTargets(
-        SceneSurfaceTargetSnapshot targets,
-        Vector3 rayOrigin,
-        Vector3 rayDirection,
-        float maxDistance,
-        out SceneSurfaceHit hit)
-    {
-        hit = SceneSurfaceHit.Empty;
-        if (!targets.HasTargets || !NumericsUtility.TryNormalize(rayDirection, out Vector3 normalizedDirection))
-        {
-            return false;
-        }
-
-        float closestDistance = SceneRaycastMath.ResolveMaxDistance(maxDistance);
-        bool hasHit = false;
-        foreach (SceneSurfaceGeometryTarget target in targets.GeometryTargets)
-        {
-            if (!SceneGeometryRaycaster.TryRaycastNormalized(
-                    target.RaycastTarget,
-                    new(rayOrigin, normalizedDirection),
-                    closestDistance,
-                    out SceneSurfaceHit candidate))
-            {
-                continue;
-            }
-
-            closestDistance = candidate.Distance;
-            hit = candidate with
-            {
-                Source = SceneSurfaceHitSource.ItemGeometry,
-                TargetItemId = target.ItemId,
-            };
-            hasHit = true;
-        }
-
-        return hasHit;
-    }
+    public SceneSurfaceTargets CaptureGeometryTargets(IReadOnlySet<Guid> excludedItemIds)
+        => new(FrameworkThreadUtility.Run(_framework,
+            () => SceneSelectionCollector.Capture(_sceneItems, SceneGeometryPurpose.SurfacePlacement, excludedItemIds)), _geometryProvider);
 
     public bool TryResolveWorldHit(Vector3 rayOrigin, Vector3 rayDirection, out SceneSurfaceHit hit)
         => _placementService.TryResolveFromRay(rayOrigin, rayDirection, out hit);
+}
 
-    private SceneSurfaceTargetSnapshot BuildTargetSnapshot(
-        IReadOnlyList<SceneSelectionModelDraw> modelDraws,
-        IReadOnlyList<SceneSelectionPrimitiveDraw> primitiveDraws)
+internal sealed class SceneSurfaceTargets(SceneSelectionCollector draws, ISceneSelectionGeometryProvider geometryProvider)
+{
+    private SceneSelectionCollector? _draws = draws;
+    private readonly ImmutableArray<SceneSurfaceGeometryTarget>.Builder _targets =
+        ImmutableArray.CreateBuilder<SceneSurfaceGeometryTarget>(draws.ModelDraws.Count + draws.PrimitiveDraws.Count);
+    private Task<SceneSelectionGeometry?>? _loading;
+    private int _nextModel;
+
+    private ImmutableArray<SceneSurfaceGeometryTarget> _prepared;
+
+    public bool TryGetTargets(out ImmutableArray<SceneSurfaceGeometryTarget> targets)
     {
-        if (modelDraws.Count == 0 && primitiveDraws.Count == 0)
+        targets = _prepared;
+
+        if (_draws is not { } captured)
+            return true;
+
+        while (_nextModel < captured.ModelDraws.Count)
         {
-            return SceneSurfaceTargetSnapshot.Empty;
+            var draw = captured.ModelDraws[_nextModel];
+            _loading ??= geometryProvider.GetRaycastGeometryAsync(draw.ModelPath);
+
+            if (!_loading.IsCompleted)
+                return false;
+
+            if (!_loading.IsCanceled && _loading.GetAwaiter().GetResult() is { } geometry)
+                Add(draw.ItemId, geometry, draw.WorldTransform);
+
+            _loading = null;
+            ++_nextModel;
         }
 
-        var targets = new List<SceneSurfaceGeometryTarget>(modelDraws.Count + primitiveDraws.Count);
-        foreach (SceneSelectionModelDraw draw in modelDraws)
-        {
-            if (!_geometryProvider.TryGetRaycastGeometry(draw.ModelPath, out SceneSelectionGeometry geometry))
-            {
-                continue;
-            }
+        foreach (var draw in captured.PrimitiveDraws)
+            Add(draw.ItemId, SceneSelectionPrimitiveGeometry.Resolve(draw.PrimitiveKind), draw.WorldTransform);
 
-            AddGeometryTarget(targets, draw.ItemId, geometry, draw.WorldTransform);
-        }
-
-        foreach (SceneSelectionPrimitiveDraw draw in primitiveDraws)
-        {
-            AddGeometryTarget(
-                targets,
-                draw.ItemId,
-                SceneSelectionPrimitiveGeometry.Resolve(draw.PrimitiveKind),
-                draw.WorldTransform);
-        }
-
-        return targets.Count > 0
-            ? new SceneSurfaceTargetSnapshot(targets.ToArray())
-            : SceneSurfaceTargetSnapshot.Empty;
+        targets = _prepared = _targets.DrainToImmutable();
+        _draws = null;
+        return true;
     }
 
-    private static void AddGeometryTarget(
-        List<SceneSurfaceGeometryTarget> targets,
-        Guid itemId,
-        SceneSelectionGeometry geometry,
-        Matrix4x4 worldTransform)
+    private void Add(Guid id, SceneSelectionGeometry geometry, Matrix4x4 transform)
     {
-        if (SceneGeometryRaycaster.TryCreateTarget(geometry, worldTransform, out SceneGeometryRaycastTarget target))
-        {
-            targets.Add(new SceneSurfaceGeometryTarget(itemId, target));
-        }
-    }
-
-    private (SceneSelectionModelDraw[] ModelDraws, SceneSelectionPrimitiveDraw[] PrimitiveDraws) CaptureDrawsUnsafe(
-        IReadOnlySet<Guid> excludedItemIds)
-    {
-        var collector = new SceneSelectionCollector();
-        HashSet<Guid> targetItemIds = _sceneItems.GetPlacedItems()
-            .Select(static snapshot => snapshot.Id)
-            .ToHashSet();
-        targetItemIds.ExceptWith(excludedItemIds);
-        SceneSelectionService.AppendSelectableDraws(_sceneItems.GetRuntimeItems(), targetItemIds, collector);
-
-        return collector.HasDraws
-            ? (collector.ModelDraws.ToArray(), collector.PrimitiveDraws.ToArray())
-            : (Array.Empty<SceneSelectionModelDraw>(), Array.Empty<SceneSelectionPrimitiveDraw>());
+        if (SceneGeometryRaycaster.TryCreateTarget(geometry, transform, out var target))
+            _targets.Add(new(id, target));
     }
 }

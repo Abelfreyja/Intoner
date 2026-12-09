@@ -1,4 +1,3 @@
-using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -19,7 +18,6 @@ internal sealed class GizmoSurfaceDragSession
 {
     private readonly GizmoDragSnapshotState _snapshots = new();
     private readonly List<GizmoSurfaceDragRotationStep> _rotationSteps = [];
-    private readonly HashSet<Guid> _selectedItemIds = [];
 
     public bool IsDragging { get; private set; }
 
@@ -28,8 +26,7 @@ internal sealed class GizmoSurfaceDragSession
     public IReadOnlyList<GizmoSelectionEntry> SelectionEntries
         => _snapshots.SelectionEntries;
 
-    public IReadOnlySet<Guid> SelectedItemIds
-        => _selectedItemIds;
+    public IReadOnlySet<Guid>? ExcludedBoundsIds { get; private set; }
 
     public SceneItemSnapshot StartSnapshot
         => _snapshots.PrimarySnapshot;
@@ -41,11 +38,7 @@ internal sealed class GizmoSurfaceDragSession
 
     public Quaternion StartRotationQuaternion { get; private set; } = Quaternion.Identity;
 
-    public SceneSurfaceTargetSnapshot SurfaceTargets { get; private set; } = SceneSurfaceTargetSnapshot.Empty;
-
-    public bool ItemTargetsEnabled { get; private set; }
-
-    public SceneSurfaceTargetShape TargetShape { get; private set; } = SceneSurfaceTargetShape.Bounds;
+    public SceneSurfaceTargets? GeometryTargets { get; private set; }
 
     public IReadOnlyList<GizmoSurfaceDragRotationStep> RotationSteps
         => _rotationSteps;
@@ -71,29 +64,26 @@ internal sealed class GizmoSurfaceDragSession
     public GizmoSelectionEntry PrimaryEntry
         => SelectionEntries[0];
 
-    public void Begin(
-        IReadOnlyList<SceneItemSnapshot> selectedSnapshots,
-        SceneItemBoundsLookup boundsLookup,
-        SceneItemSnapshot snapshot,
-        Vector3 pivotPosition,
-        IReadOnlySet<Guid> selectedItemIds,
-        SceneSurfaceTargetSnapshot surfaceTargets,
-        bool itemTargetsEnabled,
-        SceneSurfaceTargetShape targetShape)
+    public void Begin(in GizmoContext context, SceneSurfaceTargetShape? target, ISceneSurfaceService surfaces)
     {
         Reset();
+        if (target.HasValue)
+        {
+            var ids = context.EditSnapshots.Select(static item => item.Id).ToHashSet();
+
+            if (target == SceneSurfaceTargetShape.Geometry)
+                GeometryTargets = surfaces.CaptureGeometryTargets(ids);
+            else
+                ExcludedBoundsIds = ids;
+        }
+
+        SceneItemSnapshot primary = context.PrimarySnapshot;
+        ItemId = primary.Id;
+        _snapshots.Begin(GizmoSelectionTransformUtility.CreateSelectionEntries(context.EditSnapshots, context.BoundsLookup, context.PivotPosition), primary);
         IsDragging = true;
-        ItemId = snapshot.Id;
-        _snapshots.Begin(
-            GizmoSelectionTransformUtility.CreateSelectionEntries(selectedSnapshots, boundsLookup, pivotPosition),
-            snapshot);
-        _selectedItemIds.UnionWith(selectedItemIds);
-        StartRotationQuaternion = SceneTransformMath.CreateRotationQuaternion(snapshot.Transform.RotationDegrees);
-        SurfaceTargets = surfaceTargets;
-        ItemTargetsEnabled = itemTargetsEnabled;
-        TargetShape = targetShape;
-        LastResolvedPosition = pivotPosition;
-        LastResolvedRotationDegrees = snapshot.Transform.RotationDegrees;
+        StartRotationQuaternion = SceneTransformMath.CreateRotationQuaternion(primary.Transform.RotationDegrees);
+        LastResolvedPosition = context.PivotPosition;
+        LastResolvedRotationDegrees = primary.Transform.RotationDegrees;
     }
 
     public void AddRotationSteps(int yawSteps, int pitchSteps)
@@ -138,12 +128,10 @@ internal sealed class GizmoSurfaceDragSession
         IsDragging = false;
         ItemId = Guid.Empty;
         _snapshots.Reset();
-        _selectedItemIds.Clear();
+        ExcludedBoundsIds = null;
         _rotationSteps.Clear();
         StartRotationQuaternion = Quaternion.Identity;
-        SurfaceTargets = SceneSurfaceTargetSnapshot.Empty;
-        ItemTargetsEnabled = false;
-        TargetShape = SceneSurfaceTargetShape.Bounds;
+        GeometryTargets = null;
         LastResolvedPosition = default;
         LastResolvedRotationDegrees = default;
         LastAppliedHit = null;

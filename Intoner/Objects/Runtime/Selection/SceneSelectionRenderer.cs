@@ -30,14 +30,12 @@ internal sealed class SceneSelectionRenderer : IDisposable
     private readonly RasterizerState _rasterizerState;
     private readonly DepthStencilState _forwardDepthStencilState;
     private readonly DepthStencilState _reverseDepthStencilState;
-    private readonly ISceneSelectionGeometryProvider _geometryProvider;
     private readonly SelectionMeshCache _meshCache;
     private readonly SelectionViewportTargets _viewportTargets;
 
     public SceneSelectionRenderer(Device device, ISceneSelectionGeometryProvider geometryProvider)
     {
         _device = device;
-        _geometryProvider = geometryProvider;
         try
         {
             Context = device.ImmediateContext;
@@ -86,13 +84,11 @@ internal sealed class SceneSelectionRenderer : IDisposable
         ReadbackSelectionIds(query, selectionIds);
     }
 
-    public void TouchSelectionPaths(SceneSelectionCollector collector, uint selectionId)
+    public void TouchSelectionPaths(SceneSelectionCollector.Hit hit)
     {
-        collector.TouchModelPaths(selectionId, modelPath =>
-        {
-            _geometryProvider.Touch(modelPath);
-            _meshCache.TouchModelMesh(modelPath);
-        });
+        if (hit.ModelPaths is { } paths)
+            foreach (string path in paths)
+                _meshCache.TouchModelMesh(path);
     }
 
     public void Dispose()
@@ -306,6 +302,7 @@ internal sealed class SceneSelectionRenderer : IDisposable
 
         public void TouchModelMesh(string modelPath)
         {
+            _geometryProvider.Touch(modelPath);
             if (_modelMeshes.TryGetValue(modelPath, out var entry))
             {
                 entry.LastTouchedUtc = DateTime.UtcNow;

@@ -133,9 +133,12 @@ internal static class ObjectShapeMath
         }
     }
 
+    public static float ConeBaseRadius(float length, float angleDegrees)
+        => length * MathF.Tan(Math.Clamp(angleDegrees, 0f, 179f) * (MathF.PI / 360f));
+
     public static void CopyConeBasePoints(Matrix4x4 transform, float length, float angleDegrees, Span<Vector3> points)
     {
-        var radius = length * MathF.Tan(Math.Clamp(angleDegrees, 0f, 179f) * (MathF.PI / 360f));
+        float radius = ConeBaseRadius(length, angleDegrees);
         for (var index = 0; index < points.Length; ++index)
         {
             var angle = (index / (float)points.Length) * MathF.Tau;

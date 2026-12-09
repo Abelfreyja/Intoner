@@ -861,8 +861,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             }
 
             if (entry.Snapshot != before
-                || !TrySanitizeUpdatedSnapshot(after, before, out ObjectSnapshot sanitized, allowLocationChange: false)
-                || !_housingModePolicy.TryValidateSnapshot(sanitized, out _))
+                || !TrySanitizeUpdatedSnapshot(after, before, out ObjectSnapshot sanitized, allowLocationChange: false))
             {
                 return SceneMutationStatus.Rejected;
             }
@@ -983,7 +982,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             return PersistentMutationStatus.Conflict;
         }
 
-        if (source.UsesUserHousingPolicy
+        if (persistSceneSnapshot
             && !_housingModePolicy.TryValidateCreate(sanitizedSnapshot, GetHousingPolicySceneSnapshots(), out string housingModeError))
         {
             _logger.LogDebug("object create rejected by housing mode: {Reason}", housingModeError);
@@ -1063,13 +1062,6 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             if (!_objectKindService.TrySanitizeSnapshot(snapshot, out ObjectSnapshot sanitizedSnapshot))
             {
                 _sceneState.SetRuntimeFailure(snapshot.Id, ObjectRuntimeFailureCodes.InvalidObject);
-                return false;
-            }
-
-            if (source.UsesUserHousingPolicy
-                && !_housingModePolicy.TryValidateCreate(sanitizedSnapshot, GetHousingPolicySceneSnapshots(), out _))
-            {
-                _sceneState.SetRuntimeFailure(snapshot.Id, ObjectRuntimeFailureCodes.HousingModeRejected);
                 return false;
             }
 
@@ -1171,8 +1163,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         if (_sceneState.TryGetEntry(snapshot.Id, out var entry))
         {
             if (entry.Source.IsRuntimeOnly
-                || !TrySanitizeUpdatedSnapshot(snapshot, entry.Snapshot, out var nextSnapshot, allowLocationChange)
-                || !_housingModePolicy.TryValidateSnapshot(nextSnapshot, out _))
+                || !TrySanitizeUpdatedSnapshot(snapshot, entry.Snapshot, out var nextSnapshot, allowLocationChange))
             {
                 preparedUpdate = default;
                 return false;
@@ -1183,8 +1174,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         }
 
         if (!_persistenceState.TryGetPersistedSnapshot(snapshot.Id, out var persistedSnapshot)
-            || !TrySanitizeUpdatedSnapshot(snapshot, persistedSnapshot, out var persistedNextSnapshot, allowLocationChange)
-            || !_housingModePolicy.TryValidateSnapshot(persistedNextSnapshot, out _))
+            || !TrySanitizeUpdatedSnapshot(snapshot, persistedSnapshot, out var persistedNextSnapshot, allowLocationChange))
         {
             preparedUpdate = default;
             return false;
@@ -1271,7 +1261,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
 
         foreach (ObjectSceneEntry entry in _sceneState.GetEntriesSnapshot())
         {
-            if (!entry.Source.UsesUserHousingPolicy)
+            if (!entry.Source.IsLocalPersistent)
             {
                 continue;
             }
@@ -1361,14 +1351,23 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             location = snapshot.CreatedIn;
         }
 
-        return _objectKindService.TrySanitizeSnapshot(
-            snapshot with
+        if (!_objectKindService.TrySanitizeSnapshot(snapshot with
             {
                 Id = currentSnapshot.Id,
                 CreatedAtUtc = currentSnapshot.CreatedAtUtc,
                 CreatedIn = location,
-            },
-            out sanitizedSnapshot);
+            }, out sanitizedSnapshot))
+        {
+            return false;
+        }
+
+        if (currentSnapshot.LayoutId.HasValue && string.Equals(ObjectSnapshotUtility.GetDeclaredRootResourcePath(currentSnapshot.Model),
+                ObjectSnapshotUtility.GetDeclaredRootResourcePath(sanitizedSnapshot.Model), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return _housingModePolicy.TryValidateSnapshot(sanitizedSnapshot, out _);
     }
 
     private ObjectUpdateStatus ApplyActiveEntryUpdate(

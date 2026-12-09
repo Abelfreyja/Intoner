@@ -1,4 +1,3 @@
-using Intoner.Objects.Utils;
 using Intoner.Scene;
 using Intoner.Services.Input;
 using System.Numerics;
@@ -65,25 +64,9 @@ internal sealed class GizmoState
     public void NotifyInteractionStateChanged()
         => TouchInteraction();
 
-    public void BeginSurfaceDrag(
-        IReadOnlyList<SceneItemSnapshot> selectedSnapshots,
-        SceneItemBoundsLookup boundsLookup,
-        SceneItemSnapshot primarySnapshot,
-        Vector3 pivotPosition,
-        IReadOnlySet<Guid> selectedItemIds,
-        SceneSurfaceTargetSnapshot surfaceTargets,
-        bool itemTargetsEnabled,
-        SceneSurfaceTargetShape targetShape)
+    public void BeginSurfaceDrag(in GizmoContext context, SceneSurfaceTargetShape? target, ISceneSurfaceService surfaces)
     {
-        SurfaceDrag.Begin(
-            selectedSnapshots,
-            boundsLookup,
-            primarySnapshot,
-            pivotPosition,
-            selectedItemIds,
-            surfaceTargets,
-            itemTargetsEnabled,
-            targetShape);
+        SurfaceDrag.Begin(context, target, surfaces);
         TouchInteraction();
     }
 

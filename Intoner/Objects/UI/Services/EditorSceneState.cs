@@ -18,7 +18,8 @@ internal sealed class EditorSceneState
     private EditorSceneData _editorSceneData = new();
     private EditorSceneData? _selectedScene;
     private int _selectedRevision;
-    private IReadOnlyList<SceneItemSnapshot> _selectedItems = [];
+    private IReadOnlyList<SceneItemSnapshot>? _selectedItems;
+    private IReadOnlyList<SceneItemSnapshot>? _selectedActiveItems;
 
     public EditorSceneState(
         ISceneItemService sceneItemService,
@@ -30,8 +31,8 @@ internal sealed class EditorSceneState
         _placementValidationService = placementValidationService;
     }
 
-    public void EvaluatePlacement(IReadOnlyList<ObjectBoundsSnapshot> bounds)
-        => PlacementEvaluations = _placementValidationService.Evaluate(GetEditorSceneData().CurrentObjects, bounds);
+    public void EvaluatePlacement(IReadOnlyList<ObjectSnapshot> objects, IReadOnlyList<ObjectBoundsSnapshot> bounds)
+        => PlacementEvaluations = _placementValidationService.Evaluate(objects, bounds);
 
     internal sealed class EditorSceneData
     {
@@ -64,26 +65,29 @@ internal sealed class EditorSceneState
         }
     }
 
-    internal IReadOnlyList<SceneItemSnapshot> ResolveSelectedCurrentItems(EditorSceneData? scene = null)
+    internal IReadOnlyList<SceneItemSnapshot> ResolveSelectedCurrentItems(EditorSceneData? scene = null, bool activeOnly = false)
     {
         if (!_selection.HasSelection)
         {
             _selectedScene = null;
-            _selectedItems = [];
+            _selectedItems = null;
+            _selectedActiveItems = null;
             return [];
         }
 
         scene ??= GetEditorSceneData();
 
-        if (_selectedScene == scene && _selectedRevision == _selection.Revision)
+        if (_selectedScene != scene || _selectedRevision != _selection.Revision)
         {
-            return _selectedItems;
+            _selectedScene = scene;
+            _selectedRevision = _selection.Revision;
+            _selectedItems = null;
+            _selectedActiveItems = null;
         }
 
-        _selectedScene = scene;
-        _selectedRevision = _selection.Revision;
-        _selectedItems = _selection.ResolveSelectedItems(scene.ItemLookup, scene.ActiveItemLookup).AsReadOnly();
-        return _selectedItems;
+        return activeOnly
+            ? _selectedActiveItems ??= _selection.ResolveSelectedItems(scene.ActiveItemLookup).AsReadOnly()
+            : _selectedItems ??= _selection.ResolveSelectedItems(scene.ItemLookup, scene.ActiveItemLookup).AsReadOnly();
     }
 
     internal IEnumerable<ObjectSnapshot> ResolveExplicitlySelectedObjects()
@@ -101,7 +105,7 @@ internal sealed class EditorSceneState
             bool persistentChanged = _editorSceneData.PersistentRevision != revisions.Persistent;
             IReadOnlyList<SceneItemSnapshot> items = persistentChanged ? _sceneItemService.GetPlacedItems() : [];
             IReadOnlyDictionary<Guid, SceneItemSnapshot> itemLookup = persistentChanged
-                ? items.ToDictionary(static entry => entry.Id)
+                ? _sceneItemService.GetPlacedItemsById()
                 : _editorSceneData.ItemLookup;
             IReadOnlyList<ObjectSnapshot> objects = persistentChanged ? [.. items.OfType<ObjectSnapshot>()] : _editorSceneData.Objects;
             IReadOnlyList<SceneItemSnapshot> activeItems = _sceneItemService.GetActiveItems();

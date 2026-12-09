@@ -12,6 +12,9 @@ internal readonly record struct SceneGeometryRaycastTarget(
     Vector3 BoundsCenter,
     float BoundsRadius);
 
+[StructLayout(LayoutKind.Auto)]
+internal readonly record struct SceneSurfaceGeometryTarget(Guid ItemId, SceneGeometryRaycastTarget RaycastTarget);
+
 internal static class SceneGeometryRaycaster
 {
     private const float TriangleEpsilon = 0.000001f;
@@ -36,6 +39,26 @@ internal static class SceneGeometryRaycaster
             Vector3.Transform(geometry.BoundsCenter, worldTransform),
             geometry.BoundsRadius * ResolveBoundingScale(worldTransform));
         return true;
+    }
+
+    public static bool TryRaycastNearest(ReadOnlySpan<SceneSurfaceGeometryTarget> targets, ScenePointerRay ray,
+        float maxDistance, out SceneSurfaceHit hit)
+    {
+        hit = SceneSurfaceHit.Empty;
+        if (targets.IsEmpty || !NumericsUtility.TryNormalize(ray.Direction, out var direction))
+            return false;
+
+        ray = ray with { Direction = direction };
+        float closest = SceneRaycastMath.ResolveMaxDistance(maxDistance);
+        foreach (ref readonly var target in targets)
+        {
+            if (!TryRaycastNormalized(target.RaycastTarget, ray, closest, out var candidate))
+                continue;
+
+            closest = candidate.Distance;
+            hit = candidate with { Source = SceneSurfaceHitSource.ItemGeometry, TargetItemId = target.ItemId };
+        }
+        return hit.HasItemTarget;
     }
 
     public static bool TryRaycastNormalized(

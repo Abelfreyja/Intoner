@@ -124,8 +124,8 @@ internal interface ISceneSelectionGeometryProvider
     /// <summary> resolves triangle geometry for one model path </summary>
     bool TryGetGeometry(string modelPath, out SceneSelectionGeometry geometry);
 
-    /// <summary> resolves triangle geometry and schedules acceleration for repeated raycasts </summary>
-    bool TryGetRaycastGeometry(string modelPath, out SceneSelectionGeometry geometry);
+    /// <summary> requests cached triangle geometry and schedules acceleration for repeated raycasts </summary>
+    Task<SceneSelectionGeometry?> GetRaycastGeometryAsync(string modelPath);
 
     /// <summary> starts background preparation and reports readiness without waiting for file reads or acceleration </summary>
     SceneGeometryAvailability RequestRaycastGeometry(string modelPath, out SceneSelectionGeometry geometry);
