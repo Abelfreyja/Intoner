@@ -93,12 +93,7 @@ internal static class EditorChoiceMenu
         float detailY = titleY + lineHeight + (TextGap * scale);
         if (badges is { Count: > 0 })
         {
-            EditorBadgeRenderer.DrawAt(
-                drawList,
-                badges,
-                textX,
-                detailY,
-                maxRight: textX + textWidth);
+            new EditorBadgeRenderer(badges).DrawAt(drawList, new(textX, detailY), textWidth, new(false));
         }
         else
         {

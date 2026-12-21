@@ -267,20 +267,16 @@ internal sealed partial class CollectionsWorkspace
         float unassignWidth,
         float menuButtonEdge)
     {
-        const int actionCount = 2;
+        var actions = new EditorSegmentedControl(2, EditorSegmentStyle.Action);
         float height = EditorLayout.Scaled(WorkspaceStyle.HeaderActionHeight);
         bool canAssign = collection is not null
             && SceneEditorCommands.HasObjectCollectionAssignmentChange(selectedSnapshots, collection.Record.CollectionId);
-        if (EditorSegmentedControl.DrawActionSegment(
-                "##objectCollectionAssignSelection",
-                FontAwesomeIcon.MousePointer,
-                "Assign",
-                canAssign,
-                ResolveObjectCollectionAssignmentTooltip(collection, selectedSnapshots, canAssign),
-                ThemeColors.AccentPrimary,
-                new Vector2(assignWidth, height),
-                0,
-                actionCount)
+        if (actions.Draw(0, new(assignWidth, height), new("##objectCollectionAssignSelection", ThemeColors.AccentPrimary, "Assign")
+            {
+                Icon = FontAwesomeIcon.MousePointer,
+                Enabled = canAssign,
+                Tooltip = ResolveObjectCollectionAssignmentTooltip(collection, selectedSnapshots, canAssign),
+            })
             && collection is not null)
         {
             _sceneCommands.ApplyObjectCollectionToSelectedObjects(collection.Record.CollectionId, selectedSnapshots);
@@ -288,16 +284,12 @@ internal sealed partial class CollectionsWorkspace
 
         ImGui.SameLine(0f, 0f);
         bool canUnassign = SceneEditorCommands.HasAnyObjectCollectionAssignment(selectedSnapshots);
-        if (EditorSegmentedControl.DrawActionSegment(
-                "##objectCollectionUnassignSelection",
-                FontAwesomeIcon.Unlink,
-                "Unassign",
-                canUnassign,
-                ResolveObjectCollectionUnassignmentTooltip(selectedSnapshots, canUnassign),
-                ThemeColors.AccentOrange,
-                new Vector2(unassignWidth, height),
-                1,
-                actionCount))
+        if (actions.Draw(1, new(unassignWidth, height), new("##objectCollectionUnassignSelection", ThemeColors.AccentOrange, "Unassign")
+            {
+                Icon = FontAwesomeIcon.Unlink,
+                Enabled = canUnassign,
+                Tooltip = ResolveObjectCollectionUnassignmentTooltip(selectedSnapshots, canUnassign),
+            }))
         {
             _sceneCommands.UnassignObjectCollections(selectedSnapshots);
         }
@@ -574,7 +566,7 @@ internal sealed partial class CollectionsWorkspace
                 ? resolvedCollection
                 : null;
         IReadOnlyList<ObjectSnapshot> selectedSnapshots = placedSnapshots
-            .Where(snapshot => _interaction.Selection.Contains(snapshot.Id))
+            .Where(snapshot => _interaction.Selection.Items.Includes(snapshot.Id))
             .ToList();
         IReadOnlyList<ObjectSnapshot> assignedSnapshots = selectedCollection is null
             ? []

@@ -2,7 +2,6 @@ using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using Intoner.Logging;
 using Intoner.Objects.Models;
@@ -157,15 +156,8 @@ namespace Intoner.Objects.Interop
         public ObjectNativeOwnership.Scope EnterCreation(FurnitureNativeInstance root)
             => _ownership.EnterCreation(root);
 
-        internal void AttachRoot(FurnitureNativeInstance root, SharedGroupLayoutInstance* instance)
-        {
-            if (!_ownership.Contains((ILayoutInstance*)instance, root))
-            {
-                throw new InvalidOperationException("furniture ownership was not initialized");
-            }
-
-            root.Instance = instance;
-        }
+        internal bool IsRootRegistered(FurnitureNativeInstance root)
+            => _ownership.Contains((ILayoutInstance*)root.Instance, root);
 
         public bool CanCreateBg(BgObjectModel model)
             => !NeedsBgCollider(model.ColliderDefinition, model.CameraCollision) || IsBgAvailable;
@@ -326,16 +318,11 @@ namespace Intoner.Objects.Interop
 
         internal void DestroyRoot(FurnitureNativeInstance root)
         {
-            SharedGroupLayoutInstance* instance = root.TakeInstance();
-            _ownership.RemoveOwner(root);
-
-            if (instance == null)
+            if (_ownership.RemoveOwner(root))
             {
-                return;
+                using ObjectNativeOwnership.Scope scope = _ownership.EnterInstance((ILayoutInstance*)root.Instance);
+                _nativeBindings.Furniture.Destroy(root);
             }
-
-            using ObjectNativeOwnership.Scope scope = _ownership.EnterInstance((ILayoutInstance*)instance);
-            _nativeBindings.Furniture.Destroy(instance);
         }
 
         protected override void DisposeCore()

@@ -36,9 +36,8 @@ internal sealed unsafe class ObjectNativeBindings
         public bool IsAvailable => _create != null && _destroy != null;
         public long SlotReleaseRevision { get; private set; }
 
-        public FurnitureCreateResult Create(Transform* transform, byte* path, out SharedGroupLayoutInstance* instance)
+        public FurnitureCreateResult Create(Transform* transform, byte* path, FurnitureNativeInstance owner)
         {
-            instance = null;
             LayoutWorld* world = LayoutWorld.Addresses.Instance.Value != 0 ? LayoutWorld.Instance() : null;
 
             if (world == null || world->GlobalLayout == null)
@@ -55,13 +54,15 @@ internal sealed unsafe class ObjectNativeBindings
 
             try
             {
-                instance = _create(-1, key, transform, path, null, 1, 0, HelperSubtype, 0, 0);
-                return instance == null ? FurnitureCreateResult.Failed : FurnitureCreateResult.Created;
+                owner.Reserve(world->GlobalLayout, key);
+                owner.Instance = _create(-1, key, transform, path, null, 1, 0, HelperSubtype, 0, 0);
+                return owner.Instance == null ? FurnitureCreateResult.Failed : FurnitureCreateResult.Created;
             }
             finally
             {
-                if (instance == null)
+                if (owner.Instance == null)
                 {
+                    owner.ReleaseKey();
                     _liveKeys.Remove(key);
                 }
             }
@@ -109,12 +110,15 @@ internal sealed unsafe class ObjectNativeBindings
             return false;
         }
 
-        public void Destroy(SharedGroupLayoutInstance* instance)
+        public void Destroy(FurnitureNativeInstance owner)
         {
-            uint key = ((ILayoutInstance*)instance)->Id.InstanceKey;
-            _destroy(&instance, 0);
+            SharedGroupLayoutInstance* instance = owner.TakeInstance();
+            if (owner.OwnsRoot(instance))
+            {
+                _destroy(&instance, 0);
+            }
 
-            if (_liveKeys.Remove(key))
+            if (_liveKeys.Remove(owner.ReleaseKey()))
             {
                 ++SlotReleaseRevision;
             }
@@ -172,11 +176,13 @@ internal sealed unsafe class ObjectNativeBindings
 
     public ObjectNativeBindings(ILogger<ObjectNativeBindings> logger, ISigScanner sigScanner)
     {
-        _logger = logger;
+        _logger   = logger;
+        BgObjects = new(NativeAddressResolver.TryResolveStaticPointerSlot(logger, sigScanner, IntonerSignatures.BgObjectBoundsManager));
         Furniture = CreateFurnitureBinding(sigScanner);
-        Vfx = CreateVfxBinding(sigScanner);
+        Vfx       = CreateVfxBinding(sigScanner);
     }
 
+    public BgObjectSceneInterop BgObjects { get; }
     public FurnitureBinding Furniture { get; }
     public VfxBinding Vfx { get; }
 

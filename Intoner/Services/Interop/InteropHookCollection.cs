@@ -12,11 +12,15 @@ namespace Intoner.Services.Interop
         private readonly object _lock = new();
         private readonly List<(IDalamudHook Hook, Action Enable, Action Disable)> _hooks = [];
         private int _activeCallbacks;
-        private bool _enabled;
+        private volatile bool _enabled;
         private bool _disabling;
         private bool _activationFailed;
         private bool _disposed;
         private bool _hooksDisposed;
+
+        internal object RegistrationLock => _lock;
+
+        internal bool IsEnabled => _enabled;
 
         public bool IsDisposed
         {
@@ -28,6 +32,10 @@ namespace Intoner.Services.Interop
                 }
             }
         }
+
+        public Hook<TDelegate> CreateRequired<TDelegate>(IGameInteropProvider interop, ISigScanner scanner, NativeRelativeBranchTarget target, TDelegate detour)
+            where TDelegate : Delegate
+            => CreateRequired(interop, NativeAddressResolver.TryResolveJmpCallTarget(logger, scanner, target), detour, target.Label);
 
         public Hook<TDelegate> CreateRequired<TDelegate>(IGameInteropProvider interop, nint address, TDelegate detour, string label)
             where TDelegate : Delegate
@@ -62,6 +70,35 @@ namespace Intoner.Services.Interop
                 {
                     InteropHookUtility.DisposeHook(logger, hook);
                     throw;
+                }
+            }
+        }
+
+        internal void SetOptionalEnabled(bool enabled, string label, Action register)
+        {
+            lock (_lock)
+            {
+                if (_disposed || _enabled == enabled)
+                    return;
+
+                try
+                {
+                    if (!enabled)
+                    {
+                        Disable();
+                        return;
+                    }
+
+                    if (_hooks.Count == 0)
+                        register();
+
+                    if (!Enable())
+                        throw new InvalidOperationException($"Could not enable {label}.");
+                }
+                catch (Exception error)
+                {
+                    TryDispose();
+                    DiagnosticLog.Write(logger, LogLevel.Warning, error, "{Setting} is unavailable", label);
                 }
             }
         }
@@ -115,9 +152,9 @@ namespace Intoner.Services.Interop
                 _disabling = true;
                 try
                 {
+                    _enabled = false;
                     DrainCallbacks();
                     bool disabled = DisableHooks();
-                    _enabled = false;
                     DrainCallbacks();
 
                     if (!disabled)
@@ -157,14 +194,23 @@ namespace Intoner.Services.Interop
         [SuppressMessage("Major Code Smell", "S3877", Justification = "Owners must detect failed native hook cleanup before releasing callback state")]
         public void Dispose()
         {
+            if (!TryDispose())
+            {
+                throw new InvalidOperationException("native hooks could not be disposed");
+            }
+        }
+
+        private bool TryDispose()
+        {
             lock (_lock)
             {
                 if (_hooksDisposed)
                 {
-                    return;
+                    return true;
                 }
 
                 _disposed = true;
+                _enabled = false;
 
                 DrainCallbacks();
 
@@ -181,11 +227,7 @@ namespace Intoner.Services.Interop
                 }
 
                 _hooksDisposed = _hooks.Count == 0;
-
-                if (!_hooksDisposed)
-                {
-                    throw new InvalidOperationException("native hooks could not be disposed");
-                }
+                return _hooksDisposed;
             }
         }
 

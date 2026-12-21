@@ -140,7 +140,7 @@ internal sealed class InspectorModelEditor(
         _soundByAsset.Clear();
         return models.Matching(item =>
         {
-            (string Path, string CollectionId) key = (ObjectSnapshotUtility.GetDeclaredRootResourcePath(item.Model), item.CollectionId);
+            (string Path, string CollectionId) key = (item.Model.RootResourcePath, item.CollectionId);
 
             if (!_soundByAsset.TryGetValue(key, out bool hasSound))
             {

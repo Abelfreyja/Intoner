@@ -56,11 +56,11 @@ internal sealed class WorldAssetPickerBrowser(EditorWorldPicker picker)
 
         float scale = ImGuiHelpers.GlobalScale;
         float gap = 6f * scale;
-        float width = EditorSegmentedControl.ResolveSegmentWidth(ImGui.GetContentRegionAvail().X - HeaderHeight - gap, 2);
+        var tabs = new EditorSegmentedControl(2) { ShowSelectionIndicator = false };
+        var tabSize = new Vector2(tabs.SegmentWidth(ImGui.GetContentRegionAvail().X - HeaderHeight - gap), HeaderHeight);
         using var spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(gap, RowGap));
         bool changed = false;
-        if (EditorSegmentedControl.DrawSegment("nearby", null, "Nearby", _nearbyLabel, !_recent, true,
-                string.Empty, ThemeColors.AccentPrimary, new Vector2(width, HeaderHeight), 0, 2, showSelectionIndicator: false))
+        if (tabs.Draw(0, tabSize, new("nearby", ThemeColors.AccentPrimary, "Nearby") { Count = _nearbyLabel, Selected = !_recent }))
         {
             changed = _recent;
             _recent = false;
@@ -72,8 +72,7 @@ internal sealed class WorldAssetPickerBrowser(EditorWorldPicker picker)
         }
 
         ImGui.SameLine(0f, EditorSegmentedControl.Spacing);
-        if (EditorSegmentedControl.DrawSegment("recent", null, "Recent", _recentLabel, _recent, true,
-                string.Empty, ThemeColors.AccentPrimary, new Vector2(width, HeaderHeight), 1, 2, showSelectionIndicator: false))
+        if (tabs.Draw(1, tabSize, new("recent", ThemeColors.AccentPrimary, "Recent") { Count = _recentLabel, Selected = _recent }))
         {
             changed = !_recent;
             _recent = true;
@@ -82,8 +81,8 @@ internal sealed class WorldAssetPickerBrowser(EditorWorldPicker picker)
         ImGui.SameLine(0f, gap);
         FontAwesomeIcon distanceIcon = state.NearbyFromCamera ? FontAwesomeIcon.Camera : FontAwesomeIcon.User;
 
-        if (EditorSegmentedControl.DrawCompactActionSegment("distanceOrigin", distanceIcon, !_recent, string.Empty,
-                ThemeColors.AccentPrimary, new Vector2(HeaderHeight), 0, 1, emphasized: false))
+        if (new EditorSegmentedControl(1, EditorSegmentStyle.Compact).Draw(0, new(HeaderHeight),
+                new("distanceOrigin", ThemeColors.AccentPrimary) { Icon = distanceIcon, Enabled = !_recent }))
         {
             picker.ToggleNearbyOrigin();
             changed = true;
@@ -162,13 +161,14 @@ internal sealed class WorldAssetPickerBrowser(EditorWorldPicker picker)
                     _rows.Add(sourceIndex, row);
                 }
 
-                if (EditorContextMenu.DrawItem(SceneItemPresentation.ResolveObjectKindIcon(row.Asset.Kind), row.Name,
-                        selected: row.Asset.InstanceId == state.SelectedInstanceId, id: row.Id,
-                        tooltip: row.Asset.Path, constrainWidth: true, badges: row.Badges,
-                        accent: ThemeColors.AccentPrimary, closeOnActivation: false))
+                var item = new EditorContextMenu.Item(SceneItemPresentation.ResolveObjectKindIcon(row.Asset.Kind), row.Name)
                 {
+                    Id = row.Id, Selected = row.Asset.InstanceId == state.SelectedInstanceId,
+                    Tooltip = row.Asset.Path, Badges = row.Badges, Accent = ThemeColors.AccentPrimary,
+                };
+
+                if (item.DrawInList())
                     picker.Select(row.Asset);
-                }
 
                 if (!_recent && ImGui.IsItemHovered())
                 {

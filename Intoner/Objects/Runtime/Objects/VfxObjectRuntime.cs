@@ -17,11 +17,10 @@ internal sealed unsafe class VfxObjectRuntime : DrawObjectRuntime
     private const byte SomeFlagsClearBit3Mask = 0xF7;
 
     private SceneVfxObject* _vfxObject;
-    private readonly ObjectSoundState _sound;
-    private string _vfxPath;
+    private readonly ObjectSoundState                _sound;
+    private readonly ObjectResourceScope             _resource;
     private readonly ObjectNativeBindings.VfxBinding _nativeBinding;
-    private readonly ObjectResourceTracker _resourceTracker;
-    private readonly string _resourceCollectionId;
+    private readonly ObjectResourceTracker           _resourceTracker;
     private bool _needsPlaybackApply;
     private bool _needsVisualReplay = true;
     private long _nextLoopReplayMilliseconds;
@@ -34,13 +33,9 @@ internal sealed unsafe class VfxObjectRuntime : DrawObjectRuntime
         => _needsPlaybackApply
         || _needsVisualReplay
         || HasActiveLoopReplay
-        || (_resourceCollectionId.Length > 0 && !_rootHandleRegistration.IsRegistered);
+        || (_resource.HasCollection && !_rootHandleRegistration.IsRegistered);
 
-    public override nint Address
-        => (nint)_vfxObject;
-
-    protected override DrawObject* DrawObjectPointer
-        => _vfxObject != null ? (DrawObject*)_vfxObject : null;
+    protected override DrawObject* DrawObjectPointer => (DrawObject*)_vfxObject;
 
     internal VfxObjectRuntime(
         IFramework framework,
@@ -48,19 +43,17 @@ internal sealed unsafe class VfxObjectRuntime : DrawObjectRuntime
         ObjectSnapshot snapshot,
         SceneVfxObject* vfxObject,
         ObjectSoundState sound,
-        string vfxPath,
+        ObjectResourceScope resource,
         ObjectNativeBindings.VfxBinding nativeBinding,
-        ObjectResourceTracker resourceTracker,
-        string resourceCollectionId)
+        ObjectResourceTracker resourceTracker)
         : base(framework, logger, snapshot)
     {
-        _vfxObject = vfxObject;
-        _sound = sound;
-        _sound.Enabled = ((VfxModel)snapshot.Model).SoundEnabled;
-        _vfxPath = vfxPath;
-        _nativeBinding = nativeBinding;
+        _vfxObject       = vfxObject;
+        _sound           = sound;
+        _sound.Enabled   = ((VfxModel)snapshot.Model).SoundEnabled;
+        _resource        = resource;
+        _nativeBinding   = nativeBinding;
         _resourceTracker = resourceTracker;
-        _resourceCollectionId = resourceCollectionId;
     }
 
     internal override void Initialize()
@@ -177,7 +170,7 @@ internal sealed unsafe class VfxObjectRuntime : DrawObjectRuntime
             return;
         }
 
-        if (TryGetBounds(out var bounds))
+        if (ObjectSceneInterop.TryGetDrawObjectBounds(DrawObjectPointer, out var bounds))
         {
             var extents = bounds.Max - bounds.Min;
             var radius = MathF.Max(0.75f, MathF.Max(extents.X, MathF.Max(extents.Y, extents.Z)) * 0.5f);
@@ -205,7 +198,7 @@ internal sealed unsafe class VfxObjectRuntime : DrawObjectRuntime
         }
 
         nint address = (nint)_vfxObject;
-        string vfxPath = _vfxPath;
+        string vfxPath = _resource.ResolvedPath;
         ObjectResourceLog.Write(() => Logger.LogInformation(
             "destroying vfx 0x{Address:X} using path {VfxPath}",
             (ulong)address,
@@ -216,7 +209,6 @@ internal sealed unsafe class VfxObjectRuntime : DrawObjectRuntime
         DestroyNative((DrawObject*)_vfxObject);
 
         _vfxObject = null;
-        _vfxPath = string.Empty;
         _needsPlaybackApply = false;
         _needsVisualReplay = false;
         _nextLoopReplayMilliseconds = 0;
@@ -340,16 +332,7 @@ internal sealed unsafe class VfxObjectRuntime : DrawObjectRuntime
 
     private void UpdateRegisteredRootHandle()
     {
-        if (_vfxObject == null || _resourceCollectionId.Length == 0)
-        {
-            _rootHandleRegistration.Clear(_resourceTracker);
-            return;
-        }
-
-        var currentRootHandle = (nint)ObjectSceneInterop.GetVfxResourceHandle(_vfxObject);
-        _rootHandleRegistration.UpdateRootHandle(
-            _resourceTracker,
-            currentRootHandle,
-            new ObjectResourceScope(_resourceCollectionId, _vfxPath));
+        if (_resource.HasCollection && _vfxObject != null)
+            _rootHandleRegistration.UpdateRootHandle(_resourceTracker, (nint)ObjectSceneInterop.GetVfxResourceHandle(_vfxObject), _resource);
     }
 }

@@ -222,7 +222,7 @@ internal sealed class EditorWorkspaceHost
                 _editorOverlayLayer.DrawChildPanel("##objectCatalogPanel", Vector2.Zero, true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse, () => _create.DrawBrowser(frame.Catalog), transparentBackground: false);
                 break;
             case WorkspaceMode.PlacedInspector:
-                _editorOverlayLayer.DrawChildPanel("##objectListPanel", Vector2.Zero, false, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse, () => _sceneWorkspace.DrawObjectListPanel(frame.Scene.Objects, frame.Scene.Displays, frame.Scene.ActiveObjectIds, frame.Scene.ActiveItemLookup));
+                _editorOverlayLayer.DrawChildPanel("##objectListPanel", Vector2.Zero, false, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse, () => _sceneWorkspace.DrawObjectListPanel(frame.Scene));
                 break;
             case WorkspaceMode.LayoutManager:
                 _editorOverlayLayer.DrawChildPanel("##objectLayoutListPanel", Vector2.Zero, false, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse, () => _layouts.DrawLayoutListPanel(frame.Layouts, frame.CreationLayoutId));
@@ -290,6 +290,7 @@ internal sealed class EditorWorkspaceHost
         ReadOnlySpan<WorkspaceModeAction> actions = showDebugTab
             ? WorkspaceModeActionsWithDebug
             : WorkspaceModeActions;
+        var button = new EditorSegmentedControl(1, EditorSegmentStyle.Emphasized);
         Span<float> widths = stackalloc float[actions.Length];
         ResolveWorkspaceModeActionWidths(actions, widths, ImGui.GetContentRegionAvail().X);
 
@@ -301,9 +302,12 @@ internal sealed class EditorWorkspaceHost
                 ImGui.SameLine();
             }
 
-            if (!EditorSegmentedControl.DrawSegment(action.Id, action.Icon, action.Label, null,
-                    _workspaceMode == action.Mode, true, action.Label, ThemeColors.AccentPrimary,
-                    new Vector2(widths[actionIndex], ImGui.GetFrameHeight()), 0, 1, rounding: 5f, showSelectionIndicator: false, background: EditorSegmentBackground.Emphasized))
+            if (!button.Draw(0, new(widths[actionIndex], ImGui.GetFrameHeight()), new(action.Id, ThemeColors.AccentPrimary, action.Label)
+                {
+                    Icon = action.Icon,
+                    Selected = _workspaceMode == action.Mode,
+                    Tooltip = action.Label,
+                }))
             {
                 continue;
             }

@@ -111,13 +111,15 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
     [ThreadStatic] private static nint _activeResourceHandle;
 
     private readonly ILogger<ObjectMemoryResourceService> _logger;
-    private readonly ObjectTextureLodService _lodService;
-    private readonly ObjectMemoryResourceRegistry _registry;
-    private readonly ObjectResourceReadBindings _readBindings;
-    private readonly DisposalState _disposeState = new();
+    private readonly ObjectTextureLodService              _lodService;
+    private readonly ObjectMemoryResourceRegistry         _registry;
+    private readonly ObjectResourceReadBindings           _readBindings;
+
+    private readonly DisposalState        _disposeState = new();
     private readonly InteropHookCollection _hooks;
+
     private readonly Hook<ClientFileDescriptor.Delegates.Read>? _fileDescriptorReadHook;
-    private readonly Hook<ResourceHandle.Delegates.Read>? _modelResourceReadHook;
+    private readonly Hook<ResourceHandle.Delegates.Read>?       _modelResourceReadHook;
 
     public ObjectMemoryResourceService(
         ILogger<ObjectMemoryResourceService> logger,
@@ -127,25 +129,28 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
         IGameInteropProvider gameInteropProvider,
         ISigScanner sigScanner)
     {
-        _logger = logger;
-        _lodService = lodService;
-        _registry = registry;
+        _logger       = logger;
+        _lodService   = lodService;
+        _registry     = registry;
         _readBindings = readBindings;
-        _hooks = new InteropHookCollection(logger);
+        _hooks        = new InteropHookCollection(logger);
 
         try
         {
-            _fileDescriptorReadHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<ClientFileDescriptor.Delegates.Read>(
-                logger,
-                gameInteropProvider,
-                IntonerSignatures.ResourceFileDescriptorRead,
-                FileDescriptorReadDetour));
-            _modelResourceReadHook = _hooks.Add(InteropHookUtility.CreateHook<ResourceHandle.Delegates.Read>(
-                logger,
-                gameInteropProvider,
-                sigScanner,
-                IntonerSignatures.ResourceMemoryModelRead,
-                ModelResourceReadDetour));
+            lock (_hooks.RegistrationLock)
+            {
+                _fileDescriptorReadHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<ClientFileDescriptor.Delegates.Read>(
+                    logger,
+                    gameInteropProvider,
+                    IntonerSignatures.ResourceFileDescriptorRead,
+                    FileDescriptorReadDetour));
+                _modelResourceReadHook  = _hooks.Add(InteropHookUtility.CreateHook<ResourceHandle.Delegates.Read>(
+                    logger,
+                    gameInteropProvider,
+                    sigScanner,
+                    IntonerSignatures.ResourceMemoryModelRead,
+                    ModelResourceReadDetour));
+            }
         }
         catch
         {
@@ -257,19 +262,11 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
     }
 
     public void Dispose()
-    {
-        if (!_disposeState.TryBeginDispose() && _hooks.IsDisposed)
+        => _disposeState.DisposeOnce(() =>
         {
-            return;
-        }
-
-        _hooks.Dispose();
-
-        if (_hooks.IsDisposed)
-        {
+            _hooks.Dispose();
             _registry.Clear();
-        }
-    }
+        });
 
     private bool IsDisposing
         => _disposeState.IsDisposing;

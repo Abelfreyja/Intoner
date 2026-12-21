@@ -6,6 +6,7 @@ using Intoner.Objects.UI.Services;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
 using Microsoft.Extensions.Logging;
+using System.Collections.Immutable;
 using ObjectPasteDestination = Intoner.Objects.Api.ObjectPasteDestination;
 
 namespace Intoner.Objects.UI;
@@ -44,30 +45,28 @@ internal sealed partial class SceneEditorCommands
         _logger                    = logger;
     }
 
-    internal bool TryCutPlacedFolderToClipboard(Guid? layoutId, string folderPath, IReadOnlyList<ObjectSnapshot> objects)
+    internal bool CopyPlacedFolder(Guid? layoutId, string folderPath, bool cut)
     {
-        IReadOnlyList<SceneItemSnapshot> items = [.. objects, .. _sceneView.GetPlacedGroups().Where(group => group.LayoutId == layoutId
-            && ObjectFolderUtility.IsSameOrDescendant(group.FolderPath, folderPath))];
-        if (!_objectClipboard.CopyFolder(layoutId, folderPath, items))
+        _interaction.CommitPendingHistory();
+        SceneContentState before = _sceneView.CaptureContent([layoutId], includeItems: true);
+        var items = before.GetFolderItems(layoutId, folderPath);
+
+        if (!before.ContainsOwner(layoutId)
+            || cut && ObjectFolderUtility.EnvironmentsInFolder(before[layoutId].Environments, folderPath).Any(static preset => preset.Locked)
+            || !_objectClipboard.CopyFolder(layoutId, folderPath, items, before))
         {
             return false;
         }
 
-        ObjectFolderSceneState beforeFolderState = _objectFolderService.CaptureSceneState();
-        ObjectFolderSceneState afterFolderState = ObjectFolderSceneStateUtility.RemoveFolderSubtree(
-            beforeFolderState,
-            layoutId,
-            folderPath);
-        Guid[] selectionBefore = _interaction.CaptureSelection();
-        return _historyCoordinator.TryApplyFolderChange(
-            SceneHistoryKind.Remove,
-            "Cut Folder",
-            items,
-            [],
-            beforeFolderState,
-            afterFolderState,
-            [],
-            selectionBefore);
+        if (!cut)
+            return true;
+
+        SceneContentState after = ObjectFolderEdits.RemoveFolderSubtree(before, layoutId, folderPath);
+        SceneEdit change = new(SceneLayoutChange.Between(before, after))
+        {
+            ItemChanges = items.Select(static item => new SceneItemSnapshotChange(item, null)).ToArray(),
+        };
+        return _historyCoordinator.TryApplySceneEdit(SceneHistoryKind.Remove, "Cut Folder", change, SceneSelectionSnapshot.Empty);
     }
 
     internal bool PasteObjectsFromClipboard(ObjectPasteDestination destination)
@@ -75,39 +74,105 @@ internal sealed partial class SceneEditorCommands
 
     internal bool PasteObjectsFromClipboard(Guid? layoutId, ObjectPasteDestination destination)
     {
-        ObjectFolderSceneState beforeFolderState = _objectFolderService.CaptureSceneState();
+        _historyCoordinator.CommitPendingInspectorEdits();
+        SceneContentState before = _sceneView.CaptureContent([layoutId]);
         if (!TryReadClipboardImport(layoutId, destination, out ObjectTransferImport import))
         {
             return false;
         }
 
-        ObjectFolderSceneState afterFolderState = ObjectFolderSceneStateUtility.AddFolders(
-            beforeFolderState,
-            layoutId,
-            import.Folders);
-        Guid[] selectionBefore = _interaction.CaptureSelection();
-        IReadOnlyList<SceneItemSnapshot> importedItems = [.. import.Objects, .. import.Groups];
-        Guid[] createdIds = importedItems.Where(static item => item is not ObjectSnapshot { GroupId: not null })
-            .Select(static snapshot => snapshot.Id).ToArray();
-        string title = ResolvePasteHistoryTitle(import, destination);
-        return _historyCoordinator.TryApplyFolderChange(
-            SceneHistoryKind.Import,
-            title,
-            [],
-            importedItems,
-            beforeFolderState,
-            afterFolderState,
-            createdIds,
-            selectionBefore);
+        return PlaceContent(layoutId, before, import, SceneHistoryKind.Import, ResolvePasteHistoryTitle(import, destination));
     }
 
-    internal bool CutObjectsToClipboard(IReadOnlyList<SceneItemSnapshot> snapshots)
-        => _objectClipboard.CopyObjects(snapshots)
-        && _historyCoordinator.TryRemoveSceneItems(snapshots);
+    private bool PlaceContent(Guid? layoutId, SceneContentState before, ObjectSceneContent content,
+        SceneHistoryKind kind, string title)
+    {
+        var change = SceneEdit.Place(before, layoutId, content);
+        var selection = _interaction.Selection.ForPlacement(layoutId, content);
+        return _historyCoordinator.TryApplySceneEdit(kind, title, change, selection);
+    }
+
+    internal bool CanPasteSceneItems => _objectClipboard.CanPasteObjects();
+
+    internal bool CopySelection(IReadOnlyList<SceneItemSnapshot> items, bool cut)
+    {
+        if (items.Count == 0 && _interaction.Selection.Environments.Count > 0)
+            return cut ? RemoveSelectedEnvironments(cut: true) : CopyEnvironments();
+
+        return _objectClipboard.CopyObjects(items) && (!cut || _historyCoordinator.TryRemoveSceneItems(items));
+    }
+
+    internal bool CopyEnvironments(SceneEnvironmentEdit? lockedRow = null)
+        => CopyEnvironmentEntries(PrepareEnvironmentAction(lockedRow));
+
+    internal ImmutableArray<SceneEnvironmentEdit> PrepareEnvironmentAction(SceneEnvironmentEdit? lockedRow = null)
+    {
+        _interaction.CommitPendingHistory();
+        return lockedRow is { } row ? [row] : _interaction.Selection.Environments.Resolve(_sceneView).Entries;
+    }
+
+    internal bool RemoveSelectedEnvironments(bool cut = false)
+    {
+        var targets = CaptureEnvironmentSelection(out var before);
+        if (targets.IsEmpty || cut && !CopyEnvironmentEntries(targets))
+            return false;
+
+        var after = before.RemoveEnvironments(targets);
+        string title = ResolveEnvironmentActionTitle(cut ? "Cut" : "Delete", targets.Length);
+
+        return _historyCoordinator.TryApplySceneEdit(SceneHistoryKind.Remove, title, new(SceneLayoutChange.Between(before, after)), SceneSelectionSnapshot.Empty);
+    }
+
+    private bool CopyEnvironmentEntries(IReadOnlyList<SceneEnvironmentEdit> targets)
+        => targets.Count > 0 && _objectClipboard.CopyEnvironments(targets.Select(static edit => edit.Before).ToArray());
+
+    internal bool DuplicateEnvironments(SceneEnvironmentEdit? lockedRow = null)
+    {
+        var targets = CaptureEnvironmentSelection(out var before, lockedRow);
+        if (targets.IsEmpty)
+            return false;
+
+        var after = before.DuplicateEnvironments(targets, out var copies);
+        string title = ResolveEnvironmentActionTitle("Duplicate", copies.Length);
+        var selectionAfter = lockedRow.HasValue ? null : SceneSelectionSnapshot.ForEnvironments(copies);
+        return _historyCoordinator.TryApplySceneEdit(SceneHistoryKind.Create, title, new(SceneLayoutChange.Between(before, after)), selectionAfter);
+    }
+
+    internal bool MoveSelectedEnvironments(Guid? destination, string folder)
+    {
+        var targets = CaptureEnvironmentSelection(out var before, lockedRow: null, destination);
+        if (targets.IsEmpty || !before.ContainsOwner(destination))
+            return false;
+
+        var (after, ids) = before.MoveEnvironments(targets, destination, folder);
+        var selection = SceneSelectionSnapshot.ForEnvironments(ids.Select(id => (destination, id)));
+        string title = ResolveEnvironmentActionTitle("Move", targets.Length);
+        return _historyCoordinator.TryApplySceneEdit(SceneHistoryKind.Organization, title, new(SceneLayoutChange.Between(before, after)), selection);
+    }
+
+    private ImmutableArray<SceneEnvironmentEdit> CaptureEnvironmentSelection(out SceneContentState state,
+        SceneEnvironmentEdit? lockedRow = null, params Guid?[] destinations)
+    {
+        _interaction.CommitPendingHistory();
+        if (lockedRow is { } row)
+        {
+            state = _sceneView.CaptureContent([row.LayoutId]);
+            return state[row.LayoutId].Environments.Contains(row.Before) ? [row] : [];
+        }
+
+        var rows = _interaction.Selection.Environments.Ids;
+        var captured = _sceneView.CaptureContent(rows.Select(static row => row.LayoutId).Concat(destinations));
+        state = captured;
+        var selection = new EnvironmentSelection(rows, owner => captured[owner].Environments);
+        return selection.Complete.Entries;
+    }
+
+    private static string ResolveEnvironmentActionTitle(string action, int count)
+        => $"{action} {(count == 1 ? "Environment" : "Environments")}";
 
     private bool TryReadClipboardImport(Guid? layoutId, ObjectPasteDestination destination, out ObjectTransferImport import)
         => _objectClipboard.TryPasteObjects(_sceneView.GetCurrentLocationContext(), layoutId,
-            _sceneView.GetPlacedFolders(layoutId), destination, out import);
+            _sceneView.GetDestinationFolders(layoutId), destination, out import);
 
     private static string ResolvePasteHistoryTitle(
         ObjectTransferImport import,
@@ -118,6 +183,9 @@ internal sealed partial class SceneEditorCommands
             return "Paste Folder";
         }
 
+        if (import.Environments.Length > 0 && import.Objects.Count == 0 && import.Groups.Count == 0)
+            return ResolveEnvironmentActionTitle("Paste", import.Environments.Length);
+
         return import.Objects.Count == 1 ? "Paste Object" : "Paste Objects";
     }
 
@@ -125,17 +193,14 @@ internal sealed partial class SceneEditorCommands
     {
         var sanitizedFolderPath = ObjectFolderUtility.SanitizeFolderPath(folderPath);
         if (string.IsNullOrEmpty(sanitizedFolderPath)
-         || _sceneView.GetPlacedFolders(layoutId).Any(folder => string.Equals(
-             folder,
-             sanitizedFolderPath,
-             StringComparison.OrdinalIgnoreCase)))
+            || _sceneView.GetPlacedFolders(layoutId).Contains(sanitizedFolderPath, StringComparer.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        var beforeState = _objectFolderService.CaptureSceneState();
-        var afterState = ObjectFolderSceneStateUtility.AddFolder(beforeState, layoutId, sanitizedFolderPath);
-        return _historyCoordinator.TryApplyFolderChange(SceneHistoryKind.Organization, "Create Folder", [], [], beforeState, afterState);
+        var beforeState = _sceneView.CaptureContent([layoutId]);
+        var afterState = ObjectFolderEdits.AddFolder(beforeState, layoutId, sanitizedFolderPath);
+        return _historyCoordinator.TryApplySceneEdit(SceneHistoryKind.Organization, "Create Folder", new(SceneLayoutChange.Between(beforeState, afterState)));
     }
 
     internal bool TryRenameFolderWithHistory(Guid? layoutId, string sourceFolderPath, string nextFolderPath)
@@ -144,36 +209,15 @@ internal sealed partial class SceneEditorCommands
         var sanitizedNextFolderPath = ObjectFolderUtility.SanitizeFolderPath(nextFolderPath);
         if (string.IsNullOrEmpty(sanitizedSourceFolderPath)
             || string.IsNullOrEmpty(sanitizedNextFolderPath)
-            || string.Equals(sanitizedSourceFolderPath, sanitizedNextFolderPath, StringComparison.OrdinalIgnoreCase)
-            || ObjectFolderUtility.IsDescendantOf(sanitizedNextFolderPath, sanitizedSourceFolderPath)
-            || _sceneView.GetPlacedFolders(layoutId).Any(folder => string.Equals(
-                folder,
-                sanitizedNextFolderPath,
-                StringComparison.OrdinalIgnoreCase)
-                && !ObjectFolderUtility.IsSameOrDescendant(folder, sanitizedSourceFolderPath)))
+            || ObjectFolderUtility.IsSameOrDescendant(sanitizedNextFolderPath, sanitizedSourceFolderPath)
+            || _sceneView.GetPlacedFolders(layoutId).Contains(sanitizedNextFolderPath, StringComparer.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        var beforeFolderState = _objectFolderService.CaptureSceneState();
-        var afterFolderState = ObjectFolderSceneStateUtility.RenameFolder(beforeFolderState, layoutId, sanitizedSourceFolderPath, sanitizedNextFolderPath);
-        IReadOnlyList<ObjectSceneItemSnapshot> beforeSnapshots = GetFolderItems(layoutId, sanitizedSourceFolderPath);
-        IReadOnlyList<ObjectSceneItemSnapshot> requestedSnapshots = beforeSnapshots
-            .Select(snapshot => snapshot with
-            {
-                FolderPath = ObjectFolderUtility.RebaseFolderPath(
-                    snapshot.FolderPath,
-                    sanitizedSourceFolderPath,
-                    sanitizedNextFolderPath),
-            })
-            .ToList();
-        return _historyCoordinator.TryApplyFolderChange(
-            SceneHistoryKind.Organization,
-            "Rename Folder",
-            beforeSnapshots,
-            requestedSnapshots,
-            beforeFolderState,
-            afterFolderState);
+        var before = _sceneView.CaptureContent([layoutId], includeItems: true);
+        var change = SceneEdit.RenameFolder(before, layoutId, sanitizedSourceFolderPath, sanitizedNextFolderPath);
+        return _historyCoordinator.TryApplySceneEdit(SceneHistoryKind.Organization, "Rename Folder", change);
     }
 
     internal bool TryDissolveFolderWithHistory(Guid? layoutId, string folderPath)
@@ -184,35 +228,13 @@ internal sealed partial class SceneEditorCommands
             return false;
         }
 
-        var beforeFolderState = _objectFolderService.CaptureSceneState();
+        var before = _sceneView.CaptureContent([layoutId], includeItems: true);
         IReadOnlyDictionary<string, string> pathMap = ObjectFolderUtility.CreateDissolveFolderPathMap(
             sanitizedFolderPath,
             _sceneView.GetPlacedFolders(layoutId));
-        var afterFolderState = ObjectFolderSceneStateUtility.DissolveFolder(
-            beforeFolderState,
-            layoutId,
-            sanitizedFolderPath,
-            pathMap);
-        IReadOnlyList<ObjectSceneItemSnapshot> beforeSnapshots = GetFolderItems(layoutId, sanitizedFolderPath);
-        IReadOnlyList<ObjectSceneItemSnapshot> requestedSnapshots = beforeSnapshots
-            .Select(snapshot => snapshot with
-            {
-                FolderPath = ObjectFolderUtility.ApplyFolderPathMap(snapshot.FolderPath, pathMap),
-            })
-            .ToList();
-        return _historyCoordinator.TryApplyFolderChange(
-            SceneHistoryKind.Organization,
-            "Dissolve Folder",
-            beforeSnapshots,
-            requestedSnapshots,
-            beforeFolderState,
-            afterFolderState);
+        var change = SceneEdit.DissolveFolder(before, layoutId, sanitizedFolderPath, pathMap);
+        return _historyCoordinator.TryApplySceneEdit(SceneHistoryKind.Organization, "Dissolve Folder", change);
     }
-
-    private IReadOnlyList<ObjectSceneItemSnapshot> GetFolderItems(Guid? layoutId, string folderPath)
-        => _sceneView.GetPlacedObjectSnapshots().Cast<ObjectSceneItemSnapshot>().Concat(_sceneView.GetPlacedGroups())
-            .Where(snapshot => snapshot.LayoutId == layoutId && ObjectFolderUtility.IsSameOrDescendant(snapshot.FolderPath, folderPath))
-            .ToList();
 
     internal bool TrySetFolderColorWithHistory(Guid? layoutId, string folderPath, string colorValue)
     {
@@ -223,12 +245,12 @@ internal sealed partial class SceneEditorCommands
         }
 
         var sanitizedColorValue = ObjectFolderUtility.SanitizeFolderColorValue(colorValue);
-        var beforeState = _objectFolderService.CaptureSceneState();
-        var afterState = ObjectFolderSceneStateUtility.SetFolderColor(beforeState, layoutId, sanitizedFolderPath, sanitizedColorValue);
+        var beforeState = _sceneView.CaptureContent([layoutId]);
+        var afterState = ObjectFolderEdits.SetFolderColor(beforeState, layoutId, sanitizedFolderPath, sanitizedColorValue);
         var title = string.IsNullOrEmpty(sanitizedColorValue)
             ? "Clear Folder Color"
             : "Set Folder Color";
-        return _historyCoordinator.TryApplyFolderChange(SceneHistoryKind.Organization, title, [], [], beforeState, afterState);
+        return _historyCoordinator.TryApplySceneEdit(SceneHistoryKind.Organization, title, new(SceneLayoutChange.Between(beforeState, afterState)));
     }
 
     internal bool TrySetObjectDestinationWithHistory(IReadOnlyList<SceneItemSnapshot> snapshots, Guid? layoutId, string folderPath)
@@ -239,8 +261,7 @@ internal sealed partial class SceneEditorCommands
 
     private bool TrySetDestination(IReadOnlyList<SceneItemSnapshot> snapshots, Func<ObjectSceneItemSnapshot, Guid?> layout, string folderPath)
     {
-        if (snapshots.Count == 0
-            || snapshots.Any(static snapshot => snapshot is not ObjectSceneItemSnapshot))
+        if (!ObjectOrganizationUtility.AreAllObjects(snapshots))
         {
             return false;
         }
@@ -311,14 +332,8 @@ internal sealed partial class SceneEditorCommands
         => ApplyObjectCollectionToSelectedObjects(string.Empty, snapshots);
 
     internal static bool HasObjectCollectionAssignmentChange(IReadOnlyList<ObjectSnapshot> snapshots, string collectionId)
-    {
-        string normalizedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(collectionId);
-        return snapshots.Any(snapshot => !string.Equals(
-            ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId),
-            normalizedCollectionId,
-            StringComparison.OrdinalIgnoreCase));
-    }
+        => snapshots.Any(snapshot => !ObjectCollectionKeyUtility.Matches(snapshot.CollectionId, collectionId));
 
     internal static bool HasAnyObjectCollectionAssignment(IReadOnlyList<ObjectSnapshot> snapshots)
-        => snapshots.Any(static snapshot => ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId).Length > 0);
+        => snapshots.Any(static snapshot => !string.IsNullOrWhiteSpace(snapshot.CollectionId));
 }

@@ -4,9 +4,7 @@ using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
 using Intoner.Scene;
 using Microsoft.Extensions.Logging;
-using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
 using DrawObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.DrawObject;
-using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
 using SceneBgObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.BgObject;
 
 namespace Intoner.Objects.Runtime;
@@ -14,21 +12,18 @@ namespace Intoner.Objects.Runtime;
 internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
 {
     private SceneBgObject* _bgObject;
-    private readonly BgCollisionInstance _collision;
+    private readonly BgObjectSceneInterop  _bgObjects;
+    private readonly BgCollisionInstance   _collision;
     private readonly IObjectResourceLoader _resourceLoader;
-    private readonly string _collectionId;
+    private readonly string                _collectionId;
     private BgColliderDefinition? _requestedColliderDefinition;
-    private DeferredVisualState _deferredVisualState;
+    private DeferredVisualState<BgObjectModel> _visualState;
     private readonly ObjectResourceTracker _resourceTracker;
-    private readonly string _resourceCollectionId;
-    private string _modelPath;
+    private readonly ObjectResourceScope   _resource;
     private ObjectResourceRegistration _rootHandleRegistration = new();
     private BgObjectSceneInterop.ModelLoadState? _lastModelLoadState;
     private NativeBoundsInput _boundsInput = new();
-    private AxisAlignedBounds _worldBounds;
-    private OrientedBounds _orientedBounds;
-    private bool _worldBoundsValid;
-    private bool _orientedBoundsValid;
+    private ObjectRuntimeBounds _bounds;
 
     public override ObjectKind Kind
         => ObjectKind.BgObject;
@@ -36,34 +31,32 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
     public override bool NeedsFrameworkUpdates
         => true;
 
-    public override nint Address
-        => (nint)_bgObject;
-
-    protected override DrawObject* DrawObjectPointer
-        => _bgObject != null ? (DrawObject*)_bgObject : null;
+    protected override DrawObject* DrawObjectPointer => (DrawObject*)_bgObject;
 
     internal BgObjectRuntime(
         IFramework framework,
         ILogger logger,
         ObjectSnapshot snapshot,
         SceneBgObject* bgObject,
+        BgObjectSceneInterop bgObjects,
         ObjectResourceTracker resourceTracker,
-        ObjectResolvedRootPath resource,
+        ObjectResourceScope resource,
         IObjectResourceLoader resourceLoader,
         CameraCollisionService cameraCollision,
         long? collisionRevision)
         : base(framework, logger, snapshot)
     {
-        _bgObject = bgObject;
+        _bgObject        = bgObject;
+        _bgObjects       = bgObjects;
         _resourceTracker = resourceTracker;
-        _modelPath = resource.ResolvedPath;
-        _resourceCollectionId = resource.ResourceCollectionId;
-        _resourceLoader = resourceLoader;
-        _collectionId = snapshot.CollectionId;
+        _resource        = resource;
+        _resourceLoader  = resourceLoader;
+        _collectionId    = snapshot.CollectionId;
+
         BgObjectModel model = (BgObjectModel)snapshot.Model;
         _requestedColliderDefinition = model.ColliderDefinition;
         _collision = cameraCollision.CreateBg(model, collisionRevision.HasValue ? model.ColliderDefinition : null, snapshot.Transform, snapshot.Visible);
-        _deferredVisualState = new DeferredVisualState();
+        _visualState = new(ApplyRuntimeStateUnsafe, static (model, previous) => model.NeedsVisualState(previous), TryApplyVisualStateUnsafe);
     }
 
     internal override void Initialize()
@@ -80,11 +73,7 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
         }
 
         LogModelLoadState();
-        if (_deferredVisualState.NeedsReplay)
-        {
-            _deferredVisualState.Replay<BgObjectModel>(Snapshot, ApplyRuntimeStateUnsafe, TryApplyVisualStateUnsafe);
-        }
-
+        _visualState.Replay(Snapshot);
         UpdateRegisteredRootHandle();
     }
 
@@ -115,14 +104,9 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
             return ObjectRuntimeUpdateResult.Rejected;
         }
 
-        var applyResult = _deferredVisualState.Apply<BgObjectModel>(
-            snapshot,
-            previousSnapshot,
-            ApplyRuntimeStateUnsafe,
-            static (model, previousModel) => model.NeedsVisualState(previousModel),
-            TryApplyVisualStateUnsafe);
+        _visualState.Apply(snapshot, previousSnapshot);
         UpdateRegisteredRootHandle();
-        return applyResult;
+        return ObjectRuntimeUpdateResult.Applied;
     }
 
     protected override ObjectRuntimeUpdateResult RefreshResourcesUnsafe(ObjectSnapshot snapshot)
@@ -132,7 +116,7 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
             snapshot.CollectionId, scope.Collection, out _);
 
         if (!string.Equals(_collectionId, snapshot.CollectionId, StringComparison.OrdinalIgnoreCase)
-         || (_resourceCollectionId.Length != 0) != (scope.Collection is { Redirects.Count: > 0 })
+         || _resource.HasCollection != (scope.Collection is { Redirects.Count: > 0 })
          || ResourceRevision is not { } loaded || revision is not { } current || current.Primary != loaded.Primary)
         {
             return ObjectRuntimeUpdateResult.RequiresRecreate;
@@ -151,75 +135,35 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
         return ObjectRuntimeUpdateResult.Applied;
     }
 
-    public override (bool World, bool Oriented) GetBounds(out AxisAlignedBounds worldBounds, out OrientedBounds orientedBounds)
+    public override ObjectRuntimeBounds GetBounds()
     {
-        worldBounds = default;
-        orientedBounds = default;
-
-        if (!ObserveBoundsInput())
+        if (!_boundsInput.TryObserve(_bgObject, out NativeBoundsChange change))
         {
-            return (false, false);
+            _bounds = default;
+        }
+        else if (change != NativeBoundsChange.None)
+        {
+            _bounds = base.GetBounds();
+        }
+        else if (!_bounds.World.HasValue || !_bounds.Oriented.HasValue)
+        {
+            _bounds = ReadBounds(_bounds);
         }
 
-        return (TryGetCachedWorldBounds(out worldBounds), TryGetCachedOrientedBounds(out orientedBounds));
-    }
-
-    public override bool TryGetBounds(out AxisAlignedBounds bounds)
-    {
-        bounds = default;
-        return ObserveBoundsInput() && TryGetCachedWorldBounds(out bounds);
-    }
-
-    public override bool TryGetOrientedBounds(out OrientedBounds bounds)
-    {
-        bounds = default;
-        return ObserveBoundsInput() && TryGetCachedOrientedBounds(out bounds);
-    }
-
-    private bool TryGetCachedWorldBounds(out AxisAlignedBounds bounds)
-    {
-        if (!_worldBoundsValid)
-        {
-            _worldBoundsValid = TryGetDrawObjectBounds(DrawObjectPointer, out _worldBounds);
-        }
-
-        bounds = _worldBounds;
-        return _worldBoundsValid;
-    }
-
-    private bool TryGetCachedOrientedBounds(out OrientedBounds bounds)
-    {
-        if (!_orientedBoundsValid)
-        {
-            _orientedBoundsValid = TryGetDrawObjectOrientedBounds(DrawObjectPointer, out _orientedBounds);
-        }
-
-        bounds = _orientedBounds;
-        return _orientedBoundsValid;
-    }
-
-    private bool ObserveBoundsInput()
-    {
-        bool ready = _boundsInput.TryObserve(_bgObject, out bool changed);
-        if (changed)
-        {
-            _worldBoundsValid = false;
-            _orientedBoundsValid = false;
-        }
-        return ready;
+        return _bounds;
     }
 
     public override void AppendSelectionDraws(SceneSelectionCollector collector)
     {
         if (_bgObject == null
             || !Snapshot.Visible
-            || !HasLoadedGraphics()
-            || string.IsNullOrWhiteSpace(_modelPath))
+            || !BgObjectSceneInterop.IsModelLoaded(_bgObject)
+            || string.IsNullOrWhiteSpace(_resource.ResolvedPath))
         {
             return;
         }
 
-        collector.AddModel(Snapshot, _modelPath, Snapshot.Transform);
+        collector.AddModel(Snapshot, _resource.ResolvedPath, Snapshot.Transform);
     }
 
     protected override void DisposeUnsafe()
@@ -230,7 +174,7 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
         }
 
         nint address = (nint)_bgObject;
-        string modelPath = _modelPath;
+        string modelPath = _resource.ResolvedPath;
         ObjectResourceLog.Write(() => Logger.LogInformation(
             "destroying bgobject 0x{Address:X} using model {ModelPath}",
             (ulong)address,
@@ -238,11 +182,9 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
 
         _collision.Dispose();
         _rootHandleRegistration.Clear(_resourceTracker);
-        BgObjectSceneInterop.Destroy(_bgObject);
+        _bgObjects.Destroy(_bgObject);
 
         _bgObject = null;
-        _modelPath = string.Empty;
-        _deferredVisualState.Reset();
     }
 
     private void ApplyRuntimeStateUnsafe(ObjectSnapshot snapshot)
@@ -286,7 +228,7 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
 
     private void LogModelLoadState()
     {
-        if (_bgObject == null)
+        if (_bgObject == null || !Logger.IsEnabled(LogLevel.Information))
         {
             return;
         }
@@ -302,13 +244,10 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
             "bgobject model state: object {ObjectId}, address 0x{Address:X}, model {ModelPath}, handle 0x{Handle:X}, "
             + "draw {DrawState}, read {ReadState}, load {LoadState}, resource lod bytes 0x{ResourceLodBytes:X8}, "
             + "lod count {LodCount}, current lod {CurrentLod}",
-            Snapshot.Id, (ulong)(nint)_bgObject, _modelPath, (ulong)state.Handle,
+            Snapshot.Id, (ulong)(nint)_bgObject, _resource.ResolvedPath, (ulong)state.Handle,
             state.DrawState, state.ReadState, state.LoadState, state.ResourceLodBytes,
             state.LodCount, BgObjectSceneInterop.GetCurrentLod(_bgObject));
     }
-
-    private bool HasLoadedGraphics()
-        => BgObjectSceneInterop.IsModelLoaded(_bgObject);
 
     private static bool NeedsModelReload(ObjectSnapshot snapshot, ObjectSnapshot previousSnapshot)
     {
@@ -320,16 +259,7 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
 
     private void UpdateRegisteredRootHandle()
     {
-        if (_bgObject == null || _resourceCollectionId.Length == 0)
-        {
-            _rootHandleRegistration.Clear(_resourceTracker);
-            return;
-        }
-
-        var currentRootHandle = (nint)_bgObject->ModelResourceHandle;
-        _rootHandleRegistration.UpdateRootHandle(
-            _resourceTracker,
-            currentRootHandle,
-            new ObjectResourceScope(_resourceCollectionId, _modelPath));
+        if (_resource.HasCollection && _bgObject != null)
+            _rootHandleRegistration.UpdateRootHandle(_resourceTracker, (nint)_bgObject->ModelResourceHandle, _resource);
     }
 }

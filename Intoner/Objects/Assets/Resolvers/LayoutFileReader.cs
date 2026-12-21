@@ -8,7 +8,6 @@ using System.Text;
 
 namespace Intoner.Objects.Assets;
 
-internal delegate void LayoutSectionVisitor(LayoutFileReader reader, uint magic);
 internal delegate void LayoutLayerVisitor(LayoutFileReader reader, int offset, FileLayerGroupLayer layer);
 internal delegate void LayoutInstanceVisitor(LayoutFileReader reader, int offset, FileLayerGroupInstance instance);
 
@@ -25,56 +24,121 @@ internal readonly ref struct LayoutFileReader(ReadOnlySpan<byte> data, string fi
     public string FilePath { get; } = filePath;
     public int Length => _data.Length;
 
-    public bool VisitSections(LayoutSectionVisitor visitor, CancellationToken cancellationToken, uint? sectionMagic = null)
+    public ref struct SectionReader
     {
-        FileHeader header = Read<FileHeader>(0);
-        int fileHeaderSize = Unsafe.SizeOf<FileHeader>();
-        int sectionHeaderSize = Unsafe.SizeOf<FileSectionHeader>();
+        private readonly LayoutFileReader _contents;
+        private readonly CancellationToken _cancellationToken;
+        private uint _remaining;
+        private int _offset;
 
-        if (header.TotalSize < fileHeaderSize)
-        {
-            throw Invalid("invalid container length");
-        }
+        public bool IsSharedGroup { get; }
 
-        LayoutFileReader contents = View(0, header.TotalSize);
-        if (header.NumSections > (contents.Length - fileHeaderSize) / sectionHeaderSize)
+        public SectionReader(LayoutFileReader file, CancellationToken cancellationToken = default)
         {
-            throw Invalid("section count exceeds the container");
-        }
+            _cancellationToken = cancellationToken;
+            FileHeader header = file.Read<FileHeader>(0);
+            IsSharedGroup = header.Magic == SharedGroupMagic;
+            _offset = Unsafe.SizeOf<FileHeader>();
 
-        bool found = false;
-        int sectionOffset = fileHeaderSize;
-        for (uint index = 0; index < header.NumSections; index++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            FileSectionHeader section = contents.Read<FileSectionHeader>(sectionOffset);
-            if (section.TotalSize < sectionHeaderSize)
+            if (header.TotalSize < _offset)
             {
-                throw Invalid("invalid section length");
+                throw file.Invalid("invalid container length");
             }
 
-            _ = contents.View(sectionOffset, section.TotalSize);
-            int dataOffset = sectionOffset + sectionHeaderSize;
-            sectionOffset += (int)section.TotalSize;
-            int headerSize = section.Magic switch
+            _contents = file.View(0, header.TotalSize);
+            _remaining = header.NumSections;
+
+            if (_remaining > (_contents.Length - _offset) / Unsafe.SizeOf<FileSectionHeader>())
+            {
+                throw file.Invalid("section count exceeds the container");
+            }
+        }
+
+        public bool TryRead(uint sectionMagic, out LayoutFileReader section)
+        {
+            while (TryRead(out section, out uint magic))
+            {
+                if (magic == sectionMagic)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public bool TryRead(out LayoutFileReader section, out uint magic)
+        {
+            if (_remaining == 0)
+            {
+                section = default;
+                magic = 0;
+                return false;
+            }
+
+            _cancellationToken.ThrowIfCancellationRequested();
+            FileSectionHeader header = _contents.Read<FileSectionHeader>(_offset);
+            int headerSize = Unsafe.SizeOf<FileSectionHeader>();
+
+            if (header.TotalSize < headerSize || header.TotalSize > _contents.Length - _offset)
+            {
+                throw _contents.Invalid("invalid section length");
+            }
+
+            magic = header.Magic;
+            int minimum = magic switch
             {
                 SceneSection => Unsafe.SizeOf<FileSceneHeader>(),
                 LayerGroupSection => Unsafe.SizeOf<FileLayerGroupHeader>(),
                 _ => 0,
             };
-            if (section.TotalSize - sectionHeaderSize < headerSize)
+
+            if (header.TotalSize - headerSize < minimum)
             {
-                throw Invalid("truncated section header");
+                throw _contents.Invalid("truncated section header");
             }
 
-            if (sectionMagic is null || section.Magic == sectionMagic)
-            {
-                found = true;
-                visitor(contents.View(dataOffset, contents.Length - dataOffset), section.Magic);
-            }
+            int start = _offset + headerSize;
+            section = _contents.View(start, _contents.Length - start);
+            _offset += (int)header.TotalSize;
+            --_remaining;
+            return true;
         }
+    }
 
-        return found;
+    public ReadOnlySpan<FileSceneEnvSpace> ReadEnvironmentSpaces(scoped in FileSceneHeader scene, out int origin)
+    {
+        origin = 0;
+        if (scene.OffsetGeneral == 0)
+            return [];
+
+        var general = Read<FileSceneGeneral>(scene.OffsetGeneral);
+        return ReadArray<FileSceneEnvSpace>(scene.OffsetGeneral, general.OffsetEnvSpaces, general.NumEnvSpaces, out origin);
+    }
+
+    public string ReadEnvironmentPath(int start, int index, scoped in FileSceneEnvSpace space)
+        => ReadEnvironmentPath(start + index * Unsafe.SizeOf<FileSceneEnvSpace>(), space.OffsetPathEnvb);
+
+    public string ReadEnvironmentPath(int origin, int relativeOffset)
+    {
+        string path = ReadGamePath(origin, relativeOffset);
+        if (path.Length != 0 && !path.EndsWith(".envb", StringComparison.OrdinalIgnoreCase))
+            throw Invalid("invalid environment path");
+
+        return path;
+    }
+
+    public byte[] ReadWeatherSlots(in FileSceneHeader scene)
+    {
+        int offset = scene.OffsetGeneral == 0 ? 0 : Read<int>(scene.OffsetGeneral + 0x40L);
+        if (offset == 0)
+            return [];
+
+        var entries = ReadArray<ushort>(scene.OffsetGeneral, offset, 32, out _);
+        byte[] ids = new byte[entries.Length];
+        for (int i = 0; i < entries.Length; ++i)
+            ids[i] = (byte)entries[i];
+        return ids;
     }
 
     public void VisitSceneInstances(LayoutInstanceVisitor visitor, CancellationToken cancellationToken)
@@ -91,8 +155,8 @@ internal readonly ref struct LayoutFileReader(ReadOnlySpan<byte> data, string fi
         }
     }
 
-    public void VisitLayerGroup(int offset, LayoutInstanceVisitor visitor, CancellationToken cancellationToken)
-        => VisitLayerGroupLayers(offset, (reader, layerOffset, layer) => reader.VisitLayerInstances(layerOffset, layer, visitor, cancellationToken), cancellationToken);
+    public void VisitLayerGroup(LayoutInstanceVisitor visitor, CancellationToken cancellationToken)
+        => VisitLayerGroupLayers(0, (reader, layerOffset, layer) => reader.VisitLayerInstances(layerOffset, layer, visitor, cancellationToken), cancellationToken);
 
     private void VisitLayerGroupLayers(int offset, LayoutLayerVisitor visitor, CancellationToken cancellationToken)
     {
@@ -122,6 +186,12 @@ internal readonly ref struct LayoutFileReader(ReadOnlySpan<byte> data, string fi
 
     public LayoutFileReader View(long offset, long length)
         => new(Slice(offset, length), FilePath);
+
+    public ReadOnlySpan<T> ReadArray<T>(int origin, int relativeOffset, int count, out int start) where T : unmanaged
+    {
+        start = ArrayOffset<T>(origin, relativeOffset, count);
+        return MemoryMarshal.Cast<byte, T>(_data.Slice(start, count * Unsafe.SizeOf<T>()));
+    }
 
     public int ArrayOffset<T>(int origin, int relativeOffset, int count) where T : unmanaged
     {

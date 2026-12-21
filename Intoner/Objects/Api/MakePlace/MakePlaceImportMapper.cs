@@ -54,10 +54,11 @@ internal sealed class MakePlaceImportMapper(
 
         string importedName = ObjectLayoutFileUtility.ResolveImportedLayoutName(Path.GetFileNameWithoutExtension(sourcePath), sourcePath);
         payload = new ObjectLayoutImportPayload(
-            importedName,
-            snapshots,
-            [],
-            BuildImportStatus(importedName, snapshots.Count, skippedFurnitureCount, ignoredFurnitureCount, ignoredFixtureCount, areaContext));
+            BuildImportStatus(importedName, snapshots.Count, skippedFurnitureCount, ignoredFurnitureCount, ignoredFixtureCount, areaContext))
+        {
+            Name = importedName,
+            Objects = snapshots,
+        };
         errorMessage = string.Empty;
         return true;
     }

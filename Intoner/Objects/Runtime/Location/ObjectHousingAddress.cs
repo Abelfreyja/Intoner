@@ -61,6 +61,34 @@ internal static class ObjectHousingAddress
         return false;
     }
 
+    public static SceneLocationAddress GetDefaultAddress(uint territoryId)
+    {
+        foreach (HousingDistrict district in Districts)
+        {
+            if (!district.Contains(territoryId))
+                continue;
+
+            SceneLocationAddress address = new(territoryId, 1, 1, 0, 0);
+
+            if (territoryId == district.Outdoor)
+                return address;
+
+            if (territoryId == district.Apartment)
+                return address with { HouseId = ApartmentHouseId, RoomId = 1 };
+
+            uint room = territoryId == district.Chamber ? 1u : 0u;
+            for (uint plot = 1; plot <= PlotsPerDivision; ++plot)
+            {
+                SceneLocationAddress candidate = address with { HouseId = plot, RoomId = room };
+
+                if (TryResolveHousingTerritory(candidate, out uint resolved) && resolved == territoryId)
+                    return candidate;
+            }
+        }
+
+        return new SceneLocationAddress(territoryId, 0, 0, 0, 0);
+    }
+
     public static SceneLocationAddress Normalize(SceneLocationAddress location)
     {
         if (location.DivisionId != 0 || location.HouseId is < 1 or > PlotsPerWard)
@@ -79,9 +107,16 @@ internal static class ObjectHousingAddress
         return location;
     }
 
+    public static bool HasInteriorLighting(SceneLocationAddress location)
+        => location.HouseId != 0 && TryResolveHousingTerritory(location, out _, out bool interior) && interior;
+
     public static bool TryResolveHousingTerritory(SceneLocationAddress location, out uint territoryId)
+        => TryResolveHousingTerritory(location, out territoryId, out _);
+
+    private static bool TryResolveHousingTerritory(SceneLocationAddress location, out uint territoryId, out bool interior)
     {
         territoryId = 0;
+        interior = false;
         location = Normalize(location);
 
         if (location.WardId is < 1 or > WardCount || location.DivisionId is < 1 or > 2)
@@ -105,6 +140,7 @@ internal static class ObjectHousingAddress
                 }
 
                 territoryId = district.Apartment;
+                interior = true;
                 return true;
             }
 
@@ -123,6 +159,7 @@ internal static class ObjectHousingAddress
                 return false;
             }
 
+            interior = !workshop;
             territoryId = chamber || workshop ? location.TerritoryId : GetSize(district.District, (int)location.HouseId) switch
             {
                 ObjectHousingSize.Medium => district.Medium,

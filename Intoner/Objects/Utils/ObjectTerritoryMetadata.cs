@@ -12,6 +12,8 @@ internal readonly record struct ObjectTerritoryMetadata(
 {
     public static ObjectTerritoryMetadata Empty { get; } = new(0, string.Empty, []);
 
+    public string? PlaceName { get; init; }
+
     public bool HasValue
         => TerritoryId != 0 || !string.IsNullOrWhiteSpace(TerritoryName);
 
@@ -23,7 +25,10 @@ internal readonly record struct ObjectTerritoryMetadata(
         return new ObjectTerritoryMetadata(
             territory.RowId,
             territoryName,
-            SearchTermUtility.BuildStableTerms(territory.RowId.ToString(CultureInfo.InvariantCulture), regionName, placeName, territoryName));
+            SearchTermUtility.BuildStableTerms(territory.RowId.ToString(CultureInfo.InvariantCulture), regionName, placeName, territoryName))
+        {
+            PlaceName = string.IsNullOrWhiteSpace(placeName) ? null : placeName,
+        };
     }
 
     public static ObjectTerritoryMetadata FromId(uint id)
@@ -46,14 +51,14 @@ internal readonly record struct ObjectTerritoryMetadata(
         return FromId(territoryId);
     }
 
+    internal static string GetDisplayName(TerritoryType territory, ExcelSheet<PlaceName>? placeNames)
+        => BuildDisplayName(GetPlaceName(placeNames, territory.PlaceNameRegion.RowId), GetPlaceName(placeNames, territory.PlaceName.RowId));
+
     private static string GetPlaceName(ExcelSheet<PlaceName>? placeNames, uint rowId)
     {
-        if (placeNames is null || rowId == 0)
-        {
-            return string.Empty;
-        }
-
-        return placeNames.GetRow(rowId).Name.ToString();
+        return rowId != 0 && placeNames?.TryGetRow(rowId, out PlaceName place) == true
+            ? place.Name.ToString()
+            : string.Empty;
     }
 
     private static string BuildDisplayName(string regionName, string placeName)

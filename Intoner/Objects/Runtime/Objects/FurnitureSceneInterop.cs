@@ -7,11 +7,18 @@ using Intoner.Objects.Interop;
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
-using Microsoft.Extensions.Logging;
+using DrawObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.DrawObject;
 using GraphicsSceneObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
 using ObjectHighlightColor = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectHighlightColor;
 
 namespace Intoner.Objects.Runtime;
+
+internal enum FurnitureDyeState
+{
+    Pending,
+    Submitted,
+    Applied,
+}
 
 internal static unsafe class FurnitureSceneInterop
 {
@@ -37,124 +44,85 @@ internal static unsafe class FurnitureSceneInterop
         return ObjectLayoutInterop.IsPrimaryLoaded(instance);
     }
 
-    public static bool RefreshVisualState(FurnitureNativeInstance native)
+    public static void RefreshVisualState(FurnitureNativeInstance native)
     {
         SharedGroupLayoutInstance* instance = native.Instance;
         if (instance == null)
         {
-            return false;
+            return;
         }
 
         ObjectLayoutInterop.ApplyChildTransforms(instance);
-        ObjectLayoutInterop.ApplySharedGroupVisibility(instance, native.Visible);
-
-        return ObjectLayoutInterop.IsPrimaryLoaded(instance);
+        if (native.Instance == instance)
+        {
+            ObjectLayoutInterop.ApplySharedGroupVisibility(instance, native.Visible);
+        }
     }
 
-    public static bool TryApplyVisualState(ILogger logger, SharedGroupLayoutInstance* instance, FurnitureModel furnitureModel)
+    public static bool TryApplyDrawState(SharedGroupLayoutInstance* instance, FurnitureModel model)
     {
         if (!ObjectLayoutInterop.IsPrimaryLoaded(instance) || instance->Instances.Instances.Count == 0)
         {
             return false;
         }
 
-        if (!TryApplyChildTransparency(&instance->Instances, furnitureModel.Transparency))
-        {
-            return false;
-        }
-
-        ApplyOutlineColor(&instance->Instances, furnitureModel.OutlineColor);
-
-        if (furnitureModel.Color.UseCustomColor)
-        {
-            ByteColor stainColor = ColorUtility.ToOpaqueByteColor(furnitureModel.Color.CustomColor);
-            instance->ApplyStain(&stainColor);
-            return true;
-        }
-
-        return TryApplyNativeStainColor(logger, instance, furnitureModel.Color.StainId);
+        // wait for every child to accept transparency before changing outlines
+        return ApplyChildVisuals(&instance->Instances, model, outline: false)
+            && ApplyChildVisuals(&instance->Instances, model, outline: true);
     }
 
-    private static bool TryApplyNativeStainColor(ILogger logger, SharedGroupLayoutInstance* instance, byte chosenStainId)
+    public static FurnitureDyeState ApplyDye(SharedGroupLayoutInstance* instance, FurnitureColorModel color, FurnitureDyeState previous)
     {
-        var stainInfo = instance->StainInfo;
+        SharedGroupStainInfo* state = instance->StainInfo;
 
-        if (chosenStainId == 0 && (stainInfo == null || stainInfo->DefaultStainIndex is 0 or byte.MaxValue))
+        if (color.UseCustomColor)
         {
-            return true;
-        }
-
-        int sharedGroupChildCount = instance->Instances.Instances.Count;
-        if (stainInfo == null)
-        {
-            logger.LogInformation(
-                "furniture dye is unavailable for shared group 0x{Address:X}; stain info is null; primary path {PrimaryPath}; shared group children {ChildCount}",
-                (ulong)(nint)instance,
-                GetInstancePath(instance->GetPrimaryPath()),
-                sharedGroupChildCount);
-        }
-        else if (instance->TryApplyStain(chosenStainId))
-        {
-            logger.LogDebug(
-                "applied furniture dye through shared group state for 0x{Address:X}; stain info 0x{StainInfo:X}; shared group children {ChildCount}",
-                (ulong)(nint)instance,
-                (ulong)(nint)stainInfo,
-                sharedGroupChildCount);
-            return true;
-        }
-        else
-        {
-            logger.LogInformation(
-                "furniture dye did not apply for shared group 0x{Address:X}; stain info 0x{StainInfo:X}; default stain {DefaultStain}; chosen stain {ChosenStain}; flags 0x{Flags:X}; primary path {PrimaryPath}; shared group children {ChildCount}",
-                (ulong)(nint)instance,
-                (ulong)(nint)stainInfo,
-                stainInfo->DefaultStainIndex,
-                stainInfo->ChosenStainIndex,
-                (uint)stainInfo->Flags,
-                GetInstancePath(instance->GetPrimaryPath()),
-                sharedGroupChildCount);
-        }
-
-        if (!TryResolveNativeStainColor(instance, chosenStainId, out var stainColor))
-        {
-            return false;
-        }
-
-        logger.LogInformation(
-            "falling back to manual furniture dye apply for shared group 0x{Address:X}; shared group children {ChildCount}",
-            (ulong)(nint)instance,
-            sharedGroupChildCount);
-        instance->ApplyStain(&stainColor);
-        return true;
-    }
-
-    private static bool TryResolveNativeStainColor(
-        SharedGroupLayoutInstance* instance,
-        byte chosenStainId,
-        out ByteColor stainColor)
-    {
-        stainColor = default;
-
-        var stainId = chosenStainId;
-        if (stainId == 0)
-        {
-            var stainInfo = instance->StainInfo;
-            if (stainInfo == null || stainInfo->DefaultStainIndex == 0)
+            if (state != null)
             {
-                return false;
+                state->Flags &= ~SharedGroupStainFlags.StainModified;
             }
 
-            stainId = stainInfo->DefaultStainIndex;
+            ByteColor custom = ColorUtility.ToOpaqueByteColor(color.CustomColor);
+            instance->ApplyStain(&custom);
+            return FurnitureDyeState.Applied;
         }
 
-        var nativeColor = SharedGroupLayoutInstance.GetObjectStainColorByIndex(stainId);
-        if (nativeColor == null)
+        if (color.StainId >= SharedGroupLayoutInstance.ObjectStainCount
+            || color.StainId == 0 && (state == null || state->DefaultStainIndex is 0 or byte.MaxValue))
         {
-            return false;
+            return FurnitureDyeState.Applied;
         }
 
-        stainColor = *nativeColor;
-        return true;
+        if (state != null)
+        {
+            if (previous == FurnitureDyeState.Submitted && state->ChosenStainIndex == color.StainId)
+            {
+                if ((state->Flags & SharedGroupStainFlags.StainModified) == SharedGroupStainFlags.None)
+                {
+                    return FurnitureDyeState.Applied;
+                }
+
+                instance->ReapplyStain();
+            }
+            else if (!instance->TryApplyStain(color.StainId))
+            {
+                return FurnitureDyeState.Pending;
+            }
+
+            return (state->Flags & SharedGroupStainFlags.StainModified) == SharedGroupStainFlags.None
+                ? FurnitureDyeState.Applied
+                : FurnitureDyeState.Submitted;
+        }
+
+        ByteColor* native = SharedGroupLayoutInstance.GetObjectStainColorByIndex(color.StainId);
+        if (native == null)
+        {
+            return FurnitureDyeState.Pending;
+        }
+
+        ByteColor fallback = *native;
+        instance->ApplyStain(&fallback);
+        return FurnitureDyeState.Applied;
     }
 
     private static void AppendSelectionDraws(ChildNodeContainer* container, ObjectSnapshot snapshot, SceneSelectionCollector collector)
@@ -191,71 +159,52 @@ internal static unsafe class FurnitureSceneInterop
         }
     }
 
-    private static bool TryApplyChildTransparency(ChildNodeContainer* container, float transparency)
+    private static bool ApplyChildVisuals(ChildNodeContainer* container, FurnitureModel model, bool outline)
     {
         bool applied = true;
         foreach (var child in container->Instances.AsSpan())
         {
-            var node = child.Value;
-            if (node == null || node->Instance == null)
+            ILayoutInstance* instance = child.Value == null ? null : child.Value->Instance;
+
+            if (instance == null)
             {
+                applied = false;
                 continue;
             }
 
-            var primaryGraphics = node->Instance->GetGraphics();
-            applied &= TryApplyChildTransparency(primaryGraphics, transparency);
+            GraphicsSceneObject* primary = instance->GetGraphics();
+            applied &= Apply(primary);
+            GraphicsSceneObject* secondary = instance->GetGraphics2();
 
-            var secondaryGraphics = node->Instance->GetGraphics2();
-            if (secondaryGraphics != null && secondaryGraphics != primaryGraphics)
+            if (secondary != null && secondary != primary)
             {
-                applied &= TryApplyChildTransparency(secondaryGraphics, transparency);
+                applied &= Apply(secondary);
             }
 
-            if (ObjectLayoutInterop.IsSharedGroup(node->Instance->Id.Type))
+            if (ObjectLayoutInterop.IsSharedGroup(instance->Id.Type))
             {
-                var childGroup = (SharedGroupLayoutInstance*)node->Instance;
-                applied &= TryApplyChildTransparency(&childGroup->Instances, transparency);
+                applied &= ApplyChildVisuals(&((SharedGroupLayoutInstance*)instance)->Instances, model, outline);
             }
         }
 
         return applied;
-    }
 
-    private static bool TryApplyChildTransparency(GraphicsSceneObject* graphics, float transparency)
-    {
-        if (!ObjectSceneInterop.TryGetDrawObject(graphics, out var drawObject))
+        bool Apply(GraphicsSceneObject* graphics)
         {
+            DrawObject* draw = ObjectSceneInterop.GetDrawObject(graphics, out var type);
+
+            if (draw == null || draw->LoadState == 4)
+            {
+                return true;
+            }
+
+            if (!outline)
+            {
+                return ObjectSceneInterop.TryApplyTransparency(draw, type, model.Transparency);
+            }
+
+            draw->OutlineColor = (ObjectHighlightColor)model.OutlineColor;
             return true;
-        }
-
-        return drawObject->LoadState == 4
-            || ObjectSceneInterop.TryApplyTransparency(drawObject, transparency);
-    }
-
-    private static void ApplyOutlineColor(ChildNodeContainer* container, ObjectOutlineColor outlineColor)
-    {
-        foreach (var child in container->Instances.AsSpan())
-        {
-            var node = child.Value;
-            if (node == null || node->Instance == null)
-            {
-                continue;
-            }
-
-            var primaryGraphics = node->Instance->GetGraphics();
-            ObjectSceneInterop.ApplyOutlineColor(primaryGraphics, (ObjectHighlightColor)outlineColor);
-
-            var secondaryGraphics = node->Instance->GetGraphics2();
-            if (secondaryGraphics != null && secondaryGraphics != primaryGraphics)
-            {
-                ObjectSceneInterop.ApplyOutlineColor(secondaryGraphics, (ObjectHighlightColor)outlineColor);
-            }
-
-            if (ObjectLayoutInterop.IsSharedGroup(node->Instance->Id.Type))
-            {
-                var childGroup = (SharedGroupLayoutInstance*)node->Instance;
-                ApplyOutlineColor(&childGroup->Instances, outlineColor);
-            }
         }
     }
 

@@ -4,6 +4,7 @@ using Intoner.Objects.Library;
 using Intoner.Objects.Models;
 using Intoner.Objects.UI.Components;
 using Intoner.Objects.Utils;
+using Intoner.Scene;
 using System.Numerics;
 
 namespace Intoner.Objects.UI;
@@ -97,40 +98,41 @@ internal sealed class ObjectEditorCatalog
         => SearchTermUtility.BuildSearchText(
         [
             entry.Name,
-            entry.Preset.Kind.GetDisplayName(),
+            entry.Preset?.Kind.GetDisplayName() ?? SceneEnvironment.DefaultName,
             BuildLibraryEntryDetail(entry),
         ]);
 
     internal static string BuildLibraryEntryDetail(ObjectLibraryEntry entry)
-        => entry.Preset.Model switch
+        => entry.Preset?.Model switch
         {
             BgObjectModel bgObject => bgObject.ModelPath,
             FurnitureModel furniture => furniture.SharedGroupPath,
             VfxModel vfx => vfx.VfxPath,
             LightModel light => FindLightCatalogEntry(light.LightType)?.Description ?? ResolveLightTypeName(light.LightType),
-            _ => entry.Preset.Kind.GetDisplayName(),
+            null when entry.Environment is { } environment => environment.Enabled ? "Environment · Enabled" : "Environment · Disabled",
+            _ => entry.Preset!.Kind.GetDisplayName(),
         };
 
-    internal static string BuildSavedObjectCountLabel(int count)
-        => count == 1 ? "1 saved object" : $"{count} saved objects";
+    internal static string FormatLibraryMembers(LibraryMemberCounts counts, bool saved)
+    {
+        if (counts.Objects == 0 && counts.Environments > 0)
+            return EditorTextUtility.FormatCount(counts.Environments, "Environment");
 
-    private static string BuildFolderCountLabel(int count)
-        => count == 1 ? "1 folder" : $"{count} folders";
+        string objects = EditorTextUtility.FormatCount(counts.Objects, saved ? "saved object" : "object");
+        if (counts.Environments == 0)
+            return objects;
+
+        string environments = EditorTextUtility.FormatCount(counts.Environments, "Environment");
+        return saved ? $"{objects} · {environments}" : $"{objects} and {environments}";
+    }
 
     internal static string BuildLibraryGroupCountLabel(int folderCount, int prefabCount)
     {
-        string prefabLabel = prefabCount == 1 ? "1 prefab" : $"{prefabCount} prefabs";
         if (folderCount == 0)
-        {
-            return prefabLabel;
-        }
+            return EditorTextUtility.FormatCount(prefabCount, "prefab");
 
-        if (prefabCount == 0)
-        {
-            return BuildFolderCountLabel(folderCount);
-        }
-
-        return $"{BuildFolderCountLabel(folderCount)} and {prefabLabel}";
+        string folders = EditorTextUtility.FormatCount(folderCount, "folder");
+        return prefabCount == 0 ? folders : $"{folders} and {EditorTextUtility.FormatCount(prefabCount, "prefab")}";
     }
 
     internal static string ResolveCreateObjectTitle(ObjectKind kind)

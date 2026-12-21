@@ -1,7 +1,9 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
 using Intoner.Objects.Utils;
+using Intoner.Scene;
 using Intoner.Services.Serialization;
+using System.Collections.Immutable;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -32,10 +34,17 @@ internal static class ObjectLayoutRecoveryReader
                 return false;
             }
 
+            if (root.TryGetPropertyIgnoreCase(nameof(ObjectLayoutFileDocument.Environments), out JsonElement environmentEntries) && version < 4)
+            {
+                error = "The layout has invalid Environment metadata for its format version.";
+                return false;
+            }
+
             JsonObject header = new(new JsonNodeOptions { PropertyNameCaseInsensitive = true });
             foreach (JsonProperty property in root.EnumerateObject().Where(static property =>
                          !property.Name.Equals("Objects", StringComparison.OrdinalIgnoreCase)
-                         && !property.Name.Equals("Groups", StringComparison.OrdinalIgnoreCase)))
+                         && !property.Name.Equals("Groups", StringComparison.OrdinalIgnoreCase)
+                         && !property.Name.Equals(nameof(ObjectLayoutFileDocument.Environments), StringComparison.OrdinalIgnoreCase)))
             {
                 header.Add(property.Name, JsonNode.Parse(property.Value.GetRawText()));
             }
@@ -134,7 +143,9 @@ internal static class ObjectLayoutRecoveryReader
                 snapshots.Add(recovered);
             }
 
-            if (snapshots.Count == 0 && groups.Count == 0 && layout.Folders.Count == 0)
+            ImmutableArray<SceneEnvironment> environments = RecoverEnvironments(environmentEntries, notes);
+
+            if (snapshots.Count == 0 && groups.Count == 0 && layout.Folders.Count == 0 && environments.IsEmpty)
             {
                 error = "No valid objects, groups, or folders could be recovered.";
                 return false;
@@ -148,11 +159,17 @@ internal static class ObjectLayoutRecoveryReader
             }
 
             string name = $"{layout.Name} (Recovered)";
-            payload = new ObjectLayoutImportPayload(name, copies.Select(static item => item with { LayoutId = null }).ToArray(),
-                ObjectFolderUtility.ExpandFolderEntries(layout.Folders, copies, groupCopies),
-                $"Recovered {copies.Count} objects and {groupCopies.Count} groups into '{name}'. The original file is unchanged.")
+            string contents = environments.IsEmpty
+                ? $"{copies.Count} objects and {groupCopies.Count} groups"
+                : $"{copies.Count} objects, {groupCopies.Count} groups, and {environments.Length} environments";
+            payload = new ObjectLayoutImportPayload(
+                $"Recovered {contents} into '{name}'. The original file is unchanged.")
             {
-                Groups = groupCopies.Select(static group => group with { LayoutId = null }).ToArray(),
+                Name = name,
+                Folders = ObjectFolderUtility.ExpandFolderEntries(layout.Folders, copies, groupCopies),
+                Objects = ObjectSnapshotUtility.AssignLayout(copies, null),
+                Groups = ObjectSnapshotUtility.AssignLayout(groupCopies, null),
+                Environments = environments,
                 RecoveryNotes = notes,
             };
             error = string.Empty;
@@ -163,6 +180,45 @@ internal static class ObjectLayoutRecoveryReader
             error = $"The layout cannot be recovered: {ex.Message}";
             return false;
         }
+    }
+
+    private static ImmutableArray<SceneEnvironment> RecoverEnvironments(JsonElement entries, List<string> notes)
+    {
+        if (entries.ValueKind == JsonValueKind.Undefined)
+            return [];
+
+        if (entries.ValueKind != JsonValueKind.Array)
+        {
+            notes.Add("Environments: excluded invalid preset list.");
+            return [];
+        }
+
+        List<(SceneEnvironment Value, string Label)> candidates = [];
+        Dictionary<Guid, int> identities = [];
+        int index = 0;
+        foreach (JsonElement entry in entries.EnumerateArray())
+        {
+            string label = $"Environments[{index++}]";
+            try
+            {
+                CountIdentity(entry, identities);
+                SceneEnvironment? decoded = entry.Deserialize<SceneEnvironment>(ObjectLayoutJsonSerializer.JsonOptions);
+                if (decoded is null || !decoded.TryNormalize(out SceneEnvironment normalized))
+                {
+                    notes.Add($"{label}: excluded invalid Environment settings.");
+                    continue;
+                }
+
+                candidates.Add((normalized, label));
+            }
+            catch (Exception ex) when (ex is JsonException or ArgumentException)
+            {
+                notes.Add($"{label}: excluded invalid data: {ex.Message}");
+            }
+        }
+
+        candidates.RemoveAll(entry => ExcludeDuplicate(entry.Value.Id, entry.Label, identities, notes));
+        return candidates.Select(static entry => entry.Value).ToImmutableArray();
     }
 
     private static void CountIdentity(JsonElement item, Dictionary<Guid, int> identities)

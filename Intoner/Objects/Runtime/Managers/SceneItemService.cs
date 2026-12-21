@@ -60,6 +60,11 @@ internal interface ISceneItemService
     /// <summary> commits related stored metadata within the same checked rollback boundary </summary>
     SceneHistoryResult ApplyStoredChanges(IReadOnlyList<SceneItemSnapshotChange> changes, SceneItemHistoryDependencies dependencies, Func<bool> commit);
 
+    /// <summary> commits one registered domain's stored items with related state after other domains apply </summary>
+    SceneHistoryResult ApplyStoredChanges<TDomain>(IReadOnlyList<SceneItemSnapshotChange> changes,
+        SceneItemHistoryDependencies dependencies, Func<TDomain?, IReadOnlyList<SceneItemSnapshotChange>, SceneMutationStatus> commit)
+        where TDomain : class, ISceneItemDomain;
+
     /// <summary> resolves one persisted scene item by its process wide identity </summary>
     bool TryGetPlacedItem(Guid id, out SceneItemSnapshot snapshot);
 
@@ -101,6 +106,11 @@ internal interface ISceneItemService
     /// <summary> checks dependency snapshots and an optional revision, then applies and commits within one rollback boundary </summary>
     SceneMutationStatus ApplyChanges(IReadOnlyList<SceneItemSnapshotChange> changes,
         IReadOnlyCollection<SceneItemSnapshot> expectedUnchanged, Func<bool> commit, long? expectedPersistentRevision = null);
+
+    /// <summary> applies one domain last so its items and related state can be saved together </summary>
+    SceneMutationStatus ApplyChanges<TDomain>(IReadOnlyList<SceneItemSnapshotChange> changes,
+        Func<TDomain?, IReadOnlyList<SceneItemSnapshotChange>, SceneMutationStatus> commit)
+        where TDomain : class, ISceneItemDomain;
 
     /// <summary> duplicates scene items through their owning domains and rolls back completed domains on failure </summary>
     SceneMutationStatus DuplicateMany(
@@ -294,6 +304,14 @@ internal sealed class SceneItemService : ISceneItemService
         }
     }
 
+    public SceneMutationStatus ApplyChanges<TDomain>(IReadOnlyList<SceneItemSnapshotChange> changes,
+        Func<TDomain?, IReadOnlyList<SceneItemSnapshotChange>, SceneMutationStatus> commit)
+        where TDomain : class, ISceneItemDomain
+    {
+        lock (_mutationLock)
+            return _mutations.ApplyChanges(changes, commit, stored: false);
+    }
+
     public SceneMutationStatus DuplicateMany(
         IReadOnlyList<SceneItemSnapshot> snapshots,
         out IReadOnlyList<SceneItemSnapshot> duplicates)
@@ -398,6 +416,9 @@ internal sealed class SceneItemService : ISceneItemService
 
     public SceneHistoryResult CheckStoredChanges(IReadOnlyList<SceneItemSnapshotChange> changes, SceneItemHistoryDependencies dependencies)
     {
+        if (changes.Count == 0 && ReferenceEquals(dependencies, SceneItemHistoryDependencies.Empty))
+            return SceneHistoryResult.Success;
+
         lock (_mutationLock)
         {
             IReadOnlyDictionary<Guid, SceneItemSnapshot> current = GetStoredQuery().ItemsById;
@@ -457,9 +478,18 @@ internal sealed class SceneItemService : ISceneItemService
     }
 
     public SceneHistoryResult ApplyStoredChanges(IReadOnlyList<SceneItemSnapshotChange> changes, SceneItemHistoryDependencies dependencies)
-        => ApplyStoredChanges(changes, dependencies, static () => true);
+        => ApplyStoredChangesCore(changes, dependencies, () => _mutations.ApplyStoredChanges(changes));
 
     public SceneHistoryResult ApplyStoredChanges(IReadOnlyList<SceneItemSnapshotChange> changes, SceneItemHistoryDependencies dependencies, Func<bool> commit)
+        => ApplyStoredChangesCore(changes, dependencies, () => _mutations.ApplyStoredChanges(changes, commit));
+
+    public SceneHistoryResult ApplyStoredChanges<TDomain>(IReadOnlyList<SceneItemSnapshotChange> changes,
+        SceneItemHistoryDependencies dependencies, Func<TDomain?, IReadOnlyList<SceneItemSnapshotChange>, SceneMutationStatus> commit)
+        where TDomain : class, ISceneItemDomain
+        => ApplyStoredChangesCore(changes, dependencies, () => _mutations.ApplyChanges(changes, commit, stored: true));
+
+    private SceneHistoryResult ApplyStoredChangesCore(IReadOnlyList<SceneItemSnapshotChange> changes,
+        SceneItemHistoryDependencies dependencies, Func<SceneMutationStatus> apply)
     {
         lock (_mutationLock)
         {
@@ -470,7 +500,7 @@ internal sealed class SceneItemService : ISceneItemService
                 return validation;
             }
 
-            return SceneHistoryResult.FromMutation(_mutations.ApplyStoredChanges(changes, commit), "The saved change could not be applied.");
+            return SceneHistoryResult.FromMutation(apply(), "The saved change could not be applied.");
         }
     }
 

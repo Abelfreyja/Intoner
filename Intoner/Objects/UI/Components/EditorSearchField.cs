@@ -13,6 +13,40 @@ internal static class EditorSearchField
     private const float InputGap = 4f;
     private const float StatusInset = 12f;
 
+    internal sealed class LabelFilter<T>(Func<T, string> label)
+    {
+        private IReadOnlyList<T>? _source;
+        private string _filter = string.Empty;
+        private readonly List<T> _matches = [];
+
+        public IReadOnlyList<T> Match(IReadOnlyList<T> source, string filter)
+        {
+            if (filter.Length == 0)
+            {
+                _source = null;
+                _matches.Clear();
+                return source;
+            }
+
+            if (!ReferenceEquals(_source, source) || !string.Equals(_filter, filter, StringComparison.Ordinal))
+            {
+                _matches.Clear();
+                for (int i = 0; i < source.Count; ++i)
+                {
+                    T item = source[i];
+
+                    if (label(item).Contains(filter, StringComparison.OrdinalIgnoreCase))
+                        _matches.Add(item);
+                }
+
+                _source = source;
+                _filter = filter;
+            }
+
+            return _matches;
+        }
+    }
+
     public static float Height => ResolveHeight();
 
     public static bool Draw(string id, ref string text, EditorSearchFieldOptions options)

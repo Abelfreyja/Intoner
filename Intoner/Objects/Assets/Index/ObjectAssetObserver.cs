@@ -27,17 +27,17 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
 {
     private delegate nint ActorVfxCreateDelegate(byte* path, nint a2, nint a3, float a4, byte a5, ushort a6, byte a7);
 
-    private readonly ILogger<ObjectAssetObserver> _logger;
-    private readonly ISceneLocationService _locations;
-    private readonly ConcurrentQueue<ObjectAssetObservation> _queue = [];
+    private readonly ILogger<ObjectAssetObserver>                  _logger;
+    private readonly ISceneLocationService                         _locations;
+    private readonly ConcurrentQueue<ObjectAssetObservation>       _queue = [];
     private readonly Action<IReadOnlyList<ObjectAssetObservation>> _observeBatch;
 
     private readonly InteropHookCollection _hooks;
 
-    private readonly Hook<ObjectResourceHooks.GetResourceSyncDelegate>? _getResourceSyncHook;
+    private readonly Hook<ObjectResourceHooks.GetResourceSyncDelegate>?  _getResourceSyncHook;
     private readonly Hook<ObjectResourceHooks.GetResourceAsyncDelegate>? _getResourceAsyncHook;
-    private readonly Hook<SceneVfxObject.Delegates.Create>? _staticVfxCreateHook;
-    private readonly Hook<ActorVfxCreateDelegate>? _actorVfxCreateHook;
+    private readonly Hook<SceneVfxObject.Delegates.Create>?              _staticVfxCreateHook;
+    private readonly Hook<ActorVfxCreateDelegate>?                       _actorVfxCreateHook;
 
     private readonly DisposalState _disposeState = new();
     private readonly Lock _drainLock = new();
@@ -51,34 +51,39 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
         ISceneLocationService locations,
         Action<IReadOnlyList<ObjectAssetObservation>> observeBatch)
     {
-        _logger = logger;
+        _logger       = logger;
         _observeBatch = observeBatch;
-        _locations = locations;
+        _locations    = locations;
 
         _hooks = new InteropHookCollection(logger);
+
         try
         {
-            _getResourceSyncHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<ObjectResourceHooks.GetResourceSyncDelegate>(
-                _logger,
-                gameInteropProvider,
-                IntonerSignatures.ResourceSync,
-                GetResourceSyncDetour));
-            _getResourceAsyncHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<ObjectResourceHooks.GetResourceAsyncDelegate>(
-                _logger,
-                gameInteropProvider,
-                IntonerSignatures.ResourceAsync,
-                GetResourceAsyncDetour));
-            _staticVfxCreateHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<SceneVfxObject.Delegates.Create>(
-                _logger,
-                gameInteropProvider,
-                IntonerSignatures.AssetStaticVfxCreate,
-                StaticVfxCreateDetour));
-            _actorVfxCreateHook = _hooks.Add(InteropHookUtility.CreateHook<ActorVfxCreateDelegate>(
-                _logger,
-                gameInteropProvider,
-                sigScanner,
-                IntonerSignatures.AssetActorVfxCreate,
-                ActorVfxCreateDetour));
+            lock (_hooks.RegistrationLock)
+            {
+                _getResourceSyncHook  = _hooks.Add(InteropHookUtility.CreateHookFromAddress<ObjectResourceHooks.GetResourceSyncDelegate>(
+                    _logger,
+                    gameInteropProvider,
+                    IntonerSignatures.ResourceSync,
+                    GetResourceSyncDetour));
+                _getResourceAsyncHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<ObjectResourceHooks.GetResourceAsyncDelegate>(
+                    _logger,
+                    gameInteropProvider,
+                    IntonerSignatures.ResourceAsync,
+                    GetResourceAsyncDetour));
+                _staticVfxCreateHook  = _hooks.Add(InteropHookUtility.CreateHookFromAddress<SceneVfxObject.Delegates.Create>(
+                    _logger,
+                    gameInteropProvider,
+                    IntonerSignatures.AssetStaticVfxCreate,
+                    StaticVfxCreateDetour));
+                _actorVfxCreateHook   = _hooks.Add(InteropHookUtility.CreateHook<ActorVfxCreateDelegate>(
+                    _logger,
+                    gameInteropProvider,
+                    sigScanner,
+                    IntonerSignatures.AssetActorVfxCreate,
+                    ActorVfxCreateDetour));
+            }
+
             if (!_hooks.Enable())
             {
                 throw new InvalidOperationException("asset observer hooks could not be enabled");

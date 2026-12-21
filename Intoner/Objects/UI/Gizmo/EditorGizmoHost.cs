@@ -42,7 +42,7 @@ internal sealed class EditorGizmoHost : IGizmoHost
         IReadOnlyList<SceneItemSnapshot> beforeSnapshots,
         IReadOnlyList<SceneItemSnapshot> afterSnapshots)
     {
-        Guid[] selectionIds = [.. _editorSelection.SelectedItemIds];
+        Guid[] selectionIds = [.. _editorSelection.Items.Ids];
         return _historyCoordinator.TryCommitSceneEdit(edit, kind, title, beforeSnapshots, afterSnapshots, selectionIds, selectionIds);
     }
 

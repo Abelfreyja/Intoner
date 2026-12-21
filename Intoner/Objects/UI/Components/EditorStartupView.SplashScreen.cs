@@ -418,7 +418,7 @@ internal sealed partial class EditorStartupView
         }
 
         _layouts.SelectedLayoutId = layoutId.Value;
-        _interaction.SelectionChanged(_interaction.Selection.TryClear());
+        _interaction.Selection.TryClear();
         DismissSplashScreen();
     }
 
@@ -432,7 +432,7 @@ internal sealed partial class EditorStartupView
         }
 
         _layouts.SelectedLayoutId = _layoutManager.GetCreationLayoutId();
-        _interaction.SelectionChanged(_interaction.Selection.TryClear());
+        _interaction.Selection.TryClear();
         DismissSplashScreen();
     }
 

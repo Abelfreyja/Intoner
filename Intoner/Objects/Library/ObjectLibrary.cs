@@ -1,6 +1,4 @@
-using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
-using Intoner.Scene;
 
 namespace Intoner.Objects.Library;
 
@@ -28,23 +26,14 @@ internal interface IObjectLibrary
     /// <summary> creates an organizational folder </summary>
     bool TryCreateFolder(string name, Guid? parentFolderId, out ObjectLibraryFolder folder);
 
-    /// <summary> captures placed objects as a reusable prefab </summary>
-    bool TryCreatePrefab(
-        string name,
-        string color,
-        SceneCreationContext capturedIn,
-        IReadOnlyList<ObjectSnapshot> snapshots,
-        Guid? parentFolderId,
-        out ObjectLibraryPrefab prefab);
+    /// <summary> captures placed objects and environment presets as a reusable prefab </summary>
+    bool TryCreatePrefab(string name, ObjectLibraryPrefabSource source, Guid? parentFolderId, out ObjectLibraryPrefab prefab);
 
     /// <summary> imports a complete folder or prefab hierarchy in one library change </summary>
     bool TryImport(ObjectLibraryImport import, Guid? parentFolderId, out ObjectLibraryGroup group);
 
-    /// <summary> renames an organizational folder </summary>
-    bool TryRenameFolder(Guid folderId, string name);
-
-    /// <summary> renames a prefab </summary>
-    bool TryRenamePrefab(Guid prefabId, string name);
+    /// <summary> renames a folder or prefab </summary>
+    bool TryRenameGroup(Guid groupId, string name);
 
     /// <summary> promotes a folder's direct contents to its parent and removes the folder </summary>
     bool TryDissolveFolder(Guid folderId);
@@ -52,11 +41,8 @@ internal interface IObjectLibrary
     /// <summary> converts a prefab's members to ordinary entries in its parent and removes the prefab </summary>
     bool TryDissolvePrefab(Guid prefabId);
 
-    /// <summary> changes an organizational folder color </summary>
-    bool TrySetFolderColor(Guid folderId, string color);
-
-    /// <summary> changes a prefab color </summary>
-    bool TrySetPrefabColor(Guid prefabId, string color);
+    /// <summary> changes a folder or prefab color </summary>
+    bool TrySetGroupColor(Guid groupId, string color);
 
     /// <summary> moves a folder or prefab into another folder or the Library root </summary>
     bool TryMoveGroup(Guid groupId, Guid? parentFolderId);
@@ -117,7 +103,7 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
         lock (_stateLock)
         {
             ObjectLibrarySnapshot current = _current;
-            if (!ObjectLibraryRules.CanReceiveEntries(current.Folders, folderId))
+            if (!ObjectLibraryHierarchy.Create(current).ContainsFolder(folderId))
             {
                 return false;
             }
@@ -159,9 +145,8 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
         lock (_stateLock)
         {
             ObjectLibrarySnapshot current = _current;
-            ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(current);
-            if (!hierarchy.ContainsFolder(parentFolderId)
-             || hierarchy.ContainsSiblingName(parentFolderId, normalizedFolderName))
+
+            if (!ObjectLibraryHierarchy.Create(current).CanAddGroup(parentFolderId, normalizedFolderName))
             {
                 return false;
             }
@@ -205,7 +190,12 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
             }
 
             ObjectLibraryEntry[] entries = current.Entries.ToArray();
-            entries[entryIndex] = entries[entryIndex] with { Name = normalizedName };
+            ObjectLibraryEntry entry = entries[entryIndex];
+            entries[entryIndex] = entry with
+            {
+                Name = normalizedName,
+                Environment = entry.Environment is { } environment ? environment with { Name = normalizedName } : null,
+            };
             return TryPublish(entries, current.Folders, current.Prefabs);
         }
     }
@@ -222,9 +212,8 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
         lock (_stateLock)
         {
             ObjectLibrarySnapshot current = _current;
-            ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(current);
-            if (!hierarchy.ContainsFolder(parentFolderId)
-             || hierarchy.ContainsSiblingName(parentFolderId, normalizedName))
+
+            if (!ObjectLibraryHierarchy.Create(current).CanAddGroup(parentFolderId, normalizedName))
             {
                 return false;
             }
@@ -240,35 +229,17 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
         }
     }
 
-    public bool TryCreatePrefab(
-        string name,
-        string color,
-        SceneCreationContext capturedIn,
-        IReadOnlyList<ObjectSnapshot> snapshots,
-        Guid? parentFolderId,
-        out ObjectLibraryPrefab prefab)
+    public bool TryCreatePrefab(string name, ObjectLibraryPrefabSource source, Guid? parentFolderId, out ObjectLibraryPrefab prefab)
     {
-        ArgumentNullException.ThrowIfNull(capturedIn);
-        ArgumentNullException.ThrowIfNull(snapshots);
-
         prefab = default!;
-        if (!ObjectLibraryPrefabFactory.TryCreate(
-                name,
-                color,
-                capturedIn,
-                snapshots,
-                out ObjectLibraryPrefab candidate,
-                out ObjectLibraryEntry[] entries))
-        {
+        if (!ObjectLibraryPrefabFactory.TryCreate(name, source, out ObjectLibraryPrefab candidate, out ObjectLibraryEntry[] entries))
             return false;
-        }
 
         lock (_stateLock)
         {
             ObjectLibrarySnapshot current = _current;
-            ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(current);
-            if (!hierarchy.ContainsFolder(parentFolderId)
-             || hierarchy.ContainsSiblingName(parentFolderId, candidate.Name))
+
+            if (!ObjectLibraryHierarchy.Create(current).CanAddGroup(parentFolderId, candidate.Name))
             {
                 return false;
             }
@@ -292,47 +263,79 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
     {
         ArgumentNullException.ThrowIfNull(import);
         group = null!;
+        ObjectLibraryContent source = import.Content;
+
+        if (!ObjectLibraryHierarchy.TryCreate(source.Folders, source.Prefabs, out var imported)
+            || imported.Roots.Count != 1 || imported.Roots[0].Id != import.RootGroupId)
+        {
+            return false;
+        }
+
         lock (_stateLock)
         {
             ObjectLibrarySnapshot current = _current;
-            if (!TryBuildImportedContent(
-                    current,
-                    import,
-                    parentFolderId,
-                    out ObjectLibraryContent content,
-                    out ObjectLibraryGroup candidate)
-                || !TryPublish(content.Entries, content.Folders, content.Prefabs))
+            ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(current);
+
+            if (!hierarchy.ContainsFolder(parentFolderId))
+                return false;
+
+            string name = ObjectLibraryRules.ResolveAvailableGroupName(imported.Roots[0].Name, hierarchy.GetSiblingNames(parentFolderId));
+
+            if (name.Length == 0)
+                return false;
+
+            ObjectLibraryContent content = ObjectLibraryRules.Normalize(
+                current.Entries.Concat(source.Entries),
+                current.Folders.Concat(source.Folders.Select(folder => folder.Id == import.RootGroupId
+                    ? folder with { Name = name, ParentFolderId = parentFolderId } : folder)),
+                current.Prefabs.Concat(source.Prefabs.Select(prefab => prefab.Id == import.RootGroupId
+                    ? prefab with { Name = name, ParentFolderId = parentFolderId } : prefab)));
+
+            ObjectLibraryGroup? root = content.Folders.Cast<ObjectLibraryGroup>().Concat(content.Prefabs)
+                .FirstOrDefault(item => item.Id == import.RootGroupId);
+
+            // normalization can drop duplicate ids, so check the result before saving the import
+            if (content.Entries.Length != current.Entries.Count + source.Entries.Length
+                || content.Folders.Length != current.Folders.Count + source.Folders.Length
+                || content.Prefabs.Length != current.Prefabs.Count + source.Prefabs.Length
+                || root is null || !TryPublish(content))
             {
                 return false;
             }
 
-            group = candidate;
+            group = root;
             return true;
         }
     }
 
-    public bool TryRenameFolder(Guid folderId, string name)
-        => TryRenameGroup(folderId, name, isPrefab: false);
+    public bool TryRenameGroup(Guid groupId, string name)
+    {
+        string normalized = ObjectLibraryRules.NormalizeName(name);
 
-    public bool TryRenamePrefab(Guid prefabId, string name)
-        => TryRenameGroup(prefabId, name, isPrefab: true);
+        if (normalized.Length == 0)
+            return false;
+
+        lock (_stateLock)
+        {
+            ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(_current);
+            return hierarchy.TryGetGroup(groupId, out ObjectLibraryGroup group)
+                && !ObjectLibraryRules.NamesMatch(group.Name, normalized)
+                && !hierarchy.ContainsSiblingName(group.ParentFolderId, normalized, groupId)
+                && TryPublishGroup(group with { Name = normalized });
+        }
+    }
 
     public bool TryDissolveFolder(Guid folderId)
     {
         lock (_stateLock)
         {
             ObjectLibrarySnapshot current = _current;
-            ObjectLibraryFolder? folder = current.Folders.FirstOrDefault(candidate => candidate.Id == folderId);
-            if (folder is null)
-            {
-                return false;
-            }
-
             ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(current);
-            HashSet<string> siblingNames = hierarchy.GetChildren(folder.ParentFolderId)
-                .Where(group => group.Id != folderId)
-                .Select(static group => group.Name)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            if (!hierarchy.TryGetGroup(folderId, out ObjectLibraryGroup folder) || folder is not ObjectLibraryFolder)
+                return false;
+
+            HashSet<string> siblingNames = hierarchy.GetSiblingNames(folder.ParentFolderId, folderId);
             Dictionary<Guid, string> promotedNames = [];
             foreach (ObjectLibraryGroup child in hierarchy.GetChildren(folderId))
             {
@@ -379,28 +382,28 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
         lock (_stateLock)
         {
             ObjectLibrarySnapshot current = _current;
-            ObjectLibraryPrefab? prefab = ObjectLibraryQuery.FindPrefab(current, prefabId);
-            if (prefab is null)
+            if (!ObjectLibraryHierarchy.Create(current).TryGetGroup(prefabId, out ObjectLibraryGroup group)
+                || group is not ObjectLibraryPrefab prefab)
             {
                 return false;
             }
 
-            HashSet<Guid> memberIds = prefab.EntryIds.ToHashSet();
-            ObjectLibraryEntry[] entries = current.Entries
-                .Select(entry => memberIds.Contains(entry.Id)
-                    ? ObjectLibraryRules.MoveEntry(entry, prefab.ParentFolderId)
-                    : entry)
-                .ToArray();
+            ObjectLibraryEntry[] entries = MoveEntries(current, prefab.EntryIds.ToHashSet(), prefab.ParentFolderId);
             ObjectLibraryPrefab[] prefabs = current.Prefabs.Where(candidate => candidate.Id != prefabId).ToArray();
             return TryPublish(entries, current.Folders, prefabs);
         }
     }
 
-    public bool TrySetFolderColor(Guid folderId, string color)
-        => TrySetGroupColor(folderId, color, isPrefab: false);
-
-    public bool TrySetPrefabColor(Guid prefabId, string color)
-        => TrySetGroupColor(prefabId, color, isPrefab: true);
+    public bool TrySetGroupColor(Guid groupId, string color)
+    {
+        string normalized = ObjectFolderUtility.SanitizeFolderColorValue(color);
+        lock (_stateLock)
+        {
+            return ObjectLibraryHierarchy.Create(_current).TryGetGroup(groupId, out ObjectLibraryGroup group)
+                && !string.Equals(group.Color, normalized, StringComparison.OrdinalIgnoreCase)
+                && TryPublishGroup(group with { Color = normalized });
+        }
+    }
 
     public bool TryMoveGroup(Guid groupId, Guid? parentFolderId)
     {
@@ -418,56 +421,25 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
                 return false;
             }
 
-            if (group is ObjectLibraryFolder)
-            {
-                ObjectLibraryFolder[] folders = current.Folders
-                    .Select(folder => folder.Id == groupId ? folder with { ParentFolderId = parentFolderId } : folder)
-                    .ToArray();
-                return TryPublish(current.Entries, folders, current.Prefabs);
-            }
-
-            ObjectLibraryPrefab[] prefabs = current.Prefabs
-                .Select(prefab => prefab.Id == groupId ? prefab with { ParentFolderId = parentFolderId } : prefab)
-                .ToArray();
-            return TryPublish(current.Entries, current.Folders, prefabs);
+            return TryPublishGroup(group with { ParentFolderId = parentFolderId });
         }
     }
 
     public bool TryMoveEntries(IEnumerable<Guid> entryIds, Guid? folderId)
     {
         HashSet<Guid> ids = entryIds.ToHashSet();
-        if (ids.Count == 0)
-        {
-            return false;
-        }
-
         lock (_stateLock)
         {
             ObjectLibrarySnapshot current = _current;
-            if (!ObjectLibraryRules.CanReceiveEntries(current.Folders, folderId)
-             || !ObjectLibraryQuery.ContainsAllEntries(current, ids)
-             || ObjectLibraryQuery.ContainsPrefabEntries(current, ids))
-            {
-                return false;
-            }
-
-            bool changed = false;
-            ObjectLibraryEntry[] entries = current.Entries.ToArray();
-            for (int index = 0; index < entries.Length; ++index)
-            {
-                ObjectLibraryEntry currentEntry = entries[index];
-                if (!ids.Contains(currentEntry.Id) || currentEntry.FolderId == folderId)
-                {
-                    continue;
-                }
-
-                entries[index] = ObjectLibraryRules.MoveEntry(currentEntry, folderId);
-                changed = true;
-            }
-
-            return changed && TryPublish(entries, current.Folders, current.Prefabs);
+            var selection = ObjectLibraryQuery.GetSelection(current, ids);
+            return selection.CanManage && !selection.IsInFolder(folderId)
+                && ObjectLibraryHierarchy.Create(current).ContainsFolder(folderId)
+                && TryPublish(MoveEntries(current, ids, folderId), current.Folders, current.Prefabs);
         }
     }
+
+    private static ObjectLibraryEntry[] MoveEntries(ObjectLibrarySnapshot library, HashSet<Guid> ids, Guid? folderId)
+        => library.Entries.Select(entry => ids.Contains(entry.Id) ? ObjectLibraryRules.MoveEntry(entry, folderId) : entry).ToArray();
 
     public bool TryMoveEntriesToNewFolder(
         IEnumerable<Guid> entryIds,
@@ -478,7 +450,7 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
         folder = default!;
         HashSet<Guid> ids = entryIds.ToHashSet();
         string normalizedFolderName = ObjectLibraryRules.NormalizeName(folderName);
-        if (ids.Count == 0 || normalizedFolderName.Length == 0)
+        if (normalizedFolderName.Length == 0)
         {
             return false;
         }
@@ -486,21 +458,15 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
         lock (_stateLock)
         {
             ObjectLibrarySnapshot current = _current;
-            ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(current);
-            if (!hierarchy.ContainsFolder(parentFolderId)
-             || hierarchy.ContainsSiblingName(parentFolderId, normalizedFolderName)
-             || !ObjectLibraryQuery.ContainsAllEntries(current, ids)
-             || ObjectLibraryQuery.ContainsPrefabEntries(current, ids))
+
+            if (!ObjectLibraryHierarchy.Create(current).CanAddGroup(parentFolderId, normalizedFolderName)
+             || !ObjectLibraryQuery.GetSelection(current, ids).CanManage)
             {
                 return false;
             }
 
             ObjectLibraryFolder candidate = CreateFolder(normalizedFolderName, parentFolderId, DateTimeOffset.UtcNow);
-            ObjectLibraryEntry[] entries = current.Entries
-                .Select(entry => ids.Contains(entry.Id)
-                    ? ObjectLibraryRules.MoveEntry(entry, candidate.Id)
-                    : entry)
-                .ToArray();
+            ObjectLibraryEntry[] entries = MoveEntries(current, ids, candidate.Id);
             if (!TryPublish(entries, [.. current.Folders, candidate], current.Prefabs))
             {
                 return false;
@@ -514,16 +480,10 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
     public bool TryRemoveEntries(IEnumerable<Guid> entryIds)
     {
         HashSet<Guid> ids = entryIds.ToHashSet();
-        if (ids.Count == 0)
-        {
-            return false;
-        }
-
         lock (_stateLock)
         {
             ObjectLibrarySnapshot current = _current;
-            if (!ObjectLibraryQuery.ContainsAllEntries(current, ids)
-             || ObjectLibraryQuery.ContainsPrefabEntries(current, ids))
+            if (!ObjectLibraryQuery.GetSelection(current, ids).CanManage)
             {
                 return false;
             }
@@ -549,102 +509,39 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
         }
     }
 
-    private bool TryRenameGroup(Guid groupId, string name, bool isPrefab)
+    private bool TryPublishGroup(ObjectLibraryGroup group)
     {
-        string normalizedName = ObjectLibraryRules.NormalizeName(name);
-        if (normalizedName.Length == 0)
+        ObjectLibrarySnapshot current = _current;
+        return group switch
         {
-            return false;
-        }
-
-        lock (_stateLock)
-        {
-            ObjectLibrarySnapshot current = _current;
-            if (isPrefab)
-            {
-                int index = IndexOfGroup(current.Prefabs, groupId);
-                if (index < 0
-                 || ObjectLibraryRules.NamesMatch(current.Prefabs[index].Name, normalizedName)
-                 || ObjectLibraryQuery.ContainsGroupName(
-                     current,
-                     normalizedName,
-                     current.Prefabs[index].ParentFolderId,
-                     groupId))
-                {
-                    return false;
-                }
-
-                ObjectLibraryPrefab[] prefabs = current.Prefabs.ToArray();
-                prefabs[index] = prefabs[index] with { Name = normalizedName };
-                return TryPublish(current.Entries, current.Folders, prefabs);
-            }
-
-            int folderIndex = IndexOfGroup(current.Folders, groupId);
-            if (folderIndex < 0
-             || ObjectLibraryRules.NamesMatch(current.Folders[folderIndex].Name, normalizedName)
-             || ObjectLibraryQuery.ContainsGroupName(
-                 current,
-                 normalizedName,
-                 current.Folders[folderIndex].ParentFolderId,
-                 groupId))
-            {
-                return false;
-            }
-
-            ObjectLibraryFolder[] folders = current.Folders.ToArray();
-            folders[folderIndex] = folders[folderIndex] with { Name = normalizedName };
-            return TryPublish(current.Entries, folders, current.Prefabs);
-        }
-    }
-
-    private bool TrySetGroupColor(Guid groupId, string color, bool isPrefab)
-    {
-        string normalizedColor = ObjectFolderUtility.SanitizeFolderColorValue(color);
-        lock (_stateLock)
-        {
-            ObjectLibrarySnapshot current = _current;
-            if (isPrefab)
-            {
-                int index = IndexOfGroup(current.Prefabs, groupId);
-                if (index < 0 || ColorsMatch(current.Prefabs[index].Color, normalizedColor))
-                {
-                    return false;
-                }
-
-                ObjectLibraryPrefab[] prefabs = current.Prefabs.ToArray();
-                prefabs[index] = prefabs[index] with { Color = normalizedColor };
-                return TryPublish(current.Entries, current.Folders, prefabs);
-            }
-
-            int folderIndex = IndexOfGroup(current.Folders, groupId);
-            if (folderIndex < 0 || ColorsMatch(current.Folders[folderIndex].Color, normalizedColor))
-            {
-                return false;
-            }
-
-            ObjectLibraryFolder[] folders = current.Folders.ToArray();
-            folders[folderIndex] = folders[folderIndex] with { Color = normalizedColor };
-            return TryPublish(current.Entries, folders, current.Prefabs);
-        }
+            ObjectLibraryFolder folder => TryPublish(current.Entries,
+                current.Folders.Select(item => item.Id == folder.Id ? folder : item).ToArray(), current.Prefabs),
+            ObjectLibraryPrefab prefab => TryPublish(current.Entries, current.Folders,
+                current.Prefabs.Select(item => item.Id == prefab.Id ? prefab : item).ToArray()),
+            _ => false,
+        };
     }
 
     private bool TryPublish(
-        IEnumerable<ObjectLibraryEntry> entries,
-        IEnumerable<ObjectLibraryFolder> folders,
-        IEnumerable<ObjectLibraryPrefab> prefabs)
+        IReadOnlyList<ObjectLibraryEntry> entries,
+        IReadOnlyList<ObjectLibraryFolder> folders,
+        IReadOnlyList<ObjectLibraryPrefab> prefabs)
     {
-        ObjectLibraryEntry[] sourceEntries = entries.ToArray();
-        ObjectLibraryFolder[] sourceFolders = folders.ToArray();
-        ObjectLibraryPrefab[] sourcePrefabs = prefabs.ToArray();
-        ObjectLibraryContent content = ObjectLibraryRules.Normalize(sourceEntries, sourceFolders, sourcePrefabs);
-        if (content.Entries.Length != sourceEntries.Length
-         || content.Folders.Length != sourceFolders.Length
-         || content.Prefabs.Length != sourcePrefabs.Length)
+        ObjectLibraryContent content = ObjectLibraryRules.Normalize(entries, folders, prefabs);
+        if (content.Entries.Length != entries.Count
+         || content.Folders.Length != folders.Count
+         || content.Prefabs.Length != prefabs.Count)
         {
             return false;
         }
 
+        return TryPublish(content);
+    }
+
+    private bool TryPublish(ObjectLibraryContent content)
+    {
         ObjectLibrarySnapshot current = _current;
+
         if (!_store.TrySave(current, content))
         {
             return false;
@@ -652,76 +549,6 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
 
         Volatile.Write(ref _current, ObjectLibrarySnapshot.Create(current.Revision + 1, content));
         return true;
-    }
-
-    private static bool TryBuildImportedContent(
-        ObjectLibrarySnapshot current,
-        ObjectLibraryImport import,
-        Guid? parentFolderId,
-        out ObjectLibraryContent content,
-        out ObjectLibraryGroup candidate)
-    {
-        content = default;
-        candidate = null!;
-        ObjectLibraryContent isolated = import.Content;
-        if (!ObjectLibraryHierarchy.TryCreate(
-                isolated.Folders,
-                isolated.Prefabs,
-                out ObjectLibraryHierarchy isolatedHierarchy,
-                out _)
-         || isolatedHierarchy.Roots.Count != 1
-         || isolatedHierarchy.Roots[0].Id != import.RootGroupId)
-        {
-            return false;
-        }
-
-        candidate = isolatedHierarchy.Roots[0];
-        ObjectLibraryHierarchy currentHierarchy = ObjectLibraryHierarchy.Create(current);
-        if (!currentHierarchy.ContainsFolder(parentFolderId))
-        {
-            return false;
-        }
-
-        HashSet<Guid> currentEntryIds = current.Entries.Select(static entry => entry.Id).ToHashSet();
-        HashSet<Guid> currentGroupIds = current.Folders
-            .Select(static group => group.Id)
-            .Concat(current.Prefabs.Select(static group => group.Id))
-            .ToHashSet();
-        if (isolated.Entries.Any(entry => currentEntryIds.Contains(entry.Id))
-         || isolated.Folders.Any(group => currentGroupIds.Contains(group.Id))
-         || isolated.Prefabs.Any(group => currentGroupIds.Contains(group.Id)))
-        {
-            return false;
-        }
-
-        string name = ObjectLibraryRules.ResolveAvailableGroupName(current, candidate.Name, parentFolderId);
-        if (name.Length == 0)
-        {
-            return false;
-        }
-
-        Guid candidateId = candidate.Id;
-        ObjectLibraryFolder[] importedFolders = isolated.Folders
-            .Select(folder => folder.Id == candidateId
-                ? folder with { Name = name, ParentFolderId = parentFolderId }
-                : folder)
-            .ToArray();
-        ObjectLibraryPrefab[] importedPrefabs = isolated.Prefabs
-            .Select(prefab => prefab.Id == candidateId
-                ? prefab with { Name = name, ParentFolderId = parentFolderId }
-                : prefab)
-            .ToArray();
-        content = ObjectLibraryRules.Normalize(
-            current.Entries.Concat(isolated.Entries),
-            current.Folders.Concat(importedFolders),
-            current.Prefabs.Concat(importedPrefabs));
-        candidate = content.Folders.Cast<ObjectLibraryGroup>()
-            .Concat(content.Prefabs)
-            .FirstOrDefault(group => group.Id == import.RootGroupId)!;
-        return candidate is not null
-            && content.Entries.Length == current.Entries.Count + isolated.Entries.Length
-            && content.Folders.Length == current.Folders.Count + isolated.Folders.Length
-            && content.Prefabs.Length == current.Prefabs.Count + isolated.Prefabs.Length;
     }
 
     private void HandleFilesChanged()
@@ -780,21 +607,4 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
 
         return -1;
     }
-
-    private static int IndexOfGroup<TGroup>(IReadOnlyList<TGroup> groups, Guid groupId)
-        where TGroup : ObjectLibraryGroup
-    {
-        for (int index = 0; index < groups.Count; ++index)
-        {
-            if (groups[index].Id == groupId)
-            {
-                return index;
-            }
-        }
-
-        return -1;
-    }
-
-    private static bool ColorsMatch(string left, string right)
-        => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 }

@@ -20,27 +20,37 @@ namespace Intoner.Objects.Interop
         private readonly ILogger<ObjectLayoutService>            _logger;
         private readonly IGameInteropProvider                    _interop;
         private readonly ObjectLayoutBindings                    _bindings;
+        private readonly BgObjectSceneInterop                    _bgObjects;
         private readonly IObjectResourceLoader                   _resourceLoader;
         private readonly ObjectNativeOwnership                   _ownership;
+        private readonly FurnitureEmoteGuard                     _emoteGuard;
         private Hook<ILayoutInstance.Delegates.Init>?            _initHook;
         private Hook<ILayoutInstance.Delegates.CreateSecondary>? _secondaryHook;
         private Hook<LoadSoundResourcesDelegate>?                _soundLoadHook;
         private int _available;
 
-        public bool CanSetMaterial => !IsDisposing && _bindings.CanSetMaterial;
+        public bool CanSetMaterial => !IsDisposing && _bindings.SetMaterial != null;
 
         public bool IsAvailable => !IsDisposing && Volatile.Read(ref _available) != 0;
 
-        public ObjectLayoutService(ILogger<ObjectLayoutService> logger, IFramework framework,
-            IGameInteropProvider interop, ObjectLayoutBindings bindings,
-            IObjectResourceLoader resourceLoader, ObjectNativeOwnership ownership)
+        public ObjectLayoutService(
+            ILogger<ObjectLayoutService> logger,
+            IFramework framework,
+            IGameInteropProvider interop,
+            ObjectLayoutBindings bindings,
+            ObjectNativeBindings native,
+            IObjectResourceLoader resourceLoader,
+            ObjectNativeOwnership ownership,
+            FurnitureEmoteGuard emoteGuard)
             : base(framework, logger)
         {
             _logger         = logger;
             _interop        = interop;
             _bindings       = bindings;
+            _bgObjects      = native.BgObjects;
             _resourceLoader = resourceLoader;
             _ownership      = ownership;
+            _emoteGuard     = emoteGuard;
         }
 
         protected override void InitializeCore()
@@ -107,6 +117,11 @@ namespace Intoner.Objects.Interop
         private void InitializeInstance(ILayoutInstance* instance, void* creator, byte* path)
         {
             using InteropHookCollection.CallbackScope callback = Hooks.EnterCallback();
+            if (callback.IsActive)
+            {
+                _emoteGuard.ForgetInstance((nint)instance);
+            }
+
             _initHook!.OriginalDisposeSafe(instance, creator, path);
 
             if (callback.IsActive)
@@ -121,18 +136,20 @@ namespace Intoner.Objects.Interop
             hook = Hooks.CreateRequired(_interop, address, (ILayoutInstance.Delegates.Deinit)(instance =>
             {
                 using InteropHookCollection.CallbackScope callback = Hooks.EnterCallback();
-                using ObjectNativeOwnership.Scope scope = callback.IsActive ? _ownership.EnterInstance(instance) : default;
-                try
+                if (!callback.IsActive)
                 {
                     hook!.OriginalDisposeSafe(instance);
+                    return;
                 }
-                finally
+
+                _emoteGuard.ForgetInstance((nint)instance);
+                using ObjectNativeOwnership.Scope scope = _ownership.EnterDeinit(instance);
+                if (_ownership.CurrentOwner is FurnitureNativeInstance && instance->Id.Type == InstanceType.BgPart)
                 {
-                    if (callback.IsActive)
-                    {
-                        _ownership.Remove(instance);
-                    }
+                    _bgObjects.CancelPendingBounds(((BgPartsLayoutInstance*)instance)->GraphicsObject);
                 }
+
+                hook!.OriginalDisposeSafe(instance);
             }), "layout cleanup");
         }
 
@@ -205,18 +222,24 @@ namespace Intoner.Objects.Interop
             }
         }
 
-        public bool TrySetWallpaper(FurnitureNativeInstance owner, ushort variant)
+        public void ApplyWallpaper(FurnitureNativeInstance owner)
         {
-            if (IsDisposing)
+            SharedGroupLayoutInstance* instance = owner.Instance;
+
+            if (IsDisposing || instance == null)
             {
-                return false;
+                return;
             }
 
             using ObjectResourceLoadScopeToken resources = EnterResourceScope(owner, out bool canLoad);
-            return canLoad && _bindings.TrySetWallpaper(owner.Instance, variant);
+
+            if (canLoad && owner.Instance == instance && owner.OwnsRoot(instance))
+            {
+                owner.Wallpaper.Apply(instance, _bindings.SetMaterial);
+            }
         }
 
-        public ObjectResourceLoadScopeToken EnterResourceScope(FurnitureNativeInstance owner, out bool canLoad)
+        private ObjectResourceLoadScopeToken EnterResourceScope(FurnitureNativeInstance owner, out bool canLoad)
         {
             canLoad = true;
             SharedGroupLayoutInstance* instance = owner.Instance;

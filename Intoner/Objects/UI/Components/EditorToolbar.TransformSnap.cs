@@ -15,10 +15,16 @@ internal sealed partial class EditorToolbar
     private const string TransformSnapPopupId = "##objectTransformSnapPopup";
     private const float TransformSnapPopupSectionSpacing = 4f;
     private const float TransformSnapStepEqualityTolerance = 0.0001f;
-    private static readonly SceneTransformSnapSettings DefaultTransformSnapSettings = GizmoSettings.DefaultTransformSnapSettings;
+    private static readonly SnapField PositionSnap = new("Position", FontAwesomeIcon.ArrowsAlt,
+        GizmoTransformMode.Translation, new(0.001f, 1000f, 0.005f));
+    private static readonly SnapField RotationSnap = new("Rotation", FontAwesomeIcon.SyncAlt,
+        GizmoTransformMode.Rotation, new(0.01f, 360f, 0.10f));
+    private static readonly SnapField ScaleSnap = new("Scale", FontAwesomeIcon.CompressArrowsAlt,
+        GizmoTransformMode.Scale, new(0.001f, 10f, 0.005f));
 
     private void DrawTransformSnapToolbarButton(ToolbarSurfaceMode mode)
     {
+        SceneTransformSnapSettings settings = _gizmo.Settings.TransformSnapSettings;
         var accent = ThemeColors.AccentPrimary;
         DrawHeaderActionButton(
             "##objectGizmoSnap",
@@ -27,7 +33,7 @@ internal sealed partial class EditorToolbar
             string.Empty,
             IsTransformSnapPopupOpen(),
             ToggleAllTransformSnapModes,
-            AreAnyTransformSnapModesEnabled() ? accent : null,
+            settings.PositionEnabled || settings.RotationEnabled || settings.ScaleEnabled ? accent : null,
             useNeutralHoverFill: true,
             hoverBorderColor: accent,
             drawBackground: DrawTransformSnapToolbarButtonBackground,
@@ -54,14 +60,16 @@ internal sealed partial class EditorToolbar
         }
         DrawToolbarStateBands(drawList, min, max,
             [
-                (EditorColors.TransformModeAccent(GizmoTransformMode.Translation), settings.PositionEnabled),
-                (EditorColors.TransformModeAccent(GizmoTransformMode.Rotation), settings.RotationEnabled),
-                (EditorColors.TransformModeAccent(GizmoTransformMode.Scale), settings.ScaleEnabled),
+                (PositionSnap.Accent, settings.PositionEnabled),
+                (RotationSnap.Accent, settings.RotationEnabled),
+                (ScaleSnap.Accent, settings.ScaleEnabled),
             ], peakAlpha);
     }
 
     private void DrawTransformSnapToolbarTooltip()
-        => EditorToolbarTooltip.Draw(
+    {
+        SceneTransformSnapSettings settings = _gizmo.Settings.TransformSnapSettings;
+        EditorToolbarTooltip.Draw(
             FontAwesomeIcon.BorderAll,
             "Transform Snap",
             ThemeColors.AccentPrimary,
@@ -70,31 +78,13 @@ internal sealed partial class EditorToolbar
                 new("Right click", "Open options"),
             ],
             [
-                new(
-                    FontAwesomeIcon.ArrowsAlt,
-                    "Position",
-                    _gizmo.Settings.TransformSnapSettings.PositionEnabled,
-                    FormatTransformSnapStep(_gizmo.Settings.TransformSnapSettings.PositionStep),
-                    EditorColors.TransformModeAccent(GizmoTransformMode.Translation)),
-                new(
-                    FontAwesomeIcon.SyncAlt,
-                    "Rotation",
-                    _gizmo.Settings.TransformSnapSettings.RotationEnabled,
-                    $"{FormatTransformSnapStep(_gizmo.Settings.TransformSnapSettings.RotationStepDegrees)}°",
-                    EditorColors.TransformModeAccent(GizmoTransformMode.Rotation)),
-                new(
-                    FontAwesomeIcon.CompressArrowsAlt,
-                    "Scale",
-                    _gizmo.Settings.TransformSnapSettings.ScaleEnabled,
-                    FormatTransformSnapStep(_gizmo.Settings.TransformSnapSettings.ScaleStep),
-                    EditorColors.TransformModeAccent(GizmoTransformMode.Scale)),
-                new(
-                    FontAwesomeIcon.MousePointer,
-                    "Surface dragging",
-                    _gizmo.Settings.TransformSnapSettings.PositionDragEnabled,
-                    Accent: EditorColors.TransformModeAccent(GizmoTransformMode.Translation)),
+                PositionSnap.Status(settings.PositionEnabled, settings.PositionStep),
+                RotationSnap.Status(settings.RotationEnabled, settings.RotationStepDegrees),
+                ScaleSnap.Status(settings.ScaleEnabled, settings.ScaleStep),
+                new(FontAwesomeIcon.MousePointer, "Surface dragging", settings.PositionDragEnabled, Accent: PositionSnap.Accent),
             ],
             [new IntonerTooltipKeyHint(GizmoInputUtility.PrecisionSnapModifier, "to invert snapping while dragging")]);
+    }
 
     private void DrawTransformSnapPopup(Vector2 anchorMin, Vector2 anchorMax)
     {
@@ -105,7 +95,6 @@ internal sealed partial class EditorToolbar
 
         var scale = ImGuiHelpers.GlobalScale;
         var accent = ThemeColors.AccentPrimary;
-        var defaults = DefaultTransformSnapSettings;
         var popupWidth = 300f * scale;
         ImGui.SetNextWindowPos(new Vector2(anchorMin.X, anchorMax.Y + (8f * scale)), ImGuiCond.Appearing);
         ImGui.SetNextWindowSize(new Vector2(popupWidth, 0f), ImGuiCond.Appearing);
@@ -122,204 +111,150 @@ internal sealed partial class EditorToolbar
             return;
         }
 
-        DrawTransformSnapActionRow();
-        DrawTransformSnapSectionCards(defaults);
+        SceneTransformSnapSettings settings = _gizmo.Settings.TransformSnapSettings;
+        SceneTransformSnapSettings defaults = GizmoSettings.DefaultTransformSnapSettings;
+        float spacing = EditorLayout.Scaled(6f);
+
+        if (PositionSnap.DrawToggle(settings.PositionEnabled))
+            settings = settings with { PositionEnabled = !settings.PositionEnabled };
+
+        ImGui.SameLine(0f, spacing);
+
+        if (RotationSnap.DrawToggle(settings.RotationEnabled))
+            settings = settings with { RotationEnabled = !settings.RotationEnabled };
+
+        ImGui.SameLine(0f, spacing);
+
+        if (ScaleSnap.DrawToggle(settings.ScaleEnabled))
+            settings = settings with { ScaleEnabled = !settings.ScaleEnabled };
+
+        ImGui.SameLine(0f, spacing);
+
+        if (DrawTransformSnapActionButton("transformSnapDraggingToggle", FontAwesomeIcon.LocationArrow, PositionSnap.Accent,
+                settings.PositionDragEnabled, "Toggle snapping for object dragging (based on position snap value)"))
+            settings = settings with { PositionDragEnabled = !settings.PositionDragEnabled };
+
+        ImGui.SameLine(0f, spacing);
+
+        if (DrawTransformSnapActionButton("transformSnapReset", FontAwesomeIcon.Undo, ThemeColors.DimRed, false,
+                "Reset snap settings to defaults", useAccentWhenInactive: true))
+            settings = defaults;
+
+        if (PositionSnap.DrawStep(settings.PositionEnabled, settings.PositionStep, defaults.PositionStep) is { } position)
+            settings = settings with { PositionStep = position };
+
+        if (RotationSnap.DrawStep(settings.RotationEnabled, settings.RotationStepDegrees, defaults.RotationStepDegrees) is { } rotation)
+            settings = settings with { RotationStepDegrees = rotation };
+
+        if (ScaleSnap.DrawStep(settings.ScaleEnabled, settings.ScaleStep, defaults.ScaleStep) is { } scaleStep)
+            settings = settings with { ScaleStep = scaleStep };
+
+        _gizmo.Settings.TransformSnapSettings = settings;
 
         ImGuiHelpers.ScaledDummy(TransformSnapPopupSectionSpacing);
         DrawTransformSnapFooter();
     }
 
-    private void DrawTransformSnapSectionCards(in SceneTransformSnapSettings defaults)
+    private sealed class SnapField(string title, FontAwesomeIcon icon, GizmoTransformMode mode, FloatDragSettings drag)
     {
-        ImGuiHelpers.ScaledDummy(TransformSnapPopupSectionSpacing);
-        DrawTransformSnapSectionCard(
-            "transformSnapPosition",
-            FontAwesomeIcon.ArrowsAlt,
-            "Position",
-            EditorColors.TransformModeAccent(GizmoTransformMode.Translation),
-            _gizmo.Settings.TransformSnapSettings.PositionEnabled,
-            _gizmo.Settings.TransformSnapSettings.PositionStep,
-            defaults.PositionStep,
-            "%.3f",
-            0.001f,
-            1000f,
-            0.005f,
-            step => _gizmo.Settings.TransformSnapSettings = _gizmo.Settings.TransformSnapSettings with { PositionStep = step });
+        private readonly string _id = $"transformSnap{title}";
+        private readonly string _toggleId = $"transformSnap{title}Toggle";
+        private readonly string _tooltip = $"Toggle {title.ToLowerInvariant()} snap";
+        private readonly string _rowId = $"##transformSnap{title}Row";
+        private readonly string _stepId = $"##transformSnap{title}Step";
+        private readonly string _decreaseId = $"-##transformSnap{title}StepDown";
+        private readonly string _increaseId = $"+##transformSnap{title}StepUp";
 
-        ImGuiHelpers.ScaledDummy(TransformSnapPopupSectionSpacing);
-        DrawTransformSnapSectionCard(
-            "transformSnapRotation",
-            FontAwesomeIcon.SyncAlt,
-            "Rotation",
-            EditorColors.TransformModeAccent(GizmoTransformMode.Rotation),
-            _gizmo.Settings.TransformSnapSettings.RotationEnabled,
-            _gizmo.Settings.TransformSnapSettings.RotationStepDegrees,
-            defaults.RotationStepDegrees,
-            "%.2f",
-            0.01f,
-            360f,
-            0.10f,
-            step => _gizmo.Settings.TransformSnapSettings = _gizmo.Settings.TransformSnapSettings with { RotationStepDegrees = step });
+        public Vector4 Accent => EditorColors.TransformModeAccent(mode);
 
-        ImGuiHelpers.ScaledDummy(TransformSnapPopupSectionSpacing);
-        DrawTransformSnapSectionCard(
-            "transformSnapScale",
-            FontAwesomeIcon.CompressArrowsAlt,
-            "Scale",
-            EditorColors.TransformModeAccent(GizmoTransformMode.Scale),
-            _gizmo.Settings.TransformSnapSettings.ScaleEnabled,
-            _gizmo.Settings.TransformSnapSettings.ScaleStep,
-            defaults.ScaleStep,
-            "%.3f",
-            0.001f,
-            10f,
-            0.005f,
-            step => _gizmo.Settings.TransformSnapSettings = _gizmo.Settings.TransformSnapSettings with { ScaleStep = step });
-    }
+        public EditorToolbarTooltipStatus Status(bool enabled, float step)
+            => new(icon, title, enabled, mode == GizmoTransformMode.Rotation ? $"{step:0.###}°" : step.ToString("0.###"), Accent);
 
-    private void DrawTransformSnapActionRow()
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        var spacing = 6f * scale;
+        public bool DrawToggle(bool enabled)
+            => DrawTransformSnapActionButton(_toggleId, icon, Accent, enabled, _tooltip);
 
-        DrawTransformSnapModeToggleButton("transformSnapPositionToggle", FontAwesomeIcon.ArrowsAlt, GizmoTransformMode.Translation, _gizmo.Settings.TransformSnapSettings.PositionEnabled, "Toggle position snap");
-
-        ImGui.SameLine(0f, spacing);
-        DrawTransformSnapModeToggleButton("transformSnapRotationToggle", FontAwesomeIcon.SyncAlt, GizmoTransformMode.Rotation, _gizmo.Settings.TransformSnapSettings.RotationEnabled, "Toggle rotation snap");
-
-        ImGui.SameLine(0f, spacing);
-        DrawTransformSnapModeToggleButton("transformSnapScaleToggle", FontAwesomeIcon.CompressArrowsAlt, GizmoTransformMode.Scale, _gizmo.Settings.TransformSnapSettings.ScaleEnabled, "Toggle scale snap");
-
-        ImGui.SameLine(0f, spacing);
-        DrawTransformSnapDragToggleButton();
-
-        ImGui.SameLine(0f, spacing);
-        if (DrawTransformSnapActionButton("transformSnapReset", FontAwesomeIcon.Undo, ThemeColors.DimRed, false, "Reset snap settings to defaults", useAccentWhenInactive: true))
+        public float? DrawStep(bool enabled, float step, float defaultStep)
         {
-            _gizmo.Settings.TransformSnapSettings = DefaultTransformSnapSettings;
-        }
-    }
-
-    private void DrawTransformSnapDragToggleButton()
-    {
-        if (!DrawTransformSnapActionButton(
-                "transformSnapDraggingToggle",
-                FontAwesomeIcon.LocationArrow,
-                EditorColors.TransformModeAccent(GizmoTransformMode.Translation),
-                _gizmo.Settings.TransformSnapSettings.PositionDragEnabled,
-                "Toggle snapping for object dragging (based on position snap value)"))
-        {
-            return;
-        }
-
-        _gizmo.Settings.TransformSnapSettings = _gizmo.Settings.TransformSnapSettings with
-        {
-            PositionDragEnabled = !_gizmo.Settings.TransformSnapSettings.PositionDragEnabled,
-        };
-    }
-
-    private void DrawTransformSnapModeToggleButton(string id, FontAwesomeIcon icon, GizmoTransformMode mode, bool enabled, string tooltip)
-    {
-        if (!DrawTransformSnapActionButton(id, icon, EditorColors.TransformModeAccent(mode), enabled, tooltip))
-        {
-            return;
-        }
-
-        _gizmo.Settings.TransformSnapSettings = mode switch
-        {
-            GizmoTransformMode.Translation => _gizmo.Settings.TransformSnapSettings with { PositionEnabled = !_gizmo.Settings.TransformSnapSettings.PositionEnabled },
-            GizmoTransformMode.Rotation => _gizmo.Settings.TransformSnapSettings with { RotationEnabled = !_gizmo.Settings.TransformSnapSettings.RotationEnabled },
-            GizmoTransformMode.Scale => _gizmo.Settings.TransformSnapSettings with { ScaleEnabled = !_gizmo.Settings.TransformSnapSettings.ScaleEnabled },
-            _ => _gizmo.Settings.TransformSnapSettings,
-        };
-    }
-
-    private static void DrawTransformSnapSectionCard(
-        string id,
-        FontAwesomeIcon icon,
-        string title,
-        Vector4 accent,
-        bool enabled,
-        float step,
-        float defaultStep,
-        string format,
-        float min,
-        float max,
-        float speed,
-        Action<float> apply)
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        var nextStep = step;
-        var changed = false;
-        EditorIcon.Metrics iconMetrics = EditorIcon.Measure(icon);
-        var iconColumnWidth = MathF.Max(24f * scale, iconMetrics.Size.X + (8f * scale));
-
-        EditorCard.DrawPanelCard(
-            id,
-            ThemeColors.WithAlpha(ThemeColors.ButtonDefault, enabled ? 0.28f : 0.18f),
-            ThemeColors.WithAlpha(accent, enabled ? 0.42f : 0.20f),
-            8f * scale,
-            new Vector2(8f * scale, 6f * scale),
-            () =>
+            ImGuiHelpers.ScaledDummy(TransformSnapPopupSectionSpacing);
+            var card = new EditorCard(
+                ThemeColors.WithAlpha(ThemeColors.ButtonDefault, enabled ? 0.28f : 0.18f),
+                ThemeColors.WithAlpha(Accent, enabled ? 0.42f : 0.20f))
             {
-                using var table = ImRaii.Table($"##{id}Row", 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoPadInnerX | ImGuiTableFlags.NoPadOuterX);
-                if (table)
-                {
-                    ImGui.TableSetupColumn("Icon", ImGuiTableColumnFlags.WidthFixed, iconColumnWidth);
-                    ImGui.TableSetupColumn("Label", ImGuiTableColumnFlags.WidthFixed, 58f * scale);
-                    ImGui.TableSetupColumn("Value", ImGuiTableColumnFlags.WidthStretch, 1f);
-                    ImGui.TableNextRow();
+                Padding = EditorLayout.ScaledVector(8f, 6f),
+            };
+            float? change = null;
+            card.Draw(_id, () => change = DrawRow(step, defaultStep));
+            return change;
+        }
 
-                    ImGui.TableNextColumn();
-                    ImDrawListPtr drawList = ImGui.GetWindowDrawList();
-                    Vector2 iconAreaMin = ImGui.GetCursorScreenPos();
-                    Vector2 iconAreaSize = new(iconColumnWidth - (2f * scale), ImGui.GetFrameHeight());
-                    ImGui.Dummy(iconAreaSize);
-                    EditorIcon.DrawCentered(
-                        drawList,
-                        icon,
-                        iconAreaMin,
-                        iconAreaMin + iconAreaSize,
-                        accent);
-
-                    ImGui.TableNextColumn();
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted(title);
-
-                    ImGui.TableNextColumn();
-                    var buttonWidth = 24f * scale;
-                    var controlGap = 4f * scale;
-                    var inputWidth = MathF.Max(40f * scale, ImGui.GetContentRegionAvail().X - (buttonWidth * 2f) - (controlGap * 2f));
-
-                    if (DrawTransformSnapStepButton($"##{id}StepDown", "-", accent, new Vector2(buttonWidth, 0f)))
-                    {
-                        changed = UpdateTransformSnapStep(ref nextStep, nextStep - speed, step, min, max, step);
-                    }
-
-                    ImGui.SameLine(0f, controlGap);
-                    ImGui.SetNextItemWidth(inputWidth);
-                    using var border = ImRaii.PushColor(ImGuiCol.Border, ThemeColors.WithAlpha(accent, 0.90f));
-                    using var borderSize = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 1f * scale);
-                    if (ImGui.DragFloat($"##{id}Step", ref nextStep, speed, min, max, format))
-                    {
-                        changed = UpdateTransformSnapStep(ref nextStep, nextStep, step, min, max, step);
-                    }
-                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right) && !AreTransformSnapStepsEqual(step, defaultStep))
-                    {
-                        changed = UpdateTransformSnapStep(ref nextStep, defaultStep, step, min, max, defaultStep);
-                    }
-
-                    ImGui.SameLine(0f, controlGap);
-                    if (DrawTransformSnapStepButton($"##{id}StepUp", "+", accent, new Vector2(buttonWidth, 0f)))
-                    {
-                        changed = UpdateTransformSnapStep(ref nextStep, nextStep + speed, step, min, max, step);
-                    }
-                }
-            });
-
-        if (changed)
+        private float? DrawRow(float step, float defaultStep)
         {
-            apply(nextStep);
+            const ImGuiTableFlags flags = ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoPadInnerX | ImGuiTableFlags.NoPadOuterX;
+            using var table = ImRaii.Table(_rowId, 3, flags);
+
+            if (!table)
+                return null;
+
+            float scale = ImGuiHelpers.GlobalScale;
+            float iconWidth = MathF.Max(24f * scale, EditorIcon.Measure(icon).Size.X + 8f * scale);
+            ImGui.TableSetupColumn("Icon", ImGuiTableColumnFlags.WidthFixed, iconWidth);
+            ImGui.TableSetupColumn("Label", ImGuiTableColumnFlags.WidthFixed, 58f * scale);
+            ImGui.TableSetupColumn("Value", ImGuiTableColumnFlags.WidthStretch, 1f);
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            Vector2 min = ImGui.GetCursorScreenPos();
+            Vector2 size = new(iconWidth - 2f * scale, ImGui.GetFrameHeight());
+            ImGui.Dummy(size);
+            EditorIcon.DrawCentered(ImGui.GetWindowDrawList(), icon, min, min + size, Accent);
+
+            ImGui.TableNextColumn();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted(title);
+            ImGui.TableNextColumn();
+
+            float buttonWidth = 24f * scale;
+            float gap = 4f * scale;
+            float inputWidth = MathF.Max(40f * scale, ImGui.GetContentRegionAvail().X - 2f * (buttonWidth + gap));
+            bool changed = DrawStepButton(_decreaseId, buttonWidth);
+            float value = changed ? step - drag.Speed : step;
+
+            ImGui.SameLine(0f, gap);
+            ImGui.SetNextItemWidth(inputWidth);
+            using var border = ImRaii.PushColor(ImGuiCol.Border, ThemeColors.WithAlpha(Accent, 0.90f));
+            using var borderSize = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, scale);
+            string format = mode == GizmoTransformMode.Rotation ? "%.2f" : "%.3f";
+            changed |= ImGui.DragFloat(_stepId, ref value, drag.Speed, drag.Min, drag.Max, format);
+
+            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+            {
+                value = defaultStep;
+                changed = true;
+            }
+
+            ImGui.SameLine(0f, gap);
+
+            if (DrawStepButton(_increaseId, buttonWidth))
+            {
+                value += drag.Speed;
+                changed = true;
+            }
+
+            if (!changed || !float.IsFinite(value))
+                return null;
+
+            value = drag.Clamp(value);
+            return NumericsUtility.IsNearlyEqual(step, value, TransformSnapStepEqualityTolerance) ? null : value;
+        }
+
+        private bool DrawStepButton(string id, float width)
+        {
+            using var colors = ImRaii.PushColor(ImGuiCol.Button, ThemeColors.WithAlpha(ThemeColors.ButtonDefault, 0.82f))
+                .Push(ImGuiCol.ButtonHovered, ThemeColors.WithAlpha(Accent, 0.14f))
+                .Push(ImGuiCol.ButtonActive, ThemeColors.WithAlpha(Accent, 0.20f))
+                .Push(ImGuiCol.Border, ThemeColors.WithAlpha(Accent, 0.56f));
+            using var style = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, MathF.Max(ImGuiHelpers.GlobalScale, 1f))
+                .Push(ImGuiStyleVar.FrameRounding, EditorLayout.Scaled(6f));
+            return ImGui.Button(id, new Vector2(width, 0f));
         }
     }
 
@@ -337,58 +272,16 @@ internal sealed partial class EditorToolbar
             style: useAccentWhenInactive ? EditorToggleIconButtonStyle.Outlined : EditorToggleIconButtonStyle.MutedOutline);
     }
 
-    private bool AreAnyTransformSnapModesEnabled()
-        => _gizmo.Settings.TransformSnapSettings.PositionEnabled
-           || _gizmo.Settings.TransformSnapSettings.RotationEnabled
-           || _gizmo.Settings.TransformSnapSettings.ScaleEnabled;
-
-    private bool AreAllTransformSnapModesEnabled()
-        => _gizmo.Settings.TransformSnapSettings.PositionEnabled
-           && _gizmo.Settings.TransformSnapSettings.RotationEnabled
-           && _gizmo.Settings.TransformSnapSettings.ScaleEnabled;
-
     private void ToggleAllTransformSnapModes()
     {
-        var enableAll = !AreAllTransformSnapModesEnabled();
-        _gizmo.Settings.TransformSnapSettings = _gizmo.Settings.TransformSnapSettings with
+        SceneTransformSnapSettings settings = _gizmo.Settings.TransformSnapSettings;
+        bool enableAll = !(settings.PositionEnabled && settings.RotationEnabled && settings.ScaleEnabled);
+        _gizmo.Settings.TransformSnapSettings = settings with
         {
             PositionEnabled = enableAll,
             RotationEnabled = enableAll,
             ScaleEnabled = enableAll,
         };
-    }
-
-    private static string FormatTransformSnapStep(float step)
-        => step.ToString("0.###");
-
-    private static bool AreTransformSnapStepsEqual(float left, float right)
-        => NumericsUtility.IsNearlyEqual(left, right, TransformSnapStepEqualityTolerance);
-
-    private static bool UpdateTransformSnapStep(ref float currentStep, float candidateStep, float originalStep, float min, float max, float fallbackStep)
-    {
-        currentStep = SanitizeTransformSnapStep(candidateStep, min, max, fallbackStep);
-        return !AreTransformSnapStepsEqual(originalStep, currentStep);
-    }
-
-    private static float SanitizeTransformSnapStep(float value, float min, float max, float fallback)
-    {
-        if (!float.IsFinite(value))
-        {
-            value = fallback;
-        }
-
-        return Math.Clamp(value, min, max);
-    }
-
-    private static bool DrawTransformSnapStepButton(string id, string label, Vector4 accent, Vector2 size)
-    {
-        using var button = ImRaii.PushColor(ImGuiCol.Button, ThemeColors.WithAlpha(ThemeColors.ButtonDefault, 0.82f));
-        using var hovered = ImRaii.PushColor(ImGuiCol.ButtonHovered, ThemeColors.WithAlpha(accent, 0.14f));
-        using var active = ImRaii.PushColor(ImGuiCol.ButtonActive, ThemeColors.WithAlpha(accent, 0.20f));
-        using var border = ImRaii.PushColor(ImGuiCol.Border, ThemeColors.WithAlpha(accent, 0.56f));
-        using var borderSize = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, MathF.Max(1f * ImGuiHelpers.GlobalScale, 1f));
-        using var frameRounding = ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 6f * ImGuiHelpers.GlobalScale);
-        return ImGui.Button($"{label}{id}", size);
     }
 
     private static bool IsTransformSnapPopupOpen()

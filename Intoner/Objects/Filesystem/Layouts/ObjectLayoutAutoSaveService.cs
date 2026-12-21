@@ -84,7 +84,7 @@ internal sealed class ObjectLayoutAutoSaveService : IObjectLayoutAutoSaveService
         {
             ObjectPersistentWorkspaceSnapshot workspace = _persistenceState.CaptureWorkspace(savedAtUtc);
             if (workspace.StandaloneObjects.Count == 0 && workspace.StandaloneGroups.Count == 0
-                && workspace.StandaloneFolders.Count == 0 && workspace.Layouts.Count == 0)
+                && workspace.StandaloneEnvironments.IsEmpty && workspace.StandaloneFolders.Count == 0 && workspace.Layouts.Count == 0)
             {
                 _fileSystem.DeleteFile(_pathService.ObjectAutosaveCurrentPath);
             }

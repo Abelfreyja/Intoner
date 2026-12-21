@@ -191,7 +191,6 @@ internal static class IndexedFolderPathResolver
                 layerNames.Add(name.ToLowerInvariant() + ".sgb");
             }
         };
-        LayoutSectionVisitor collectLayers = (reader, _) => reader.VisitSceneLayers(collectName, cancellationToken);
         SqpackPathNames inferredPaths = new();
         bool complete = gameData.VisitFilesInFolders(folders, loadedPaths, LayoutFileReader.SharedGroupMagic, CollectFile, cancellationToken);
         return (inferredPaths.Paths, complete);
@@ -201,7 +200,11 @@ internal static class IndexedFolderPathResolver
             layerNames.Clear();
             try
             {
-                new LayoutFileReader(data, "indexed shared group").VisitSections(collectLayers, cancellationToken, LayoutFileReader.SceneSection);
+                LayoutFileReader.SectionReader sections = new(new(data, "indexed shared group"), cancellationToken);
+                while (sections.TryRead(LayoutFileReader.SceneSection, out LayoutFileReader scene))
+                {
+                    scene.VisitSceneLayers(collectName, cancellationToken);
+                }
             }
             catch (InvalidDataException ex)
             {

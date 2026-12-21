@@ -19,15 +19,10 @@ internal readonly record struct ObjectLayoutTransferResult(bool Success, ObjectL
         => new(false, null, message);
 }
 
-internal sealed record ObjectLayoutImportPayload(
-    string Name,
-    IReadOnlyList<ObjectSnapshot> Snapshots,
-    IReadOnlyList<ObjectFolderSnapshot> Folders,
-    string SuccessMessage)
+internal sealed record ObjectLayoutImportPayload(string SuccessMessage) : ObjectLayoutDefinition
 {
     public IReadOnlyList<string> RecoveryNotes { get; init; } = [];
     public ObjectRuntimeLocationContext? RequiredLocation { get; init; }
-    public IReadOnlyList<SceneGroupSnapshot> Groups { get; init; } = [];
 }
 
 #pragma warning restore MA0048

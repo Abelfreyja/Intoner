@@ -1,5 +1,6 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
+using Intoner.Objects.Utils;
 using Intoner.Services.Serialization;
 using System.Text.Json;
 
@@ -37,13 +38,13 @@ internal sealed class ObjectLayoutTransferCodec(
                 return false;
             }
 
-            payload = new ObjectLayoutImportPayload(
-                layout.Name,
-                layout.Objects.Select(static snapshot => snapshot with { LayoutId = null }).ToList(),
-                layout.Folders,
-                $"Imported layout '{layout.Name}' from json.")
+            payload = new ObjectLayoutImportPayload($"Imported layout '{layout.Name}' from json.")
             {
-                Groups = layout.Groups.Select(static group => group with { LayoutId = null }).ToArray(),
+                Name = layout.Name,
+                Folders = layout.Folders,
+                Objects = ObjectSnapshotUtility.AssignLayout(layout.Objects, null),
+                Groups = ObjectSnapshotUtility.AssignLayout(layout.Groups, null),
+                Environments = layout.Environments,
             };
             return true;
         }
@@ -88,6 +89,12 @@ internal sealed class ObjectLayoutTransferCodec(
         }
 
         json = MakePlaceJsonSerializer.Serialize(document);
+
+        if (layout.Environments.Length > 0)
+        {
+            successMessage += $" Skipped {layout.Environments.Length} Environment entries.";
+        }
+
         return true;
     }
 

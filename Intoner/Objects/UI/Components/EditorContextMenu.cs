@@ -42,13 +42,51 @@ internal static class EditorContextMenu
     public static ImRaii.StyleDisposable PushStyle()
     {
         float scale = ImGuiHelpers.GlobalScale;
-        return ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(PopupPadding * scale, PopupPadding * scale))
+        return ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(MathF.Round(PopupPadding * scale)))
             .Push(ImGuiStyleVar.ItemSpacing, new Vector2(0f, PopupItemSpacing * scale));
     }
 
-    private enum ChoiceMode { None, Single, Multiple }
+    private enum RowKind { Action, SubMenu, List, Choice, Checkbox }
 
-    private readonly record struct RowInteraction(bool Activated, bool Hovered, Vector2 Min, Vector2 Max, bool CheckboxActivated = false);
+    [StructLayout(LayoutKind.Auto)]
+    internal readonly record struct Item(FontAwesomeIcon Icon, string Label)
+    {
+        public string? Id { get; init; }
+        public bool Enabled { get; init; } = true;
+        public bool Selected { get; init; }
+        public Vector4? Color { get; init; }
+        public Vector4? Accent { get; init; }
+        public string? Tooltip { get; init; }
+        public IReadOnlyList<EditorBadge>? Badges { get; init; }
+        public float? Height { get; init; }
+
+        public bool DrawInList(bool closeOnActivation = false)
+            => DrawRow(this, RowKind.List).Finish(closeOnActivation);
+    }
+
+    private readonly record struct RowInteraction(bool Activated, bool Hovered, Vector2 Min, Vector2 Max, bool CheckboxActivated = false)
+    {
+        public bool Finish(bool close)
+        {
+            if (Activated && close)
+                ImGui.CloseCurrentPopup();
+
+            return Activated;
+        }
+
+        public void DrawBackground(ImDrawListPtr drawList, in Item item, bool checkbox)
+        {
+            float opacity = item.Selected && !checkbox ? 0.14f : 0f;
+            if (item.Enabled && Hovered)
+                opacity = ImGui.IsItemActive() ? 0.34f : 0.24f;
+
+            if (opacity <= 0f)
+                return;
+
+            Vector4 highlight = item.Accent ?? item.Color ?? ThemeColors.AccentPrimary;
+            drawList.AddRectFilled(Min, Max, ImGui.GetColorU32(ThemeColors.WithAlpha(highlight, opacity)), EditorLayout.Scaled(4f));
+        }
+    }
 
     internal readonly record struct OptionsMenu(string Id, FontAwesomeIcon Icon, string Title, float Width)
     {
@@ -86,14 +124,16 @@ internal static class EditorContextMenu
     }
 
     /// <summary> begins a menu at the supplied screen anchor with an optional width in scaled pixels </summary>
-    public static PopupScope BeginDropdown(string id, bool open, Vector2 anchor, float? width = null, Vector4? tooltipAccent = null)
+    public static PopupScope BeginDropdown(string id, bool open, Vector2 anchor, float? width = null, Vector4? tooltipAccent = null, bool fitToContents = false)
     {
         if (open)
         {
             ImGui.OpenPopup(id);
         }
 
-        return BeginPopup(id, anchor, ImGuiCond.Appearing, width, tooltipAccent: tooltipAccent);
+        Vector2? position = open || !fitToContents ? anchor : null;
+        return BeginPopup(id, position, ImGuiCond.Appearing, width, tooltipAccent: tooltipAccent,
+            maximumHeight: fitToContents ? ImGui.GetWindowViewport().WorkSize.Y : null);
     }
 
     /// <summary> opens beside a control, aligned to its vertical center </summary>
@@ -122,7 +162,8 @@ internal static class EditorContextMenu
         ImGuiCond positionCondition,
         float? width = null,
         ImGuiWindowFlags flags = PopupFlags,
-        Vector4? tooltipAccent = null)
+        Vector4? tooltipAccent = null,
+        float? maximumHeight = null)
     {
         if (ImGui.IsPopupOpen(id))
         {
@@ -131,7 +172,7 @@ internal static class EditorContextMenu
                 ImGui.SetNextWindowPos(anchor.Value, positionCondition);
             }
 
-            ApplyPopupConstraints(width);
+            ApplyPopupConstraints(width, maximumHeight: maximumHeight);
         }
 
         if ((flags & ImGuiWindowFlags.ChildMenu) != ImGuiWindowFlags.None)
@@ -146,45 +187,29 @@ internal static class EditorContextMenu
         return new PopupScope(id, flags, tooltipAccent);
     }
 
-    public static bool DrawItem(
-        FontAwesomeIcon icon,
-        string label,
-        bool selected = false,
-        bool enabled = true,
-        string? id = null,
-        Vector4? color = null,
-        string? tooltip = null,
-        bool constrainWidth = false,
-        IReadOnlyList<EditorBadge>? badges = null,
-        Vector4? accent = null,
-        float? height = null,
-        bool closeOnActivation = true)
-    {
-        RowInteraction interaction = DrawRow(id ?? label, icon, label, selected, enabled, hasSubMenu: false, color, tooltip, constrainWidth, badges, accent, height);
-        return closeOnActivation ? CloseOnActivation(interaction.Activated) : interaction.Activated;
-    }
+    public static bool DrawItem(FontAwesomeIcon icon, string label, bool selected = false, bool enabled = true,
+        string? id = null, Vector4? color = null, string? tooltip = null, Vector4? accent = null)
+        => DrawRow(new(icon, label)
+        {
+            Id = id, Selected = selected, Enabled = enabled, Color = color, Tooltip = tooltip, Accent = accent,
+        }, RowKind.Action).Finish(close: true);
 
     public static bool DrawOption(FontAwesomeIcon icon, string label, bool selected, Vector4 accent, bool enabled = true, string? tooltip = null)
-        => DrawItem(icon, label, selected, enabled, tooltip: tooltip, constrainWidth: true, accent: accent, closeOnActivation: false);
+        => new Item(icon, label) { Selected = selected, Accent = accent, Enabled = enabled, Tooltip = tooltip }.DrawInList();
 
     public static bool DrawChoice(string id, string label, bool? selected, Vector4 accent,
-        string? count = null, float? height = null, bool closeOnActivation = true, ImTextureID? itemIcon = null)
+        string? count = null, float? height = null, EditorImage? itemIcon = null)
     {
-        FontAwesomeIcon icon = ResolveChoiceIcon(selected);
-        EditorBadge? countBadge = string.IsNullOrEmpty(count) ? null : new EditorBadge(count, EditorBadgeStyle.Muted);
-        RowInteraction interaction = DrawRow(id, icon,
-            label, selected is not false, enabled: true, hasSubMenu: false, color: null, tooltip: null,
-            constrainWidth: true, accent: accent, height: height,
-            choice: closeOnActivation ? ChoiceMode.Single : ChoiceMode.Multiple, trailingBadge: countBadge, itemIcon: itemIcon);
-
-        return closeOnActivation ? CloseOnActivation(interaction.Activated) : interaction.Activated;
+        var item = Choice(id, label, selected, accent) with { Height = height };
+        return DrawRow(item, RowKind.Choice, count: count, itemIcon: itemIcon).Finish(close: true);
     }
+
+    public static bool DrawCheckbox(string id, string label, bool? selected, Vector4 accent)
+        => DrawRow(Choice(id, label, selected, accent), RowKind.Checkbox).Activated;
 
     public static bool DrawTreeChoice(string id, string label, bool? selected, ref bool expanded, Vector4 accent)
     {
-        RowInteraction interaction = DrawRow(id, ResolveChoiceIcon(selected),
-            label, selected is not false, enabled: true, hasSubMenu: false, color: null, tooltip: null,
-            constrainWidth: true, accent: accent, choice: ChoiceMode.Multiple, expanded: expanded);
+        RowInteraction interaction = DrawRow(Choice(id, label, selected, accent), RowKind.Checkbox, expanded);
 
         if (!interaction.CheckboxActivated
             && (interaction.Activated || ImGui.IsItemFocused() && ImGui.IsKeyPressed(ImGuiKey.Enter)))
@@ -207,22 +232,15 @@ internal static class EditorContextMenu
         return interaction.CheckboxActivated;
     }
 
-    private static FontAwesomeIcon ResolveChoiceIcon(bool? selected)
-        => selected switch
+    private static Item Choice(string id, string label, bool? selected, Vector4 accent)
+    {
+        FontAwesomeIcon icon = selected switch
         {
             true => FontAwesomeIcon.Check,
             null => FontAwesomeIcon.Minus,
             _ => FontAwesomeIcon.None,
         };
-
-    private static bool CloseOnActivation(bool activated)
-    {
-        if (activated)
-        {
-            ImGui.CloseCurrentPopup();
-        }
-
-        return activated;
+        return new(icon, label) { Id = id, Selected = selected is not false, Accent = accent };
     }
 
     public static SubMenuScope BeginSubMenu(
@@ -235,7 +253,10 @@ internal static class EditorContextMenu
         Vector4? accent = null)
     {
         string popupId = $"##editorContextSubMenu:{id}";
-        RowInteraction interaction = DrawRow(id, icon, label, selected: false, enabled, hasSubMenu: true, color, tooltip, accent: accent);
+        RowInteraction interaction = DrawRow(new(icon, label)
+        {
+            Id = id, Enabled = enabled, Color = color, Tooltip = tooltip, Accent = accent,
+        }, RowKind.SubMenu);
 
         if (enabled && (interaction.Hovered || interaction.Activated) && !ImGui.IsPopupOpen(popupId))
         {
@@ -319,43 +340,63 @@ internal static class EditorContextMenu
         return new Vector2(maxWidth, maxHeight);
     }
 
-    private static RowInteraction DrawRow(
-        string id,
-        FontAwesomeIcon icon,
-        string label,
-        bool selected,
-        bool enabled,
-        bool hasSubMenu,
-        Vector4? color,
-        string? tooltip,
-        bool constrainWidth = false,
-        IReadOnlyList<EditorBadge>? badges = null,
-        Vector4? accent = null,
-        float? height = null,
-        ChoiceMode choice = ChoiceMode.None,
-        EditorBadge? trailingBadge = null,
-        bool? expanded = null,
-        ImTextureID? itemIcon = null)
+    private static RowInteraction SubmitRow(in Item item, RowKind kind, Vector2 size)
     {
-        label ??= string.Empty;
+        bool activated;
+        bool hovered;
+        bool choice = kind is RowKind.Choice or RowKind.Checkbox;
+        string id = $"##editorContextMenuItem:{item.Id ?? item.Label}";
+        using (ImRaii.Disabled(!item.Enabled))
+        {
+            if (choice)
+            {
+                using ImRaii.ColorDisposable colors = ImRaii.PushColor(ImGuiCol.Header, Vector4.Zero)
+                    .Push(ImGuiCol.HeaderHovered, Vector4.Zero)
+                    .Push(ImGuiCol.HeaderActive, Vector4.Zero);
+
+                activated = ImGui.Selectable(id, false, ImGuiSelectableFlags.DontClosePopups, size);
+            }
+            else
+            {
+                activated = ImGui.InvisibleButton(id, size);
+            }
+
+            ImGuiHoveredFlags hoverFlags = ImGuiHoveredFlags.AllowWhenDisabled;
+            if (kind == RowKind.SubMenu || HasOpenChildPopup())
+            {
+                hoverFlags |= ImGuiHoveredFlags.AllowWhenBlockedByPopup;
+            }
+
+            hovered = ImGui.IsItemHovered(hoverFlags) || choice && ImGui.IsItemFocused();
+        }
+
+        Vector2 min = ImGui.GetItemRectMin();
+        Vector2 max = ImGui.GetItemRectMax();
+        return new(activated && item.Enabled, hovered, min, max);
+    }
+
+    private static RowInteraction DrawRow(in Item item, RowKind kind, bool? expanded = null,
+        string? count = null, EditorImage? itemIcon = null)
+    {
+        string label = item.Label ?? string.Empty;
         float scale = ImGuiHelpers.GlobalScale;
         float padding = RowPadding * scale;
         float gap = RowGap * scale;
-        bool multiple = choice == ChoiceMode.Multiple;
-        FontAwesomeIcon leadingIcon = icon;
-
-        if (expanded.HasValue)
+        bool multiple = kind == RowKind.Checkbox;
+        FontAwesomeIcon leadingIcon = expanded switch
         {
-            leadingIcon = expanded.Value ? FontAwesomeIcon.ChevronDown : FontAwesomeIcon.ChevronRight;
-        }
-
+            true => FontAwesomeIcon.ChevronDown,
+            false => FontAwesomeIcon.ChevronRight,
+            _ => item.Icon,
+        };
         EditorIcon.Metrics iconMetrics = multiple && !expanded.HasValue || leadingIcon == FontAwesomeIcon.None
             ? default : EditorIcon.Measure(leadingIcon);
-        FontAwesomeIcon? trailingIcon = choice switch
+        FontAwesomeIcon? trailingIcon = kind switch
         {
-            ChoiceMode.None => ResolveTrailingIcon(selected, hasSubMenu),
-            ChoiceMode.Multiple when icon != FontAwesomeIcon.None => icon,
-            _ => null,
+            RowKind.SubMenu => FontAwesomeIcon.ChevronRight,
+            RowKind.Checkbox => item.Icon == FontAwesomeIcon.None ? null : item.Icon,
+            RowKind.Choice => null,
+            _ => item.Selected ? FontAwesomeIcon.Check : null,
         };
         float trailingIconScale = multiple ? 0.65f : 1f;
         EditorIcon.Metrics trailingMetrics = trailingIcon is { } value
@@ -363,65 +404,32 @@ internal static class EditorContextMenu
             : default;
         float iconColumnWidth = MathF.Max(IconColumnWidth * scale, MathF.Max(iconMetrics.Size.X, trailingMetrics.Size.X));
 
-        string displayLabel = height.HasValue ? label.ReplaceLineEndings(" ") : label;
+        string displayLabel = item.Height.HasValue ? label.ReplaceLineEndings(" ") : label;
         Vector2 labelSize = ImGui.CalcTextSize(displayLabel);
-        float rowHeight = height ?? MathF.Max(
+        float rowHeight = item.Height ?? MathF.Max(
             RowHeight * scale,
             MathF.Max(labelSize.Y, MathF.Max(iconMetrics.Size.Y, trailingMetrics.Size.Y)) + (10f * scale));
         float leadingWidth = multiple && !expanded.HasValue ? 0f : iconColumnWidth + gap;
         float imageEdge = itemIcon.HasValue ? MathF.Min(EditorIcon.ItemImageSize, rowHeight - 4f * scale) : 0f;
         float imageWidth = itemIcon.HasValue ? imageEdge + gap : 0f;
-        float naturalWidth = padding
-            + leadingWidth
-            + imageWidth
-            + labelSize.X
-            + gap
-            + iconColumnWidth
-            + padding;
-        float availableWidth = ImGui.GetContentRegionAvail().X;
-        float maximumRowWidth = (MaximumPopupWidth * scale) - (ImGui.GetStyle().WindowPadding.X * 2f);
-        float rowWidth = constrainWidth ? MathF.Max(1f, availableWidth) : MathF.Min(maximumRowWidth, MathF.Max(availableWidth, naturalWidth));
+        float rowWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
 
-        bool activated;
-        bool hovered;
-        bool childPopupOpen = HasOpenChildPopup();
-        using (ImRaii.Disabled(!enabled))
+        if (kind is RowKind.Action or RowKind.SubMenu)
         {
-            if (choice != ChoiceMode.None)
-            {
-                using ImRaii.ColorDisposable colors = ImRaii.PushColor(ImGuiCol.Header, Vector4.Zero)
-                    .Push(ImGuiCol.HeaderHovered, Vector4.Zero)
-                    .Push(ImGuiCol.HeaderActive, Vector4.Zero);
-
-                activated = ImGui.Selectable($"##editorContextMenuItem:{id}", false, ImGuiSelectableFlags.DontClosePopups, new Vector2(rowWidth, rowHeight));
-            }
-            else
-            {
-                activated = ImGui.InvisibleButton($"##editorContextMenuItem:{id}", new Vector2(rowWidth, rowHeight));
-            }
-
-            ImGuiHoveredFlags hoverFlags = ImGuiHoveredFlags.AllowWhenDisabled;
-            if (hasSubMenu || childPopupOpen)
-            {
-                hoverFlags |= ImGuiHoveredFlags.AllowWhenBlockedByPopup;
-            }
-
-            hovered = ImGui.IsItemHovered(hoverFlags) || choice != ChoiceMode.None && ImGui.IsItemFocused();
+            float naturalWidth = 2f * padding + leadingWidth + imageWidth + labelSize.X + gap + iconColumnWidth;
+            float maximumWidth = MaximumPopupWidth * scale - ImGui.GetStyle().WindowPadding.X * 2f;
+            rowWidth = MathF.Min(maximumWidth, MathF.Max(rowWidth, naturalWidth));
         }
 
-        Vector2 min = ImGui.GetItemRectMin();
-        Vector2 max = ImGui.GetItemRectMax();
-        RowInteraction interaction = new(activated && enabled, hovered, min, max);
+        RowInteraction interaction = SubmitRow(item, kind, new(rowWidth, rowHeight));
 
         if (!ImGui.IsItemVisible())
-        {
             return interaction;
-        }
 
-        bool active = ImGui.IsItemActive();
         ImDrawListPtr drawList = ImGui.GetWindowDrawList();
-        DrawRowBackground(drawList, min, max, selected && !multiple, hovered, active, enabled, accent ?? color);
-
+        interaction.DrawBackground(drawList, item, multiple);
+        Vector2 min = interaction.Min;
+        Vector2 max = interaction.Max;
         float contentHeight = max.Y - min.Y;
         Vector2 iconPosition = new(
             min.X + padding + ((iconColumnWidth - iconMetrics.Size.X) * 0.5f),
@@ -433,24 +441,24 @@ internal static class EditorContextMenu
         Vector2 trailingPosition = new(
             trailingRight - trailingMetrics.Size.X - ((iconColumnWidth - trailingMetrics.Size.X) * 0.5f),
             min.Y + ((contentHeight - trailingMetrics.Size.Y) * 0.5f));
-        float trailingWidth = choice == ChoiceMode.Single ? 0f : iconColumnWidth;
+        float trailingWidth = kind == RowKind.Choice ? 0f : iconColumnWidth;
         float labelWidth = MathF.Max(1f, trailingRight - trailingWidth - gap - labelPosition.X);
         Vector2 tooltipMax = max;
 
-        if (badges is { Count: > 0 } || trailingBadge.HasValue)
+        if (item.Badges is { Count: > 0 } || !string.IsNullOrEmpty(count))
         {
-            float badgeLeft = EditorBadgeRenderer.DrawRightAligned(drawList, badges, trailingBadge,
-                choice == ChoiceMode.Single ? trailingRight : trailingRight - iconColumnWidth - gap,
-                min.Y + (contentHeight - EditorBadgeRenderer.Height) * 0.5f,
-                selected: false, contentAlpha: 1f, panelSurface: true);
+            EditorBadge? trailingBadge = string.IsNullOrEmpty(count) ? null : new EditorBadge(count, EditorBadgeStyle.Muted);
+            float badgeLeft = new EditorBadgeRenderer(item.Badges, trailingBadge).DrawRightAligned(drawList,
+                new(kind == RowKind.Choice ? trailingRight : trailingRight - iconColumnWidth - gap,
+                    min.Y + (contentHeight - EditorBadgeRenderer.Height) * 0.5f), EditorBadgeRenderer.Frame.Panel);
             labelWidth = MathF.Max(1f, badgeLeft - gap - labelPosition.X);
             tooltipMax.X = badgeLeft - gap;
         }
 
         EditorTextUtility.ClippedText visibleLabel = EditorTextUtility.ClipTextToWidthResult(displayLabel, labelWidth);
-        Vector4 textColor = ResolveRowColor(color, enabled);
-        Vector4 iconColor = accent.HasValue ? ResolveRowColor(accent, enabled) : textColor;
-        if (!accent.HasValue && !color.HasValue && enabled && (hovered || selected))
+        Vector4 textColor = ResolveRowColor(item.Color, item.Enabled);
+        Vector4 iconColor = item.Accent.HasValue ? ResolveRowColor(item.Accent, item.Enabled) : textColor;
+        if (!item.Accent.HasValue && !item.Color.HasValue && item.Enabled && (interaction.Hovered || item.Selected))
         {
             iconColor = ThemeColors.AccentBlue;
         }
@@ -459,7 +467,7 @@ internal static class EditorContextMenu
         {
             Vector2 imageMin = new(min.X + padding + leadingWidth, min.Y + (contentHeight - imageEdge) * 0.5f);
             Vector2 imageMax = imageMin + new Vector2(imageEdge);
-            EditorIcon.DrawImage(drawList, itemIcon.Value, imageMin, imageMax, textColor.W);
+            itemIcon.Value.DrawIcon(drawList, imageMin, imageMax, textColor.W);
         }
 
         if ((!multiple || expanded.HasValue) && leadingIcon != FontAwesomeIcon.None)
@@ -483,21 +491,21 @@ internal static class EditorContextMenu
                 };
             }
 
-            Vector4 checkAccent = accent ?? ThemeColors.AccentPrimary;
+            Vector4 checkAccent = item.Accent ?? ThemeColors.AccentPrimary;
             drawList.AddRectFilled(checkMin, checkMax,
-                ImGui.GetColorU32(selected ? checkAccent with { W = 0.16f } : ThemeColors.Style(ImGuiCol.FrameBg)), 3f * scale);
+                ImGui.GetColorU32(item.Selected ? checkAccent with { W = 0.16f } : ThemeColors.Style(ImGuiCol.FrameBg)), 3f * scale);
             drawList.AddRect(checkMin, checkMax,
-                ImGui.GetColorU32(selected || hovered ? checkAccent : ThemeColors.TextDisabled with { W = 0.55f }), 3f * scale, ImDrawFlags.None, scale);
+                ImGui.GetColorU32(item.Selected || interaction.Hovered ? checkAccent : ThemeColors.TextDisabled with { W = 0.55f }), 3f * scale, ImDrawFlags.None, scale);
         }
 
         if (trailingIcon is { } resolvedTrailingIcon)
         {
-            Vector4 trailingColor = multiple ? accent ?? ThemeColors.AccentPrimary : textColor;
-            if (!multiple && color.HasValue)
+            Vector4 trailingColor = multiple ? item.Accent ?? ThemeColors.AccentPrimary : textColor;
+            if (!multiple && item.Color.HasValue)
             {
                 trailingColor = ThemeColors.WithAlpha(textColor, textColor.W * 0.72f);
             }
-            else if (!multiple && enabled)
+            else if (!multiple && item.Enabled)
             {
                 trailingColor = ThemeColors.TextDisabled;
             }
@@ -510,15 +518,15 @@ internal static class EditorContextMenu
                 trailingColor);
         }
 
-        if (hovered && IntonerTooltip.IsAreaHovered(min, tooltipMax) && !string.IsNullOrEmpty(tooltip))
+        if (interaction.Hovered && IntonerTooltip.IsAreaHovered(min, tooltipMax) && !string.IsNullOrEmpty(item.Tooltip))
         {
             IntonerTooltip.DrawDescription(
-                icon,
+                item.Icon,
                 label,
-                tooltip,
-                new IntonerTooltipOptions { Accent = accent ?? color ?? ThemeColors.AccentPrimary });
+                item.Tooltip,
+                new IntonerTooltipOptions { Accent = item.Accent ?? item.Color ?? ThemeColors.AccentPrimary });
         }
-        else
+        else if (itemIcon?.TryDrawPreview() != true)
         {
             EditorTextUtility.AttachTooltipIfClipped(min, tooltipMax - min, label,
                 visibleLabel.IsClipped || !string.Equals(displayLabel, label, StringComparison.Ordinal));
@@ -533,31 +541,6 @@ internal static class EditorContextMenu
         return context.OpenPopupStack.Size > context.BeginPopupStack.Size;
     }
 
-    private static void DrawRowBackground(
-        ImDrawListPtr drawList,
-        Vector2 min,
-        Vector2 max,
-        bool selected,
-        bool hovered,
-        bool active,
-        bool enabled,
-        Vector4? color)
-    {
-        Vector4 highlight = color ?? ThemeColors.AccentPrimary;
-        Vector4 fill = selected
-            ? ThemeColors.WithAlpha(highlight, 0.14f)
-            : Vector4.Zero;
-        if (enabled && hovered)
-        {
-            fill = ThemeColors.WithAlpha(highlight, active ? 0.34f : 0.24f);
-        }
-
-        if (fill.W > 0f)
-        {
-            drawList.AddRectFilled(min, max, ImGui.GetColorU32(fill), 4f * ImGuiHelpers.GlobalScale);
-        }
-    }
-
     private static Vector4 ResolveRowColor(Vector4? color, bool enabled)
     {
         if (!enabled)
@@ -568,16 +551,6 @@ internal static class EditorContextMenu
         }
 
         return color ?? ThemeColors.Text;
-    }
-
-    private static FontAwesomeIcon? ResolveTrailingIcon(bool selected, bool hasSubMenu)
-    {
-        if (hasSubMenu)
-        {
-            return FontAwesomeIcon.ChevronRight;
-        }
-
-        return selected ? FontAwesomeIcon.Check : null;
     }
 
     public ref struct PopupScope

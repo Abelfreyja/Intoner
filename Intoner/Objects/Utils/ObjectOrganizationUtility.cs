@@ -1,9 +1,13 @@
 using Intoner.Objects.Models;
+using Intoner.Scene;
 
 namespace Intoner.Objects.Utils;
 
 internal static class ObjectOrganizationUtility
 {
+    public static bool AreAllObjects(IReadOnlyList<SceneItemSnapshot> items)
+        => items.Count > 0 && items.All(static item => item is ObjectSceneItemSnapshot);
+
     /// <summary> joins a validated destination group without changing the member's owner or world transform </summary>
     public static ObjectSnapshot WithGroup(ObjectSnapshot snapshot, SceneGroupSnapshot group)
         => snapshot with

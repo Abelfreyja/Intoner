@@ -154,15 +154,16 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
     private const int SharedGroupResourceEventListenerOffset = 0x30;
 
-    private readonly ILogger<ObjectResourceLoader> _logger;
-    private readonly IDataManager _gameData;
-    private readonly ObjectFileReadService _fileReadService;
-    private readonly ObjectResourceTracker _resourceTracker;
-    private readonly ObjectResourceLoadScope _loadScope;
-    private readonly ObjectNativeOwnership _ownership;
-    private readonly ObjectResourceIncRefGuard _incRefGuard;
+    private readonly ILogger<ObjectResourceLoader>      _logger;
+    private readonly IDataManager                       _gameData;
+    private readonly ObjectFileReadService              _fileReadService;
+    private readonly ObjectResourceTracker              _resourceTracker;
+    private readonly ObjectResourceLoadScope            _loadScope;
+    private readonly ObjectNativeOwnership              _ownership;
+    private readonly ObjectResourceIncRefGuard          _incRefGuard;
     private readonly ResolveResourceHandleTypeDelegate? _resolveResourceHandleType;
-    private readonly ObjectResourceHooks _hooks;
+    private readonly ObjectResourceHooks                _hooks;
+
     private readonly DisposalState _disposeState = new();
 
     public ObjectResourceLoader(
@@ -175,13 +176,15 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         IGameInteropProvider gameInteropProvider,
         ISigScanner sigScanner)
     {
-        _logger = logger;
-        _gameData = gameData;
+        _logger          = logger;
+        _gameData        = gameData;
         _fileReadService = fileReadService;
         _resourceTracker = resourceTracker;
-        _loadScope = loadScope;
-        _ownership = ownership;
-        _incRefGuard = new ObjectResourceIncRefGuard(_logger);
+        _loadScope       = loadScope;
+        _ownership       = ownership;
+        _incRefGuard     = new ObjectResourceIncRefGuard(_logger);
+        _hooks           = new ObjectResourceHooks(logger);
+
         try
         {
             _resolveResourceHandleType = InteropHookUtility.CreateDelegate<ResolveResourceHandleTypeDelegate>(
@@ -189,24 +192,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
                 sigScanner,
                 IntonerSignatures.ResourceHandleTypeFromPath);
 
-            _hooks = new ObjectResourceHooks(
-                _logger,
-                gameInteropProvider,
-                sigScanner,
-                GetResourceSyncDetour,
-                GetResourceAsyncDetour,
-                ModelResourceLoadDetour,
-                ModelResourceLoadMaterialsDetour,
-                MaterialResourceLoadTexFilesDetour,
-                MaterialResourceLoadShpkFilesDetour,
-                ApricotResourceLoadDetour,
-                BgObjectLoadAnimationDataDetour,
-                SharedGroupLayoutResourceLoadDetour,
-                LayoutSharedGroupInsertObjectDetour,
-                ResourceHandleIncRefDetour,
-                ResourceHandleDestructorDetour,
-                SchedulerTimelineLoadResourcesDetour,
-                GetCachedScheduleResourceDetour);
+            _hooks.Register(this, gameInteropProvider, sigScanner);
         }
         catch
         {
@@ -274,19 +260,11 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     }
 
     public void Dispose()
-    {
-        if (!_disposeState.TryBeginDispose() && _hooks?.IsDisposed != false)
+        => _disposeState.DisposeOnce(() =>
         {
-            return;
-        }
-
-        _hooks?.Dispose();
-
-        if (_hooks?.IsDisposed != false)
-        {
+            _hooks.Dispose();
             _incRefGuard.Dispose();
-        }
-    }
+        });
 
     private bool IsDisposing
         => _disposeState.IsDisposing;
@@ -309,6 +287,11 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ObjectResourcePathEncoding.TemporaryHandlePathAction<TState, TResult> callOriginal)
     {
         using InteropHookCollection.CallbackScope callback = _hooks.EnterCallback();
+        if (!callback.IsActive)
+        {
+            return callOriginal(state);
+        }
+
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferNativeWrites();
         try
         {
@@ -330,9 +313,14 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         }
     }
 
-    private byte ModelResourceLoadDetour(ResourceHandle* handle, void* contents, byte flag)
+    internal byte ModelResourceLoadDetour(ResourceHandle* handle, void* contents, byte flag)
     {
         using InteropHookCollection.CallbackScope callback = _hooks.EnterCallback();
+        if (!callback.IsActive)
+        {
+            return _hooks.ModelResourceLoadHook!.OriginalDisposeSafe(handle, contents, flag);
+        }
+
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferNativeWrites();
         try
         {
@@ -369,23 +357,28 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         }
     }
 
-    private bool ModelResourceLoadMaterialsDetour(ModelResourceHandle* handle)
+    internal bool ModelResourceLoadMaterialsDetour(ModelResourceHandle* handle)
         => CallWithRegisteredResourceScope(
             (ResourceHandle*)handle,
             "model material load",
-            (Hook: _hooks.ModelResourceLoadMaterialsHook!, Handle: (nint)handle),
-            static state => state.Hook.OriginalDisposeSafe((ModelResourceHandle*)state.Handle));
+            (Hooks: _hooks, Handle: (nint)handle),
+            static state => state.Hooks.ModelResourceLoadMaterialsHook!.OriginalDisposeSafe((ModelResourceHandle*)state.Handle));
 
-    private byte ApricotResourceLoadDetour(ResourceHandle* handle, void* contents, byte flag)
+    internal byte ApricotResourceLoadDetour(ResourceHandle* handle, void* contents, byte flag)
         => CallWithRegisteredResourceScope(
             handle,
             "apricot resource load",
-            (Hook: _hooks.ApricotResourceLoadHook!, Handle: (nint)handle, Contents: (nint)contents, Flag: flag),
-            static state => state.Hook.OriginalDisposeSafe((ResourceHandle*)state.Handle, (void*)state.Contents, state.Flag));
+            (Hooks: _hooks, Handle: (nint)handle, Contents: (nint)contents, Flag: flag),
+            static state => state.Hooks.ApricotResourceLoadHook!.OriginalDisposeSafe((ResourceHandle*)state.Handle, (void*)state.Contents, state.Flag));
 
-    private bool BgObjectLoadAnimationDataDetour(SceneBgObject* bgObject, CStringPointer modelPath)
+    internal bool BgObjectLoadAnimationDataDetour(SceneBgObject* bgObject, CStringPointer modelPath)
     {
         using InteropHookCollection.CallbackScope callback = _hooks.EnterCallback();
+        if (!callback.IsActive)
+        {
+            return _hooks.BgObjectLoadAnimationDataHook!.OriginalDisposeSafe(bgObject, modelPath);
+        }
+
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferNativeWrites();
         try
         {
@@ -399,24 +392,24 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         }
     }
 
-    private byte MaterialResourceLoadTexFilesDetour(MaterialResourceHandle* handle)
+    internal byte MaterialResourceLoadTexFilesDetour(MaterialResourceHandle* handle)
         => CallWithRegisteredResourceScope(
             (ResourceHandle*)handle,
             "material texture load",
-            (Hook: _hooks.MaterialResourceLoadTexFilesHook!, Handle: (nint)handle),
-            static state => state.Hook.OriginalDisposeSafe((MaterialResourceHandle*)state.Handle));
+            (Hooks: _hooks, Handle: (nint)handle),
+            static state => state.Hooks.MaterialResourceLoadTexFilesHook!.OriginalDisposeSafe((MaterialResourceHandle*)state.Handle));
 
-    private byte MaterialResourceLoadShpkFilesDetour(MaterialResourceHandle* handle)
+    internal byte MaterialResourceLoadShpkFilesDetour(MaterialResourceHandle* handle)
         => CallWithRegisteredResourceScope(
             (ResourceHandle*)handle,
             "material shader load",
-            (Hook: _hooks.MaterialResourceLoadShpkFilesHook!, Handle: (nint)handle),
-            static state => state.Hook.OriginalDisposeSafe((MaterialResourceHandle*)state.Handle));
+            (Hooks: _hooks, Handle: (nint)handle),
+            static state => state.Hooks.MaterialResourceLoadShpkFilesHook!.OriginalDisposeSafe((MaterialResourceHandle*)state.Handle));
 
     public bool EnableSharedGroupLoads()
         => _hooks.EnableSharedGroupLoads();
 
-    private void SharedGroupLayoutResourceLoadDetour(ResourceEventListener* listener, ResourceHandle* handle)
+    internal void SharedGroupLayoutResourceLoadDetour(ResourceEventListener* listener, ResourceHandle* handle)
     {
         using InteropHookCollection.CallbackScope callback = _hooks.EnterSharedGroupCallback();
 
@@ -471,7 +464,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         }
     }
 
-    private void LayoutSharedGroupInsertObjectDetour(LayoutSharedGroupObject* instance, ILayoutInstance* layoutInstance)
+    internal void LayoutSharedGroupInsertObjectDetour(LayoutSharedGroupObject* instance, ILayoutInstance* layoutInstance)
     {
         using InteropHookCollection.CallbackScope callback = _hooks.EnterCallback();
 
@@ -510,9 +503,14 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         }
     }
 
-    private nint ResourceHandleDestructorDetour(ResourceHandle* handle)
+    internal nint ResourceHandleDestructorDetour(ResourceHandle* handle)
     {
         using InteropHookCollection.CallbackScope callback = _hooks.EnterCallback();
+        if (!callback.IsActive)
+        {
+            return _hooks.ResourceHandleDestructorHook!.OriginalDisposeSafe(handle);
+        }
+
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferNativeWrites();
         try
         {
@@ -526,7 +524,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         return _hooks.ResourceHandleDestructorHook!.OriginalDisposeSafe(handle);
     }
 
-    private ResourceHandle* ResourceHandleIncRefDetour(ResourceHandle* handle)
+    internal ResourceHandle* ResourceHandleIncRefDetour(ResourceHandle* handle)
     {
         using InteropHookCollection.CallbackScope callback = _hooks.EnterCallback();
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferNativeWrites();
@@ -549,7 +547,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         }
     }
 
-    private ulong SchedulerTimelineLoadResourcesDetour(SchedulerTimeline* timeline)
+    internal ulong SchedulerTimelineLoadResourcesDetour(SchedulerTimeline* timeline)
     {
         using InteropHookCollection.CallbackScope callback = _hooks.EnterCallback();
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferNativeWrites();
@@ -581,7 +579,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         }
     }
 
-    private SchedulerResource* GetCachedScheduleResourceDetour(
+    internal SchedulerResource* GetCachedScheduleResourceDetour(
         SchedulerResourceManagement* resourceManagement,
         ScheduleResourceLoadData* loadData,
         byte useMap)
@@ -595,7 +593,6 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             {
                 return null;
             }
-
         }
         catch (Exception ex)
         {
@@ -605,7 +602,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         return _hooks.GetCachedScheduleResourceHook!.OriginalDisposeSafe(resourceManagement, loadData, useMap);
     }
 
-    private ResourceHandle* GetResourceSyncDetour(
+    internal ResourceHandle* GetResourceSyncDetour(
         ResourceManager* resourceManager,
         ResourceHandleType* handleType,
         uint* resourceType,
@@ -626,7 +623,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             file,
             line));
 
-    private ResourceHandle* GetResourceAsyncDetour(
+    internal ResourceHandle* GetResourceAsyncDetour(
         ResourceManager* resourceManager,
         ResourceHandleType* handleType,
         uint* resourceType,

@@ -22,6 +22,9 @@ internal interface ISceneLocationService
     /// <summary> gets public worlds ordered by data center and world name </summary>
     IReadOnlyList<SceneWorldInfo> PublicWorlds { get; }
 
+    /// <summary> gets named territories ordered by their localized display name </summary>
+    IReadOnlyList<SceneTerritoryInfo> Territories { get; }
+
     /// <summary> resolves a world and its data center from the game sheets </summary>
     /// <param name="worldId">the world row id</param>
     /// <param name="world">the resolved world when found</param>
@@ -39,6 +42,12 @@ internal interface ISceneLocationService
 
     /// <summary> resolves the territory name and search terms from the game sheets </summary>
     ObjectTerritoryMetadata GetTerritoryMetadata(uint territoryId);
+
+    /// <summary> resolves a weather name and icon in the client language </summary>
+    SceneWeatherInfo GetWeather(byte weatherId);
+
+    /// <summary> resolves the territory's supported weather, with forecast choices first </summary>
+    Task<TerritoryWeather> GetTerritoryWeatherAsync(uint territoryId);
 
     /// <summary> gets the current creation context for new placed items </summary>
     SceneCreationContext GetCurrentCreationContext();

@@ -10,22 +10,27 @@ namespace Intoner.Objects.UI;
 
 internal sealed class LibraryDialogs(IObjectLibrary libraryService, EditorInteraction interaction, SceneEditorCommands sceneCommands)
 {
-    internal void OpenSaveLibraryPrefabDialog(Guid? layoutId, string folderPath, string displayLabel, int objectCount)
-        => OpenSaveLibraryPrefabDialog("Save Folder to Library", displayLabel, objectCount,
+    internal void OpenSaveLibraryPrefabDialog(PlacedTreeNode folder)
+    {
+        Guid? layoutId = folder.LayoutId;
+        string folderPath = folder.FolderKey;
+        OpenSaveLibraryPrefabDialog("Save Folder to Library", folder.DisplayLabel, new(folder.AllObjects.Count, folder.EnvironmentCount),
             (name, scope) => sceneCommands.TrySavePlacedFolderToLibrary(layoutId, folderPath, name, scope));
+    }
 
     internal void OpenSaveGroupAsPrefabDialog(SceneGroupSnapshot group, int objectCount)
-        => OpenSaveLibraryPrefabDialog("Save Group to Library", group.Name, objectCount,
-            (name, scope) => sceneCommands.TrySavePlacedGroupToLibrary(group.Id, name, scope));
-
-    private void OpenSaveLibraryPrefabDialog(string title, string displayLabel, int objectCount, Func<string, SceneCreationContext, bool> save)
     {
-        if (!sceneCommands.TryGetPrefabSaveContext(objectCount, out SceneCreationContext context))
-        {
-            return;
-        }
+        Guid groupId = group.Id;
+        OpenSaveLibraryPrefabDialog("Save Group to Library", group.Name, new(objectCount, 0),
+            (name, scope) => sceneCommands.TrySavePlacedGroupToLibrary(groupId, name, scope));
+    }
 
-        string objectCountLabel = objectCount == 1 ? "1 object" : $"{objectCount} objects";
+    private void OpenSaveLibraryPrefabDialog(string title, string displayLabel, LibraryMemberCounts counts, Func<string, SceneCreationContext, bool> save)
+    {
+        if (!sceneCommands.TryGetPrefabSaveContext(counts.Total, out SceneCreationContext context))
+            return;
+
+        interaction.CommitPendingHistory();
         interaction.OpenDialog(EditorDialog.Request.TextInput(
             "object-library-prefab-save",
             title,
@@ -36,7 +41,7 @@ internal sealed class LibraryDialogs(IObjectLibrary libraryService, EditorIntera
             Accent = ThemeColors.AccentPrimary,
             InitialValue = displayLabel,
             Placeholder = "prefab name",
-            Detail = $"Save {objectCountLabel} as one reusable prefab.",
+            Detail = $"Save {ObjectEditorCatalog.FormatLibraryMembers(counts, saved: false)} as one reusable prefab.",
             Validate = input => ValidateGroupName(input, null, "Prefab"),
             FailureMessage = "The prefab could not be saved to the Library.",
         });
@@ -62,15 +67,12 @@ internal sealed class LibraryDialogs(IObjectLibrary libraryService, EditorIntera
 
     public void RenameGroup(ObjectLibraryGroup group)
     {
-        bool isPrefab = group is ObjectLibraryPrefab;
-        string groupType = isPrefab ? "Prefab" : "Folder";
+        string groupType = group is ObjectLibraryPrefab ? "Prefab" : "Folder";
         interaction.OpenDialog(EditorDialog.Request.TextInput(
             "object-library-group-rename",
             $"Rename Library {groupType}",
             $"Rename {groupType}",
-            input => isPrefab
-                ? libraryService.TryRenamePrefab(group.Id, input)
-                : libraryService.TryRenameFolder(group.Id, input)) with
+            input => libraryService.TryRenameGroup(group.Id, input)) with
         {
             Icon = FontAwesomeIcon.Edit,
             Accent = ThemeColors.AccentPrimary,

@@ -2,7 +2,9 @@ using Intoner.Logging;
 using Intoner.Objects.Filesystem.Layouts;
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
+using Intoner.Scene;
 using Microsoft.Extensions.Logging;
+using System.Collections.Immutable;
 
 namespace Intoner.Objects.Runtime;
 
@@ -90,7 +92,6 @@ internal sealed class ObjectManager : IObjectManager
     private readonly IObjectLayoutManager        _layoutManager;
     private readonly IObjectPersistenceState     _persistenceState;
     private readonly IObjectIdentityService      _objectIdentityService;
-    private readonly IObjectFolderService        _objectFolderService;
     private readonly IObjectHousingModePolicy    _housingModePolicy;
     private readonly IObjectRevisionTracker      _revisionTracker;
     private readonly IObjectScene                _scene;
@@ -102,7 +103,6 @@ internal sealed class ObjectManager : IObjectManager
         IObjectLayoutManager layoutManager,
         IObjectPersistenceState persistenceState,
         IObjectIdentityService objectIdentityService,
-        IObjectFolderService objectFolderService,
         IObjectHousingModePolicy housingModePolicy,
         IObjectRevisionTracker revisionTracker,
         IObjectScene scene)
@@ -113,7 +113,6 @@ internal sealed class ObjectManager : IObjectManager
         _layoutManager         = layoutManager;
         _persistenceState      = persistenceState;
         _objectIdentityService = objectIdentityService;
-        _objectFolderService   = objectFolderService;
         _housingModePolicy     = housingModePolicy;
         _revisionTracker       = revisionTracker;
         _scene                 = scene;
@@ -124,28 +123,23 @@ internal sealed class ObjectManager : IObjectManager
         PersistentMutationResult committedResult;
         lock (_stateLock)
         {
-            if (TryGetRevisionFailure(
-                    expectedPersistentRevision,
-                    _revisionTracker.GetPersistentSceneRevision(),
-                    "persistent scene revision",
-                    out PersistentMutationResult validationFailure))
-            {
-                return validationFailure;
-            }
+            if (CheckWorkspaceRevision(expectedPersistentRevision) is { } failure)
+                return failure;
 
             IReadOnlyList<ObjectSnapshot> persistedSnapshots = _persistenceState.GetPersistedSnapshots();
             IReadOnlyList<SceneGroupSnapshot> persistedGroups = _persistenceState.GetPersistedGroups();
-            bool promoteStandalone = _layoutManager.GetEnabledLayouts().Count == 0;
-            List<ObjectSnapshot> layoutSnapshots;
-            List<SceneGroupSnapshot> layoutGroups;
-            if (promoteStandalone)
+            IReadOnlyList<ObjectLayoutSnapshot> enabledLayouts = _layoutManager.GetEnabledLayouts();
+            bool promoteStandalone = enabledLayouts.Count == 0;
+            IReadOnlyList<ObjectSnapshot> layoutSnapshots = persistedSnapshots;
+            IReadOnlyList<SceneGroupSnapshot> layoutGroups = persistedGroups;
+
+            if (!promoteStandalone)
             {
-                layoutSnapshots = persistedSnapshots.ToList();
-                layoutGroups = persistedGroups.ToList();
-            }
-            else if (!ObjectSnapshotUtility.TryCopyWithNewIds(persistedSnapshots, persistedGroups, out layoutSnapshots, out layoutGroups))
-            {
-                return PersistentMutationResult.Failed(PersistentMutationStatus.InvalidRequest, "current object identities are invalid");
+                if (!ObjectSnapshotUtility.TryCopyWithNewIds(persistedSnapshots, persistedGroups, out var copies, out var groupCopies))
+                    return PersistentMutationResult.Failed(PersistentMutationStatus.InvalidRequest, "current object identities are invalid");
+
+                layoutSnapshots = copies;
+                layoutGroups = groupCopies;
             }
 
             IReadOnlyList<ObjectSnapshot> workspaceSnapshots = promoteStandalone
@@ -157,37 +151,24 @@ internal sealed class ObjectManager : IObjectManager
                     "current objects are not valid for the active housing mode");
             }
 
-            IReadOnlyList<ObjectFolderSnapshot> layoutFolders = _objectFolderService.GetWorkspaceFolders();
-            if (!_layoutManager.TryCreateLayout(
-                    name,
-                    layoutSnapshots,
-                    layoutFolders,
-                    out ObjectLayoutSnapshot layout,
-                    layoutGroups))
+            ObjectLayoutDefinition definition = new()
             {
-                return PersistentMutationResult.Failed(
-                    PersistentMutationStatus.StorageFailed,
-                    "layout could not be stored");
-            }
+                Name = name,
+                Objects = layoutSnapshots,
+                Folders = promoteStandalone ? _persistenceState.StandaloneFolders
+                    : enabledLayouts.SelectMany(static layout => layout.Folders)
+                        .Concat(_persistenceState.StandaloneFolders).ToImmutableArray(),
+                Groups = layoutGroups,
+                Environments = promoteStandalone ? _persistenceState.StandaloneEnvironments
+                    : _persistenceState.StandaloneEnvironments.Concat(SceneEnvironmentSources.InSavedOrder(enabledLayouts)
+                        .SelectMany(static layout => layout.Environments))
+                        .Select(static entry => entry with { Id = Guid.NewGuid() }).ToImmutableArray(),
+            };
 
-            PersistentMutationResult selectionResult = EnableCreatedLayout(layout.Id);
-            if (!selectionResult.IsAccepted)
-            {
-                return selectionResult;
-            }
-
-            if (promoteStandalone)
-            {
-                _persistenceState.ClearStandaloneSnapshots();
-            }
-
-            IncrementPersistentSceneRevision();
-            committedResult = WithCurrentRevisions(PersistentMutationResult.Success(layout.Id));
+            committedResult = CreateAndEnableLayout(definition, promoteStandalone);
         }
 
-        return ReconcileCommittedSceneChange(
-            committedResult,
-            "layout was saved but runtime reconciliation is pending");
+        return ReconcileCommittedSceneChange(committedResult, "layout was saved but runtime reconciliation is pending");
     }
 
     public PersistentMutationResult CreateEmptyLayout(string name)
@@ -195,43 +176,35 @@ internal sealed class ObjectManager : IObjectManager
         PersistentMutationResult committedResult;
         lock (_stateLock)
         {
-            if (!_layoutManager.TryCreateLayout(name, out ObjectLayoutSnapshot layout))
-            {
-                return PersistentMutationResult.Failed(
-                    PersistentMutationStatus.StorageFailed,
-                    "layout could not be stored");
-            }
-
-            PersistentMutationResult selectionResult = EnableCreatedLayout(layout.Id);
-            if (!selectionResult.IsAccepted)
-            {
-                return selectionResult;
-            }
-
-            IncrementPersistentSceneRevision();
-            committedResult = WithCurrentRevisions(PersistentMutationResult.Success(layout.Id));
+            committedResult = CreateAndEnableLayout(new() { Name = name }, promoteStandalone: false);
         }
 
-        return ReconcileCommittedSceneChange(
-            committedResult,
-            "layout was saved but runtime reconciliation is pending");
+        return ReconcileCommittedSceneChange(committedResult, "layout was saved but runtime reconciliation is pending");
     }
 
-    private PersistentMutationResult EnableCreatedLayout(Guid layoutId)
+    private PersistentMutationResult CreateAndEnableLayout(ObjectLayoutDefinition definition, bool promoteStandalone)
     {
-        List<Guid> enabledIds = _layoutManager.GetEnabledLayouts().Select(static layout => layout.Id).ToList();
-        enabledIds.Add(layoutId);
-        if (_layoutManager.TrySetWorkspaceLayouts(enabledIds, layoutId))
+        if (!_layoutManager.TryCreateLayout(definition, out ObjectLayoutSnapshot layout))
+            return PersistentMutationResult.Failed(PersistentMutationStatus.StorageFailed, "layout could not be stored");
+
+        List<Guid> enabledIds = _layoutManager.GetEnabledLayouts().Select(static item => item.Id).ToList();
+        enabledIds.Add(layout.Id);
+
+        if (!_layoutManager.TrySetWorkspaceLayouts(enabledIds, layout.Id))
         {
-            return PersistentMutationResult.Success(layoutId);
+            bool removed = _layoutManager.DeleteLayout(layout.Id) == PersistentMutationStatus.Success;
+            return PersistentMutationResult.Failed(
+                removed ? PersistentMutationStatus.StorageFailed : PersistentMutationStatus.RecoveryRequired,
+                removed
+                    ? "layout selection could not be stored"
+                    : "layout selection failed and the new layout could not be removed");
         }
 
-        bool removed = _layoutManager.DeleteLayout(layoutId) == PersistentMutationStatus.Success;
-        return PersistentMutationResult.Failed(
-            removed ? PersistentMutationStatus.StorageFailed : PersistentMutationStatus.RecoveryRequired,
-            removed
-                ? "layout selection could not be stored"
-                : "layout selection failed and the new layout could not be removed");
+        if (promoteStandalone)
+            _persistenceState.ClearStandaloneContent();
+
+        IncrementPersistentSceneRevision();
+        return WithCurrentRevisions(PersistentMutationResult.Success(layout.Id));
     }
 
     public PersistentMutationResult SetLayoutEnabled(
@@ -243,24 +216,8 @@ internal sealed class ObjectManager : IObjectManager
         PersistentMutationResult committedResult;
         lock (_stateLock)
         {
-            if (TryGetRevisionFailure(
-                    expectedPersistentRevision,
-                    _revisionTracker.GetPersistentSceneRevision(),
-                    "persistent scene revision",
-                    out PersistentMutationResult validationFailure))
-            {
-                return validationFailure;
-            }
-
-            if (!_layoutManager.TryGetLayout(layoutId, out ObjectLayoutSnapshot layout))
-            {
-                return PersistentMutationResult.Failed(PersistentMutationStatus.NotFound, "layout was not found");
-            }
-
-            if (TryGetRevisionFailure(expectedLayoutRevision, layout.Revision, "layout revision", out validationFailure))
-            {
-                return validationFailure;
-            }
+            if (CheckLayoutRevision(layoutId, expectedLayoutRevision, expectedPersistentRevision) is { } failure)
+                return failure;
 
             bool wasEnabled = _layoutManager.IsLayoutEnabled(layoutId);
 
@@ -316,11 +273,8 @@ internal sealed class ObjectManager : IObjectManager
     {
         lock (_stateLock)
         {
-            if (TryGetRevisionFailure(expectedPersistentRevision, _revisionTracker.GetPersistentSceneRevision(),
-                    "persistent scene revision", out PersistentMutationResult failure))
-            {
+            if (CheckWorkspaceRevision(expectedPersistentRevision) is { } failure)
                 return failure;
-            }
 
             if (layoutId.HasValue && !_layoutManager.IsLayoutEnabled(layoutId.Value))
             {
@@ -352,30 +306,10 @@ internal sealed class ObjectManager : IObjectManager
         bool reloadScene;
         lock (_stateLock)
         {
-            if (TryGetRevisionFailure(
-                    expectedPersistentRevision,
-                    _revisionTracker.GetPersistentSceneRevision(),
-                    "persistent scene revision",
-                    out PersistentMutationResult validationFailure))
-            {
-                return validationFailure;
-            }
+            if (CheckLayoutRevision(layoutId, expectedLayoutRevision, expectedPersistentRevision) is { } failure)
+                return failure;
 
-            bool wasEnabled = _layoutManager.IsLayoutEnabled(layoutId);
-            if (!_layoutManager.TryGetLayout(layoutId, out ObjectLayoutSnapshot layout))
-            {
-                return PersistentMutationResult.Failed(PersistentMutationStatus.NotFound, "layout was not found");
-            }
-
-            if (TryGetRevisionFailure(
-                    expectedLayoutRevision,
-                    layout.Revision,
-                    "layout revision",
-                    out validationFailure))
-            {
-                return validationFailure;
-            }
-
+            reloadScene = _layoutManager.IsLayoutEnabled(layoutId);
             PersistentMutationStatus deleteStatus = _layoutManager.DeleteLayout(layoutId);
             if (deleteStatus != PersistentMutationStatus.Success)
             {
@@ -385,7 +319,6 @@ internal sealed class ObjectManager : IObjectManager
                     : PersistentMutationResult.Failed(deleteStatus, "layout could not be deleted");
             }
 
-            reloadScene = wasEnabled;
             if (reloadScene)
             {
                 IncrementPersistentSceneRevision();
@@ -408,19 +341,35 @@ internal sealed class ObjectManager : IObjectManager
         PersistentMutationResult commitResult;
         lock (_stateLock)
         {
-            Dictionary<Guid, ObjectLayoutSnapshot> layoutsById = [];
+            if (!SceneEnvironment.TryNormalizeEntries(workspace.StandaloneEnvironments, out var standaloneEnvironments))
+            {
+                message = "The autosave contains invalid Unassigned Environment presets.";
+                return false;
+            }
+
+            int environmentLayouts = 0;
+            HashSet<Guid> layoutIds = [];
             foreach (ObjectLayoutSnapshot layout in workspace.Layouts)
             {
-                if (layout.Id == Guid.Empty || !layoutsById.TryAdd(layout.Id, layout)
+                if (layout.Id == Guid.Empty || !layoutIds.Add(layout.Id)
                     || !SceneGroupUtility.TryValidateOwner(layout.Id, layout.Objects, layout.Groups, out _))
                 {
                     message = "The autosave contains invalid or duplicate layout owners.";
                     return false;
                 }
+
+                if (!SceneEnvironment.TryNormalizeEntries(layout.Environments, out _))
+                {
+                    message = $"The autosave contains invalid Environment presets for layout '{layout.Name}'.";
+                    return false;
+                }
+
+                if (!layout.Environments.IsEmpty)
+                    ++environmentLayouts;
             }
 
             if (!SceneGroupUtility.TryValidateOwner(null, workspace.StandaloneObjects, workspace.StandaloneGroups, out _)
-                || workspace.CreationLayoutId.HasValue && !layoutsById.ContainsKey(workspace.CreationLayoutId.Value))
+                || workspace.CreationLayoutId.HasValue && !layoutIds.Contains(workspace.CreationLayoutId.Value))
             {
                 message = "The autosave contains invalid or duplicate identities, group membership, or layout ownership.";
                 return false;
@@ -433,56 +382,62 @@ internal sealed class ObjectManager : IObjectManager
                 return false;
             }
 
-            ObjectPersistentSceneUpdate recovered = BuildRecoveredWorkspace(workspace, copies, copiedGroups);
-            IReadOnlyList<ObjectSnapshot> recoveredObjects = recovered.StandaloneObjects
-                .Concat(recovered.Layouts.SelectMany(static layout => layout.Objects))
-                .ToList();
-            if (!_housingModePolicy.TryValidateLayout(recoveredObjects, out message))
+            if (!_housingModePolicy.TryValidateLayout(copies, out message))
             {
                 return false;
             }
 
-            if (!_objectIdentityService.TryValidatePersistentSceneReplacement(recoveredObjects, new HashSet<Guid>(), out _,
-                    [.. recovered.StandaloneGroups, .. recovered.Layouts.SelectMany(static layout => layout.Groups)]))
+            if (!_objectIdentityService.TryValidatePersistentSceneReplacement(copies, new HashSet<Guid>(), out _, copiedGroups))
             {
                 message = "an object id belongs to another scene source";
                 return false;
             }
 
-            List<ObjectLayoutSnapshot> recoveryLayouts = [];
-            Dictionary<Guid, Guid> recoveredIds = [];
-            foreach (ObjectLayoutContentUpdate content in recovered.Layouts)
+            var objectsByOwner = copies.ToLookup(static item => item.LayoutId);
+            var groupsByOwner = copiedGroups.ToLookup(static group => group.LayoutId);
+            Dictionary<Guid, ObjectLayoutContentUpdate> recoveryLayouts = new(workspace.Layouts.Count);
+
+            IEnumerable<ObjectLayoutSnapshot> creationOrder = environmentLayouts > 1
+                ? SceneEnvironmentSources.InSavedOrder(workspace.Layouts)
+                : workspace.Layouts;
+            foreach (ObjectLayoutSnapshot original in creationOrder)
             {
-                ObjectLayoutSnapshot original = layoutsById[content.LayoutId];
-                string name = $"Recovered {TextUtility.TrimOrFallback(original.Name, "layout")}";
-                if (!_layoutManager.TryCreateLayout(
-                        name,
-                        content.Objects,
-                        content.Folders,
-                        out ObjectLayoutSnapshot recoveryLayout,
-                        content.Groups))
+                ObjectLayoutDefinition definition = new()
+                {
+                    Name = $"Recovered {TextUtility.TrimOrFallback(original.Name, "layout")}",
+                    Objects = objectsByOwner[original.Id].ToImmutableArray(),
+                    Folders = original.Folders,
+                    Groups = groupsByOwner[original.Id].ToImmutableArray(),
+                    Environments = original.Environments,
+                };
+
+                if (!_layoutManager.TryCreateLayout(definition, out ObjectLayoutSnapshot recoveryLayout))
                 {
                     message = "The recovered layout copy could not be stored.";
-                    CleanupRecoveryLayouts(recoveryLayouts, ref message);
+                    CleanupRecoveryLayouts(recoveryLayouts.Values, ref message);
                     return false;
                 }
 
-                recoveryLayouts.Add(recoveryLayout);
-                recoveredIds.Add(original.Id, recoveryLayout.Id);
+                recoveryLayouts.Add(original.Id, new(recoveryLayout.Id, recoveryLayout.Objects, recoveryLayout.Folders)
+                    { Groups = recoveryLayout.Groups });
             }
 
-            recovered = recovered with
+            var standalone = objectsByOwner[null].ToArray();
+            var groups = groupsByOwner[null].ToArray();
+            commitResult = CommitPersistentScene(new()
             {
-                CreationLayoutId = workspace.CreationLayoutId.HasValue
-                    ? recoveredIds[workspace.CreationLayoutId.Value] : null,
-                Layouts = recoveryLayouts.Select(static layout => new ObjectLayoutContentUpdate(layout.Id, layout.Objects, layout.Folders) { Groups = layout.Groups }).ToList(),
-            };
+                CreationLayoutId = workspace.CreationLayoutId is Guid owner ? recoveryLayouts[owner].LayoutId : null,
+                StandaloneObjects = standalone,
+                StandaloneGroups = groups,
+                StandaloneFolders = ObjectFolderUtility.ExpandFolderEntries(workspace.StandaloneFolders, standalone, groups),
+                StandaloneEnvironments = standaloneEnvironments,
+                Layouts = workspace.Layouts.Select(layout => recoveryLayouts[layout.Id]).ToArray(),
+            });
 
-            commitResult = CommitPersistentScene(recovered);
             if (!commitResult.IsAccepted)
             {
                 message = commitResult.Message;
-                CleanupRecoveryLayouts(recoveryLayouts, ref message);
+                CleanupRecoveryLayouts(recoveryLayouts.Values, ref message);
 
                 if (commitResult.Status == PersistentMutationStatus.RecoveryRequired)
                 {
@@ -521,20 +476,8 @@ internal sealed class ObjectManager : IObjectManager
 
         lock (_stateLock)
         {
-            long persistentRevision = _revisionTracker.GetPersistentSceneRevision();
-            if (update.ExpectedRevision <= 0)
-            {
-                return WithCurrentRevisions(PersistentMutationResult.Failed(
-                    PersistentMutationStatus.InvalidRequest,
-                    "expected revision must be positive"));
-            }
-
-            if (update.ExpectedRevision != persistentRevision)
-            {
-                return WithCurrentRevisions(PersistentMutationResult.Failed(
-                    PersistentMutationStatus.Conflict,
-                    "persistent scene revision has changed"));
-            }
+            if (PersistentMutationResult.CheckRevision(update.ExpectedRevision, _revisionTracker.GetPersistentSceneRevision()) is { } failure)
+                return WithCurrentRevisions(failure);
 
             HashSet<Guid> currentIds = _layoutManager.GetEnabledLayouts().Select(static layout => layout.Id).ToHashSet();
             HashSet<Guid> updateIds = update.Layouts.Select(static layout => layout.LayoutId).ToHashSet();
@@ -570,11 +513,6 @@ internal sealed class ObjectManager : IObjectManager
             }
 
             commitResult = CommitPersistentScene(update);
-        }
-
-        if (!commitResult.IsAccepted)
-        {
-            return commitResult;
         }
 
         return ReconcileCommittedSceneChange(
@@ -642,6 +580,9 @@ internal sealed class ObjectManager : IObjectManager
         PersistentMutationResult committedResult,
         string pendingMessage)
     {
+        if (!committedResult.IsAccepted)
+            return committedResult;
+
         try
         {
             SceneReloadResult reloadResult = _scene.ReloadForCurrentLocation();
@@ -664,44 +605,21 @@ internal sealed class ObjectManager : IObjectManager
     }
 
     private PersistentMutationResult WithCurrentRevisions(PersistentMutationResult result)
+        => result with { Revisions = _revisionTracker.GetSnapshot() };
+
+    private PersistentMutationResult? CheckWorkspaceRevision(long? expected)
+        => expected is null ? null : PersistentMutationResult.CheckRevision(expected.Value,
+            _revisionTracker.GetPersistentSceneRevision(), "persistent scene revision");
+
+    private PersistentMutationResult? CheckLayoutRevision(Guid id, long? expectedLayout, long? expectedWorkspace)
     {
-        ObjectRevisionSnapshot revisions = _revisionTracker.GetSnapshot();
-        return result.WithRevisions(
-            revisions.SceneRevision,
-            revisions.PersistentSceneRevision,
-            revisions.SavedLayoutsRevision);
-    }
+        if (CheckWorkspaceRevision(expectedWorkspace) is { } failure)
+            return failure;
 
-    private static bool TryGetRevisionFailure(
-        long? expectedRevision,
-        long currentRevision,
-        string revisionName,
-        out PersistentMutationResult failure)
-    {
-        if (!expectedRevision.HasValue)
-        {
-            failure = default;
-            return false;
-        }
+        if (!_layoutManager.TryGetLayout(id, out ObjectLayoutSnapshot layout))
+            return PersistentMutationResult.Failed(PersistentMutationStatus.NotFound, "layout was not found");
 
-        if (expectedRevision.Value <= 0)
-        {
-            failure = PersistentMutationResult.Failed(
-                PersistentMutationStatus.InvalidRequest,
-                $"expected {revisionName} must be positive");
-            return true;
-        }
-
-        if (expectedRevision.Value != currentRevision)
-        {
-            failure = PersistentMutationResult.Failed(
-                PersistentMutationStatus.Conflict,
-                $"{revisionName} has changed");
-            return true;
-        }
-
-        failure = default;
-        return false;
+        return expectedLayout is null ? null : PersistentMutationResult.CheckRevision(expectedLayout.Value, layout.Revision, "layout revision");
     }
 
     private void IncrementPersistentSceneRevision()
@@ -721,7 +639,7 @@ internal sealed class ObjectManager : IObjectManager
             }
 
             selectionStored = true;
-            _objectFolderService.ReplaceStandaloneState(update.StandaloneFolders);
+            _persistenceState.StandaloneFolders = update.StandaloneFolders;
             _persistenceState.ReplaceStandaloneContent(update.StandaloneObjects, update.StandaloneGroups);
 
             // publish layout owners last so a failed commit retains the complete previous owner set
@@ -745,6 +663,9 @@ internal sealed class ObjectManager : IObjectManager
                 : CreatePersistentRecoveryFailure(
                     "persistent scene storage failed and previous state could not be restored");
         }
+
+        if (!update.StandaloneEnvironments.IsDefault)
+            _persistenceState.StandaloneEnvironments = update.StandaloneEnvironments;
 
         IncrementPersistentSceneRevision();
         return WithCurrentRevisions(PersistentMutationResult.Success());
@@ -778,7 +699,7 @@ internal sealed class ObjectManager : IObjectManager
         restored = TryRestorePersistentSceneStep(
             () =>
             {
-                _objectFolderService.ReplaceStandaloneState(previous.StandaloneFolders);
+                _persistenceState.StandaloneFolders = previous.StandaloneFolders;
                 return true;
             },
             "standalone folders") && restored;
@@ -804,11 +725,11 @@ internal sealed class ObjectManager : IObjectManager
         return false;
     }
 
-    private void CleanupRecoveryLayouts(IReadOnlyList<ObjectLayoutSnapshot> layouts, ref string message)
+    private void CleanupRecoveryLayouts(IEnumerable<ObjectLayoutContentUpdate> layouts, ref string message)
     {
         bool keptActive = false;
         bool cleanupFailed = false;
-        foreach (Guid id in layouts.Select(static layout => layout.Id))
+        foreach (Guid id in layouts.Select(static layout => layout.LayoutId))
         {
             if (_layoutManager.IsLayoutEnabled(id))
             {
@@ -831,33 +752,5 @@ internal sealed class ObjectManager : IObjectManager
         {
             message += " Unused recovered layouts could not be removed.";
         }
-    }
-
-    private static ObjectPersistentSceneUpdate BuildRecoveredWorkspace(
-        ObjectPersistentWorkspaceSnapshot workspace,
-        IReadOnlyList<ObjectSnapshot> copies,
-        IReadOnlyList<SceneGroupSnapshot> groupCopies)
-    {
-        ILookup<Guid?, ObjectSnapshot> objectsByOwner = copies.ToLookup(static snapshot => snapshot.LayoutId);
-        ILookup<Guid?, SceneGroupSnapshot> groupsByOwner = groupCopies.ToLookup(static group => group.LayoutId);
-        List<ObjectSnapshot> standaloneObjects = objectsByOwner[null].ToList();
-        SceneGroupSnapshot[] standaloneGroups = groupsByOwner[null].ToArray();
-        IReadOnlyList<ObjectFolderSnapshot> standaloneFolders = ObjectFolderUtility.ExpandFolderEntries(workspace.StandaloneFolders, standaloneObjects, standaloneGroups);
-        List<ObjectLayoutContentUpdate> layouts = [];
-        foreach (ObjectLayoutSnapshot layout in workspace.Layouts)
-        {
-            List<ObjectSnapshot> objects = objectsByOwner[layout.Id].ToList();
-            SceneGroupSnapshot[] groups = groupsByOwner[layout.Id].ToArray();
-            layouts.Add(new ObjectLayoutContentUpdate(layout.Id, objects, layout.Folders) { Groups = groups });
-        }
-
-        return new ObjectPersistentSceneUpdate
-        {
-            StandaloneObjects = standaloneObjects,
-            StandaloneGroups = standaloneGroups,
-            StandaloneFolders = standaloneFolders,
-            CreationLayoutId = workspace.CreationLayoutId,
-            Layouts = layouts,
-        };
     }
 }

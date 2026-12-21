@@ -10,22 +10,28 @@ internal sealed partial class ObjectLibraryBrowser
     private void DrawLibraryEntryContextMenu(ObjectLibraryEntry entry)
     {
         IReadOnlyList<Guid> targetIds = _browserSelection.Library.Selection.Contains(entry.Id)
-            ? _browserSelection.Library.Selection.SelectedItemIds
+            ? _browserSelection.Library.Selection.Ids
             : [entry.Id];
         bool singleEntry = targetIds.Count == 1;
-        bool containsPrefabMember = ObjectLibraryQuery.ContainsPrefabEntries(
-            _objectLibrary.Current,
-            targetIds.ToHashSet());
+        var selection = ObjectLibraryQuery.GetSelection(_objectLibrary.Current, targetIds);
         EditorContextMenu.DrawFirstSectionLabel(
             singleEntry ? entry.Name : $"{targetIds.Count} presets selected");
 
-        if (singleEntry)
+        if (singleEntry && entry.Preset is { } preset)
         {
-            _presetMenu.DrawPlaceAndCopy(entry.Preset);
+            _presetMenu.DrawPlaceAndCopy(preset);
+        }
+        else if (singleEntry && entry.Environment is { } environment)
+        {
+            if (EditorContextMenu.DrawItem(FontAwesomeIcon.Play, "Place Environment", enabled: _createActions.CanPlaceEnvironment))
+                _ = _createActions.TryPlaceEnvironment(environment);
+
+            if (EditorContextMenu.DrawItem(FontAwesomeIcon.Copy, "Copy Environment"))
+                _ = _objectClipboard.CopyEnvironments([environment]);
         }
 
         EditorContextMenu.DrawSeparator();
-        DrawLibraryFolderAssignmentMenu(targetIds, !containsPrefabMember);
+        DrawLibraryFolderAssignmentMenu(targetIds, selection);
 
         if (singleEntry && EditorContextMenu.DrawItem(FontAwesomeIcon.Edit, "Rename Preset"))
         {
@@ -36,9 +42,9 @@ internal sealed partial class ObjectLibraryBrowser
         if (EditorContextMenu.DrawItem(
                 FontAwesomeIcon.Trash,
                 singleEntry ? "Remove from Library" : $"Remove {targetIds.Count} from Library",
-                enabled: !containsPrefabMember,
+                enabled: selection.CanManage,
                 color: ThemeColors.DimRed,
-                tooltip: containsPrefabMember ? "Dissolve the prefab before removing its members." : null)
+                tooltip: !selection.CanManage ? "Dissolve the prefab before removing its members." : null)
          && _objectLibrary.TryRemoveEntries(targetIds))
         {
             _ = _browserSelection.Library.Selection.TryClear();
@@ -53,16 +59,24 @@ internal sealed partial class ObjectLibraryBrowser
         EditorContextMenu.DrawFirstSectionLabel(libraryGroup.Name);
         if (prefab is not null)
         {
-            bool canPlacePrefab = _createActions.CanPlaceLibraryPrefab(group.AllEntries);
-            using EditorContextMenu.SubMenuScope placeMenu = EditorContextMenu.BeginSubMenu(
-                $"objectLibraryPlacePrefab:{libraryGroup.Id}",
-                FontAwesomeIcon.Play,
-                "Place Prefab",
-                enabled: canPlacePrefab);
-            if (placeMenu)
+            var entries = group.GetEntries();
+            bool canPlace = _createActions.CanPlaceLibraryPrefab(prefab, entries);
+
+            if (group.Counts.Objects == 0)
             {
-                DrawPrefabPlacementMenu(prefab, group.AllEntries, atPlayer: true);
-                DrawPrefabPlacementMenu(prefab, group.AllEntries, atPlayer: false);
+                if (EditorContextMenu.DrawItem(FontAwesomeIcon.Play, "Place Prefab", enabled: canPlace))
+                    _ = _createActions.TryPlaceLibraryPrefab(prefab, entries, false, PrefabPlacementContainer.Folder);
+            }
+            else
+            {
+                using var menu = EditorContextMenu.BeginSubMenu($"objectLibraryPlacePrefab:{libraryGroup.Id}",
+                    FontAwesomeIcon.Play, "Place Prefab", enabled: canPlace);
+
+                if (menu)
+                {
+                    DrawPrefabPlacementMenu(prefab, group, atPlayer: true);
+                    DrawPrefabPlacementMenu(prefab, group, atPlayer: false);
+                }
             }
         }
         else
@@ -93,9 +107,9 @@ internal sealed partial class ObjectLibraryBrowser
         if (EditorContextMenu.DrawItem(
                 FontAwesomeIcon.Check,
                 "Select All Children",
-                enabled: group.AllEntries.Count > 0))
+                enabled: group.Counts.Total > 0))
         {
-            _ = _browserSelection.Library.Selection.TryReplaceSelection(group.AllEntries.Select(static entry => entry.Id));
+            _ = _browserSelection.Library.Selection.TryReplace(group.GetEntries().Select(static entry => entry.Id));
         }
 
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.Edit, $"Rename {groupType}"))
@@ -120,34 +134,35 @@ internal sealed partial class ObjectLibraryBrowser
 
         EditorContextMenu.DrawSectionLabel($"{groupType} Color");
         if (FolderColorPicker.Draw($"objectLibraryGroupColor:{libraryGroup.Id}", libraryGroup.Color) is { } color
-         && (prefab is null
-             ? _objectLibrary.TrySetFolderColor(libraryGroup.Id, color)
-             : _objectLibrary.TrySetPrefabColor(libraryGroup.Id, color)))
+         && _objectLibrary.TrySetGroupColor(libraryGroup.Id, color))
         {
             ImGui.CloseCurrentPopup();
         }
     }
 
-    private void DrawPrefabPlacementMenu(ObjectLibraryPrefab prefab, IReadOnlyList<ObjectLibraryEntry> entries, bool atPlayer)
+    private void DrawPrefabPlacementMenu(ObjectLibraryPrefab prefab, LibraryBrowserView.Group group, bool atPlayer)
     {
-        using EditorContextMenu.SubMenuScope menu = EditorContextMenu.BeginSubMenu(
-            $"objectLibraryPlacePrefab:{prefab.Id}:{atPlayer}",
-            atPlayer ? FontAwesomeIcon.User : FontAwesomeIcon.Globe,
-            atPlayer ? "Place at Your Position" : "Place at World Position");
+        FontAwesomeIcon icon = atPlayer ? FontAwesomeIcon.User : FontAwesomeIcon.Globe;
+        string label = atPlayer ? "Place at Your Position" : "Place at World Position";
+
+        using EditorContextMenu.SubMenuScope menu = EditorContextMenu.BeginSubMenu($"objectLibraryPlacePrefab:{prefab.Id}:{atPlayer}", icon, label);
 
         if (!menu)
         {
             return;
         }
 
-        if (EditorContextMenu.DrawItem(FontAwesomeIcon.ObjectGroup, "As Group"))
+        bool canGroup = group.Counts.Environments == 0;
+
+        if (EditorContextMenu.DrawItem(FontAwesomeIcon.ObjectGroup, "As Group", enabled: canGroup,
+                tooltip: canGroup ? null : "Groups can't contain Environments."))
         {
-            _ = _createActions.TryPlaceLibraryPrefab(prefab, entries, atPlayer, PrefabPlacementContainer.Group);
+            _ = _createActions.TryPlaceLibraryPrefab(prefab, group.GetEntries(), atPlayer, PrefabPlacementContainer.Group);
         }
 
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.Folder, "As Folder"))
         {
-            _ = _createActions.TryPlaceLibraryPrefab(prefab, entries, atPlayer, PrefabPlacementContainer.Folder);
+            _ = _createActions.TryPlaceLibraryPrefab(prefab, group.GetEntries(), atPlayer, PrefabPlacementContainer.Folder);
         }
     }
 
@@ -171,23 +186,21 @@ internal sealed partial class ObjectLibraryBrowser
             folderId => group.ParentFolderId == folderId);
     }
 
-    private void DrawLibraryFolderAssignmentMenu(IReadOnlyList<Guid> entryIds, bool enabled)
+    private void DrawLibraryFolderAssignmentMenu(IReadOnlyList<Guid> entryIds, ObjectLibraryQuery.EntrySelection selection)
     {
         using EditorContextMenu.SubMenuScope folderMenu = EditorContextMenu.BeginSubMenu(
             "objectLibraryAssignFolder",
             FontAwesomeIcon.FolderOpen,
             "Assign Folder",
-            enabled: enabled,
-            tooltip: enabled ? null : "Dissolve the prefab before moving its members.");
+            enabled: selection.CanManage,
+            tooltip: selection.CanManage ? null : "Dissolve the prefab before moving its members.");
         if (!folderMenu)
         {
             return;
         }
 
         ObjectLibrarySnapshot library = _objectLibrary.Current;
-        bool hasCommonFolder = ObjectLibraryQuery.TryResolveCommonFolder(library, entryIds, out Guid? commonFolderId);
-        FolderSelectionMenu.DrawLibraryFolders(library.Folders, folderId => _ = _objectLibrary.TryMoveEntries(entryIds, folderId),
-            folderId => hasCommonFolder && commonFolderId == folderId);
+        FolderSelectionMenu.DrawLibraryFolders(library.Folders, folderId => _ = _objectLibrary.TryMoveEntries(entryIds, folderId), selection.IsInFolder);
 
         EditorContextMenu.DrawSeparator();
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.FolderPlus, "New Folder..."))

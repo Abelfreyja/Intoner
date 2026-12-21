@@ -4,6 +4,11 @@ namespace Intoner.Objects.Runtime;
 
 internal sealed partial class ObjectLayoutManager
 {
+    private sealed record ObjectSavedLayoutChange(ObjectLayoutSnapshot? Before, ObjectLayoutSnapshot? After)
+    {
+        public Guid Id => (After ?? Before)!.Id;
+    }
+
     public PersistentMutationStatus ReplaceStoredLayouts(IReadOnlyList<ObjectLayoutSnapshot> layouts,
         IReadOnlyList<Guid> enabledIds, Guid? creationId)
     {

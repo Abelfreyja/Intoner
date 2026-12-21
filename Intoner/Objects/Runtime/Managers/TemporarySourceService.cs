@@ -1,20 +1,23 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
+using Intoner.Scene;
 using Microsoft.Extensions.Logging;
+using System.Collections.Immutable;
 
 namespace Intoner.Objects.Runtime;
 
 /// <summary> commits caller owned temporary sources and reconciles their runtime state </summary>
 internal interface ITemporarySourceService
 {
-    /// <summary> replaces the complete object and collection state for one source </summary>
+    /// <summary> replaces the complete object, collection, and environment state for one source </summary>
     ObjectTemporaryMutationResult TryApply(
         string sourceKey,
         Guid sessionId,
         string name,
         IReadOnlyList<ObjectSnapshot> objects,
         IReadOnlyList<ObjectTemporaryCollectionData> collections,
-        long revision);
+        long revision,
+        ImmutableArray<SceneEnvironment> environments = default);
 
     /// <summary> applies ordered object changes to one existing source </summary>
     ObjectTemporaryMutationResult TryApplyObjectChanges(
@@ -85,10 +88,11 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
         string name,
         IReadOnlyList<ObjectSnapshot> objects,
         IReadOnlyList<ObjectTemporaryCollectionData> collections,
-        long revision)
+        long revision,
+        ImmutableArray<SceneEnvironment> environments = default)
     {
         string normalizedSourceKey = TemporarySourceUtility.NormalizeKey(sourceKey);
-        if (!IsValidWrite(normalizedSourceKey, sessionId, revision))
+        if (!TemporarySourceUtility.IsValidWrite(normalizedSourceKey, sessionId, revision))
         {
             return Failure(ObjectTemporaryMutationStatus.InvalidSource, normalizedSourceKey);
         }
@@ -101,6 +105,13 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
         if (!ValidateCollectionReferences(sanitizedObjects, collections))
         {
             return Failure(ObjectTemporaryMutationStatus.InvalidCollection, normalizedSourceKey);
+        }
+
+        if (!SceneEnvironment.TryNormalizeEntries(
+                environments.IsDefault ? [] : environments,
+                out ImmutableArray<SceneEnvironment> normalizedEnvironments))
+        {
+            return Failure(ObjectTemporaryMutationStatus.InvalidEnvironment, normalizedSourceKey);
         }
 
         ObjectTemporaryMutationResult prepareResult = _temporaryCollectionService.TryPrepare(
@@ -128,45 +139,21 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
                 return RuntimeUnavailable(normalizedSourceKey);
             }
 
-            IReadOnlyList<ObjectSnapshot> runtimeObjects = TemporarySourceUtility.CreateRuntimeObjects(
-                normalizedSourceKey,
-                sanitizedObjects);
+            var (ordered, runtimeObjects) = TemporarySourceUtility.PrepareObjects(normalizedSourceKey, sanitizedObjects);
             ObjectTemporarySourceSnapshot nextSource = new()
             {
                 SourceKey = normalizedSourceKey,
                 SessionId = sessionId,
                 Name = name,
                 Revision = revision,
-                Objects = TemporarySourceUtility.OrderObjects(sanitizedObjects),
+                Objects = ordered,
                 Collections = prepared.SourceCollections,
+                Environments = normalizedEnvironments,
                 RuntimeObjects = runtimeObjects,
                 RuntimeCollections = prepared.RuntimeCollections,
                 MemoryOwnerId = prepared.MemoryOwnerId,
             };
-            ObjectTemporaryMutationResult result;
-            ObjectTemporarySourceSnapshot? previousSource;
-            ObjectTemporarySourceSnapshot currentSource;
-            lock (_stateLock)
-            {
-                if (!_objectIdentityService.TryValidateTemporarySourceReplacement(
-                        normalizedSourceKey,
-                        runtimeObjects,
-                        out _))
-                {
-                    _temporaryCollectionService.Discard(prepared);
-                    return Failure(ObjectTemporaryMutationStatus.IdentityConflict, normalizedSourceKey);
-                }
-
-                result = _sourceStore.TryReplace(
-                    nextSource,
-                    out previousSource,
-                    out currentSource);
-            }
-            if (result.Status == ObjectTemporaryMutationStatus.AlreadyApplied)
-            {
-                _temporaryCollectionService.Discard(prepared);
-                return result;
-            }
+            ObjectTemporaryMutationResult result = TryCommit(nextSource, out ObjectTemporarySourceSnapshot? previousSource);
 
             if (!result.IsSuccess)
             {
@@ -176,7 +163,7 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
 
             _revisionTracker.Increment();
             RuntimeRecoveryState recovery = new(
-                new ObjectTemporarySourceState(currentSource.SessionId, currentSource.Revision),
+                new ObjectTemporarySourceState(sessionId, revision),
                 isRemoval: false,
                 previousSource?.MemoryOwnerId ?? string.Empty);
             _runtimeRecoveries[normalizedSourceKey] = recovery;
@@ -206,7 +193,7 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
         string normalizedSourceKey = TemporarySourceUtility.NormalizeKey(sourceKey);
         lock (_mutationLock)
         {
-            if (!IsValidWrite(normalizedSourceKey, sessionId, revision))
+            if (!TemporarySourceUtility.IsValidWrite(normalizedSourceKey, sessionId, revision))
             {
                 return Failure(ObjectTemporaryMutationStatus.InvalidSource, normalizedSourceKey);
             }
@@ -244,43 +231,23 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
                 return RuntimeUnavailable(normalizedSourceKey);
             }
 
-            ObjectTemporaryMutationStatus prepareStatus = TryPrepareObjects(
+            ObjectTemporaryMutationStatus prepareStatus = TryApplyChanges(
                 existing,
                 changes,
-                out IReadOnlyList<ObjectSnapshot> nextObjects);
+                out IEnumerable<ObjectSnapshot> nextObjects);
             if (prepareStatus != ObjectTemporaryMutationStatus.Success)
             {
                 return Failure(prepareStatus, normalizedSourceKey);
             }
 
-            IReadOnlyList<ObjectSnapshot> runtimeObjects = TemporarySourceUtility.CreateRuntimeObjects(
-                normalizedSourceKey,
-                nextObjects);
-            ObjectTemporaryMutationResult result;
-            ObjectTemporarySourceSnapshot currentSource;
-            lock (_stateLock)
+            var (ordered, runtimeObjects) = TemporarySourceUtility.PrepareObjects(existing.SourceKey, nextObjects);
+            ObjectTemporaryMutationResult result = TryCommit(existing with
             {
-                if (!_objectIdentityService.TryValidateTemporarySourceReplacement(
-                        normalizedSourceKey,
-                        runtimeObjects,
-                        out _))
-                {
-                    return Failure(ObjectTemporaryMutationStatus.IdentityConflict, normalizedSourceKey);
-                }
-
-                result = _sourceStore.TryReplaceObjects(
-                    normalizedSourceKey,
-                    sessionId,
-                    name,
-                    revision,
-                    nextObjects,
-                    runtimeObjects,
-                    out currentSource);
-            }
-            if (result.Status == ObjectTemporaryMutationStatus.AlreadyApplied)
-            {
-                return result;
-            }
+                Name = name,
+                Revision = revision,
+                Objects = ordered,
+                RuntimeObjects = runtimeObjects,
+            }, out _, existing);
 
             if (!result.IsSuccess)
             {
@@ -289,7 +256,7 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
 
             _revisionTracker.Increment();
             _runtimeRecoveries[normalizedSourceKey] = new RuntimeRecoveryState(
-                new ObjectTemporarySourceState(currentSource.SessionId, currentSource.Revision),
+                new ObjectTemporarySourceState(sessionId, revision),
                 isRemoval: false,
                 retiredMemoryOwnerId: string.Empty)
             {
@@ -299,12 +266,27 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
         }
     }
 
+    private ObjectTemporaryMutationResult TryCommit(ObjectTemporarySourceSnapshot source,
+        out ObjectTemporarySourceSnapshot? previousSource, ObjectTemporarySourceSnapshot? expected = null)
+    {
+        lock (_stateLock)
+        {
+            if (!_objectIdentityService.TryValidateTemporarySourceReplacement(source.SourceKey, source.RuntimeObjects, out _))
+            {
+                previousSource = null;
+                return Failure(ObjectTemporaryMutationStatus.IdentityConflict, source.SourceKey);
+            }
+
+            return _sourceStore.TryReplace(source, out previousSource, expected);
+        }
+    }
+
     public ObjectTemporaryMutationResult TryRemove(string sourceKey, Guid sessionId, long revision)
     {
         string normalizedSourceKey = TemporarySourceUtility.NormalizeKey(sourceKey);
         lock (_mutationLock)
         {
-            if (!IsValidWrite(normalizedSourceKey, sessionId, revision))
+            if (!TemporarySourceUtility.IsValidWrite(normalizedSourceKey, sessionId, revision))
             {
                 return Failure(ObjectTemporaryMutationStatus.InvalidSource, normalizedSourceKey);
             }
@@ -337,11 +319,6 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
                 sessionId,
                 revision,
                 out ObjectTemporarySourceSnapshot? removedSource);
-            if (result.Status == ObjectTemporaryMutationStatus.AlreadyApplied)
-            {
-                return result;
-            }
-
             if (!result.IsSuccess)
             {
                 return result;
@@ -499,75 +476,53 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
         => _runtimeRecoveries.ContainsKey(sourceKey)
             || _runtimeRecoveries.Count < MaximumPendingRuntimeRecoveries;
 
-    private ObjectTemporaryMutationStatus TryPrepareObjects(
+    private ObjectTemporaryMutationStatus TryApplyChanges(
         ObjectTemporarySourceSnapshot source,
         IReadOnlyList<ObjectTemporaryChange> changes,
-        out IReadOnlyList<ObjectSnapshot> objects)
+        out IEnumerable<ObjectSnapshot> objects)
     {
+        objects = [];
         if (changes is null)
-        {
-            objects = [];
             return ObjectTemporaryMutationStatus.InvalidObject;
-        }
 
-        Dictionary<Guid, ObjectSnapshot> objectMap = TemporarySourceUtility.CreateObjectMap(source.Objects);
+        var objectMap = source.Objects.ToDictionary(static snapshot => snapshot.Id);
         HashSet<string> collectionIds = CreateCollectionIdSet(source.Collections);
         foreach (ObjectTemporaryChange change in changes)
         {
+            ObjectSnapshot candidate;
             switch (change.Kind)
             {
                 case ObjectTemporaryChangeKind.Upsert when change.Snapshot is not null:
-                    if (!TrySanitizeSnapshot(change.Snapshot, out ObjectSnapshot sanitizedUpsert))
-                    {
-                        objects = [];
-                        return ObjectTemporaryMutationStatus.InvalidObject;
-                    }
-
-                    if (!ValidateCollectionReference(sanitizedUpsert, collectionIds))
-                    {
-                        objects = [];
-                        return ObjectTemporaryMutationStatus.InvalidCollection;
-                    }
-
-                    objectMap[sanitizedUpsert.Id] = sanitizedUpsert;
+                    candidate = change.Snapshot;
                     break;
                 case ObjectTemporaryChangeKind.Patch when change.Patch is not null && change.ObjectId != Guid.Empty:
                     if (!objectMap.TryGetValue(change.ObjectId, out ObjectSnapshot? existing))
-                    {
-                        objects = [];
                         return ObjectTemporaryMutationStatus.ObjectNotFound;
-                    }
 
-                    if (change.Patch.ModelKind.HasValue && change.Patch.ModelKind.Value != existing.Kind
-                        || !TrySanitizeSnapshot(ObjectSnapshotUtility.ApplyPatch(existing, change.Patch), out ObjectSnapshot sanitizedPatch))
-                    {
-                        objects = [];
+                    if (change.Patch.ModelKind.HasValue && change.Patch.ModelKind.Value != existing.Kind)
                         return ObjectTemporaryMutationStatus.InvalidObject;
-                    }
 
-                    if (!ValidateCollectionReference(sanitizedPatch, collectionIds))
-                    {
-                        objects = [];
-                        return ObjectTemporaryMutationStatus.InvalidCollection;
-                    }
-
-                    objectMap[change.ObjectId] = sanitizedPatch;
+                    candidate = ObjectSnapshotUtility.ApplyPatch(existing, change.Patch);
                     break;
                 case ObjectTemporaryChangeKind.Remove when change.ObjectId != Guid.Empty:
                     if (!objectMap.Remove(change.ObjectId))
-                    {
-                        objects = [];
                         return ObjectTemporaryMutationStatus.ObjectNotFound;
-                    }
 
-                    break;
+                    continue;
                 default:
-                    objects = [];
                     return ObjectTemporaryMutationStatus.InvalidObject;
             }
+
+            if (!TrySanitizeSnapshot(candidate, out ObjectSnapshot sanitized))
+                return ObjectTemporaryMutationStatus.InvalidObject;
+
+            if (!ValidateCollectionReference(sanitized, collectionIds))
+                return ObjectTemporaryMutationStatus.InvalidCollection;
+
+            objectMap[sanitized.Id] = sanitized;
         }
 
-        objects = TemporarySourceUtility.OrderObjects(objectMap.Values);
+        objects = objectMap.Values;
         return ObjectTemporaryMutationStatus.Success;
     }
 
@@ -581,10 +536,6 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
             return false;
         }
 
-        sanitizedSnapshot = sanitizedSnapshot with
-        {
-            CollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(sanitizedSnapshot.CollectionId),
-        };
         return true;
     }
 
@@ -596,7 +547,7 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
             return false;
         }
 
-        List<ObjectSnapshot> result = [];
+        List<ObjectSnapshot> result = new(snapshots.Count);
         HashSet<Guid> objectIds = [];
         foreach (ObjectSnapshot snapshot in snapshots)
         {
@@ -637,9 +588,6 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
     private ObjectTemporaryMutationResult RuntimeUnavailable(string sourceKey)
         => Failure(ObjectTemporaryMutationStatus.RuntimeApplyFailed, sourceKey);
 
-    private static bool IsValidWrite(string sourceKey, Guid sessionId, long revision)
-        => sourceKey.Length > 0 && sessionId != Guid.Empty && revision > 0;
-
     private static ObjectTemporaryMutationResult RuntimeFailure(ObjectTemporaryMutationResult result)
         => new(
             ObjectTemporaryMutationStatus.RuntimeApplyFailed,
@@ -665,10 +613,5 @@ internal sealed class TemporarySourceService : ITemporarySourceService, IDisposa
             StringComparer.OrdinalIgnoreCase);
 
     private static bool ValidateCollectionReference(ObjectSnapshot snapshot, IReadOnlySet<string> collectionIds)
-    {
-        string collectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId);
-        return collectionId.Length == 0
-            || collectionIds.Contains(collectionId);
-    }
-
+        => snapshot.CollectionId.Length == 0 || collectionIds.Contains(snapshot.CollectionId);
 }

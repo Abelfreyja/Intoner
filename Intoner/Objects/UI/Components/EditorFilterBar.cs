@@ -3,9 +3,11 @@ using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Intoner.Objects.Catalog;
+using Intoner.Objects.Models;
 using Intoner.Objects.UI.Components;
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.UI;
 
@@ -35,7 +37,26 @@ internal sealed class EditorFilterBar
             StringComparison.OrdinalIgnoreCase);
     }
 
-    private readonly record struct FilterChip(string Value, string Label, string? Count, float Width, float Offset);
+    private static readonly EditorSegmentedControl Filter = new(1, EditorSegmentStyle.Filter);
+    private static readonly ObjectKind[] Kinds = Enum.GetValues<ObjectKind>();
+
+    public static IEnumerable<ObjectCatalogFilterCount> CountKinds<T>(IEnumerable<T> items, Func<T, ObjectKind> kindOf,
+        Func<ObjectKind, string> label)
+    {
+        Dictionary<ObjectKind, int> counts = new(Kinds.Length);
+        foreach (T item in items)
+            ++CollectionsMarshal.GetValueRefOrAddDefault(counts, kindOf(item), out _);
+
+        foreach (ObjectKind kind in Kinds)
+            yield return new(label(kind), counts.GetValueOrDefault(kind));
+    }
+
+    private readonly record struct FilterChip(string Value, string Label, string? Count, float Width, float Offset)
+    {
+        public bool Draw(Vector2 size, bool selected)
+            => Filter.Draw(0, size, new(Value.Length == 0 ? "all" : Value, ThemeColors.AccentPrimary, Label)
+                { Count = Count, Selected = selected, Tooltip = Label });
+    }
 
     public EditorFilterBar(EditorOverlayLayer editorOverlayLayer)
     {
@@ -81,9 +102,7 @@ internal sealed class EditorFilterBar
 
             ImGui.SetCursorScreenPos(new Vector2(x, y));
 
-            if (EditorSegmentedControl.DrawFilterSegment(chip.Value.Length == 0 ? "all" : chip.Value, chip.Label, chip.Count,
-                    string.Equals(selected, chip.Value, StringComparison.OrdinalIgnoreCase), ThemeColors.AccentPrimary,
-                    new Vector2(chipWidth, height)))
+            if (chip.Draw(new(chipWidth, height), string.Equals(selected, chip.Value, StringComparison.OrdinalIgnoreCase)))
             {
                 selected = chip.Value;
             }
@@ -125,8 +144,7 @@ internal sealed class EditorFilterBar
         {
             ImGui.SetCursorScreenPos(allMin);
 
-            if (EditorSegmentedControl.DrawFilterSegment("all", allLabel, null, string.IsNullOrWhiteSpace(filterValue),
-                    accent, new Vector2(allWidth, buttonHeight)))
+            if (state.Chips[0].Draw(new(allWidth, buttonHeight), string.IsNullOrWhiteSpace(filterValue)))
             {
                 filterValue = string.Empty;
             }
@@ -136,8 +154,8 @@ internal sealed class EditorFilterBar
             ImGui.SetCursorScreenPos(railMin);
             filterValue = DrawRail(state, filterValue, new Vector2(railWidth, buttonHeight), accent);
             ImGui.SetCursorScreenPos(new Vector2(actionX, allMin.Y));
-            bool open = EditorSegmentedControl.DrawFilterAction("categories", FontAwesomeIcon.ChevronDown,
-                ImGui.IsPopupOpen("categoryMenu"), "Choose filter", accent, new Vector2(actionWidth, buttonHeight));
+            bool open = Filter.Draw(0, new(actionWidth, buttonHeight), new("categories", accent)
+                { Icon = FontAwesomeIcon.ChevronDown, Selected = ImGui.IsPopupOpen("categoryMenu"), Tooltip = "Choose filter" });
             filterValue = state.Menu.Draw("categoryMenu", state.Chips, filterValue, open, min, max, accent, "Search filters...",
                 static (chip, selected, rowAccent, rowHeight) => EditorContextMenu.DrawChoice(
                     chip.Value, chip.Label, selected, rowAccent, count: chip.Count, height: rowHeight), _editorOverlayLayer);
@@ -201,7 +219,7 @@ internal sealed class EditorFilterBar
 
             bool isSelected = string.Equals(selected, chip.Value, StringComparison.OrdinalIgnoreCase);
 
-            if (EditorSegmentedControl.DrawFilterSegment(chip.Value, chip.Label, chip.Count, isSelected, accent, new Vector2(chip.Width, chipHeight)))
+            if (chip.Draw(new(chip.Width, chipHeight), isSelected))
             {
                 selected = chip.Value;
                 isSelected = true;

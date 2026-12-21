@@ -33,14 +33,19 @@ internal static class ObjectShapeMath
             return false;
         }
 
+        return IsValidBounds(CreateAxisAlignedBounds(transform, halfExtents));
+    }
+
+    public static AxisAlignedBounds CreateAxisAlignedBounds(Matrix4x4 transform, Vector3 halfExtents)
+    {
         Vector3 worldHalfExtents = Vector3.Abs(new Vector3(transform.M11, transform.M12, transform.M13) * halfExtents.X)
             + Vector3.Abs(new Vector3(transform.M21, transform.M22, transform.M23) * halfExtents.Y)
             + Vector3.Abs(new Vector3(transform.M31, transform.M32, transform.M33) * halfExtents.Z);
-        return IsValidBounds(new AxisAlignedBounds
+        return new AxisAlignedBounds
         {
             Min = transform.Translation - worldHalfExtents,
             Max = transform.Translation + worldHalfExtents,
-        });
+        };
     }
 
     public static Matrix4x4 CreateRigidTransform(Vector3 position, Vector3 rotationDegrees)

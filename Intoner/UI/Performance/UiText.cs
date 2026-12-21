@@ -5,15 +5,36 @@ namespace Intoner.UI.Performance;
 
 internal static class UiText
 {
-    public static string ClipToWidth(string text, float width)
-        => ClipToWidth(text, width, static value => ImGui.CalcTextSize(value).X);
+    private const string Ellipsis = "...";
 
-    internal static string ClipToWidth(string text, float width, Func<string, float> measure)
+    public sealed class CompactLabel(string text, string? abbreviation = null, bool keepEnd = true)
+    {
+        private (ImFontPtr Font, float Size, float Width) _metrics;
+        private string _visible = string.Empty;
+
+        public string Fit(float width)
+        {
+            var metrics = (ImGui.GetFont(), ImGui.GetFontSize(), width);
+
+            if (_metrics.Equals(metrics))
+                return _visible;
+
+            string label = abbreviation is not null && Measure(text) > width ? abbreviation : text;
+            _visible = ClipToWidth(label, width, Measure, keepEnd);
+            _metrics = metrics;
+            return _visible;
+        }
+    }
+
+    private static float Measure(string text) => ImGui.CalcTextSize(text).X;
+
+    public static string ClipToWidth(string text, float width)
+        => ClipToWidth(text, width, Measure);
+
+    internal static string ClipToWidth(string text, float width, Func<string, float> measure, bool keepEnd = false)
     {
         if (string.IsNullOrEmpty(text))
-        {
             return text;
-        }
 
         if (width <= 0f)
             return string.Empty;
@@ -21,34 +42,60 @@ internal static class UiText
         if (measure(text) <= width)
             return text;
 
-        const string ellipsis = "...";
-        float remainingWidth = width - measure(ellipsis);
-        if (remainingWidth < 0f)
+        float remaining = width - measure(Ellipsis);
+
+        if (remaining < 0f)
             return string.Empty;
 
-        int prefixLength = FindPrefixLength(text, remainingWidth, measure);
-        return prefixLength == 0 ? ellipsis : text[..prefixLength] + ellipsis;
-    }
+        if (keepEnd && FitWords(text, width, measure) is { } words)
+            return words;
 
-    private static int FindPrefixLength(string text, float width, Func<string, float> measure)
-    {
-        var boundaries = StringInfo.ParseCombiningCharacters(text);
-        var minCount = 0;
-        var maxCount = boundaries.Length;
-        while (minCount < maxCount)
+        int[] boundaries = StringInfo.ParseCombiningCharacters(text);
+        int low = 0;
+        int high = boundaries.Length - 1;
+        string result = keepEnd ? Ellipsis : string.Empty;
+
+        while (low < high)
         {
-            var count = (minCount + maxCount + 1) / 2;
-            var length = count == boundaries.Length ? text.Length : boundaries[count];
-            if (measure(text[..length]) <= width)
+            int count = (low + high + 1) / 2;
+            int tail = (count + 1) / 2;
+            string candidate = keepEnd
+                ? string.Concat(text.AsSpan(0, boundaries[count - tail]).TrimEnd(), Ellipsis, text.AsSpan(boundaries[^tail]).TrimStart())
+                : text[..boundaries[count]];
+
+            if (measure(candidate) <= (keepEnd ? width : remaining))
             {
-                minCount = count;
+                low = count;
+                result = candidate;
             }
             else
             {
-                maxCount = count - 1;
+                high = count - 1;
             }
         }
 
-        return minCount == boundaries.Length ? text.Length : boundaries[minCount];
+        return keepEnd ? result : result + Ellipsis;
+    }
+
+    private static string? FitWords(string text, float width, Func<string, float> measure)
+    {
+        int first = text.IndexOf(' ');
+
+        if (first <= 3)
+            return null;
+
+        int second = text.IndexOf(' ', first + 1);
+
+        if (second < 0 || !text.AsSpan(second + 1).Contains(' ') || !char.IsUpper(text[second + 1]))
+            return null;
+
+        string words = string.Concat(text.AsSpan(0, first), Ellipsis, text.AsSpan(second));
+
+        if (measure(words) <= width)
+            return words;
+
+        int length = StringInfo.GetNextTextElementLength(text);
+        string initial = string.Concat(text.AsSpan(0, length), ".", text.AsSpan(second));
+        return measure(initial) <= width ? initial : null;
     }
 }

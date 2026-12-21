@@ -214,7 +214,7 @@ internal sealed class LibraryPresetMenu(IObjectLibrary libraryService, IClipboar
                 ? $"{entry.Name} #{position}"
                 : entry.Name;
             if (EditorContextMenu.DrawItem(
-                    SceneItemPresentation.ResolveObjectKindIcon(entry.Preset.Kind),
+                    SceneItemPresentation.ResolveObjectKindIcon(entry.Preset!.Kind),
                     label,
                     id: $"{idPrefix}:{entry.Id}"))
             {

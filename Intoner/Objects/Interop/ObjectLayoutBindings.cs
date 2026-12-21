@@ -1,12 +1,9 @@
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Layer;
-using Intoner.Objects.Assets;
 using Intoner.Services.Interop;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics.CodeAnalysis;
-using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.Interop
 {
@@ -15,63 +12,7 @@ namespace Intoner.Objects.Interop
     {
         public readonly nint LayoutInstanceInit;
         public readonly nint SoundLoadResources;
-        private readonly delegate* unmanaged<SharedGroupLayoutInstance*, uint, ushort, byte> _setMaterial;
-
-        public bool CanSetMaterial => _setMaterial != null;
-
-        [StructLayout(LayoutKind.Explicit, Size = 0xE0)]
-        private struct MaterialState
-        {
-            [FieldOffset(0xC8)] public uint Type;
-            [FieldOffset(0xCC)] public ushort Slot0;
-        }
-
-        public bool TrySetWallpaper(SharedGroupLayoutInstance* instance, ushort variant)
-        {
-            if (_setMaterial == null || instance == null || instance->StainInfo == null || variant > 9999)
-            {
-                return false;
-            }
-
-            MaterialState* state = (MaterialState*)instance->StainInfo;
-            if ((state->Type & 0xF) != 7)
-            {
-                return false;
-            }
-
-            if (instance->ResourceHandle == null)
-            {
-                return false;
-            }
-
-            byte target = HousingMaterialUtility.GetWallpaperInstanceId(instance->ResourceHandle->GetDataSpan());
-            if (target == 0)
-            {
-                return false;
-            }
-
-            for (int index = 0; index < instance->Instances.Instances.Count; ++index)
-            {
-                var node = instance->Instances.Instances[index];
-                ILayoutInstance* child = node.Value == null ? null : node.Value->Instance;
-                if (child == null || child->Id.Type != InstanceType.BgPart || child->NestingLevel is < 1 or > 4
-                    || (byte)(child->SubId >> (8 * (4 - child->NestingLevel))) != target)
-                {
-                    continue;
-                }
-
-                if (!child->IsPrimaryLoaded() || ((BgPartsLayoutInstance*)child)->GraphicsObject == null
-                    || ((BgPartsLayoutInstance*)child)->GraphicsObject->StainBuffer == null)
-                {
-                    return false;
-                }
-
-                state->Slot0 = (ushort)(variant | 0x8000);
-                return _setMaterial(instance, 0, variant) != 0;
-            }
-
-            return false;
-        }
+        public readonly delegate* unmanaged<SharedGroupLayoutInstance*, uint, ushort, byte> SetMaterial;
 
         public nint[] PrimaryCreators { get; } = [];
         public nint SecondaryCreator { get; }
@@ -81,7 +22,7 @@ namespace Intoner.Objects.Interop
 
         public ObjectLayoutBindings(ILogger<ObjectLayoutBindings> logger, ISigScanner scanner)
         {
-            _setMaterial = (delegate* unmanaged<SharedGroupLayoutInstance*, uint, ushort, byte>)NativeAddressResolver.TryResolveJmpCallTarget(
+            SetMaterial = (delegate* unmanaged<SharedGroupLayoutInstance*, uint, ushort, byte>)NativeAddressResolver.TryResolveJmpCallTarget(
                 logger, scanner, IntonerSignatures.SharedGroupLayoutInstanceSetMaterial);
             SoundLoadResources = NativeAddressResolver.TryResolveJmpCallTarget(logger, scanner, IntonerSignatures.SoundLayoutInstanceLoadResources);
             ILayoutInstance.ILayoutInstanceVirtualTable* bgParts = ResolveVirtualTable(IntonerSignatures.BgPartsLayoutInstanceVirtualTable);

@@ -5,6 +5,7 @@ namespace Intoner.Objects.Assets;
 
 internal readonly record struct AssetDependencyPaths(IReadOnlyList<string> Paths, bool IsComplete = true)
 {
+    public string? WallpaperModelPath { get; init; }
     public static AssetDependencyPaths Empty { get; } = new([]);
     public static AssetDependencyPaths Incomplete { get; } = new([], false);
 
@@ -74,7 +75,7 @@ internal sealed class ObjectAssetDependencyResolver(IObjectAssetFiles gameData)
             collected = GameAssetPathRules.ClassifyNormalizedFilePath(normalizedRequestedPath) switch
             {
                 GameAssetFileKind.Mdl => CollectModelDependencies(normalizedRequestedPath, effectivePath, cancellationToken, materialVariants),
-                GameAssetFileKind.Sgb => SharedGroupAssetResolver.AnalyzeSharedGroupDependencies(_gameData, normalizedRequestedPath, effectivePath, cancellationToken),
+                GameAssetFileKind.Sgb => SharedGroupAssetResolver.AnalyzeSharedGroupDependencies(_gameData, effectivePath, cancellationToken),
                 GameAssetFileKind.Avfx => VfxAssetAnalyzer.CollectAvfxDependencyPaths(_gameData, effectivePath, cancellationToken),
                 GameAssetFileKind.Mtrl => ObjectMaterialPathUtility.CollectMaterialDependencyPaths(_gameData, effectivePath, cancellationToken),
                 _ => AssetDependencyPaths.Empty,
@@ -87,22 +88,6 @@ internal sealed class ObjectAssetDependencyResolver(IObjectAssetFiles gameData)
         }
 
         return NormalizeDependencies(collected, cancellationToken);
-    }
-
-    public (AssetDependencyPaths Dependencies, string WallpaperModelPath) GetWallpaperDependencies(
-        string requestedPath, ObjectResolvedPath effectivePath, CancellationToken cancellationToken)
-    {
-        try
-        {
-            (AssetDependencyPaths dependencies, string wallpaperModelPath) = SharedGroupAssetResolver.AnalyzeSharedGroupDependencies(
-                _gameData, requestedPath, effectivePath, includeWallpaperModel: true, cancellationToken);
-            return (NormalizeDependencies(dependencies, cancellationToken), wallpaperModelPath);
-        }
-        catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            return (AssetDependencyPaths.Incomplete, string.Empty);
-        }
     }
 
     private static AssetDependencyPaths NormalizeDependencies(AssetDependencyPaths collected, CancellationToken cancellationToken)
@@ -125,7 +110,7 @@ internal sealed class ObjectAssetDependencyResolver(IObjectAssetFiles gameData)
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        return new(paths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase).ToImmutableArray(), collected.IsComplete);
+        return collected with { Paths = paths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase).ToImmutableArray() };
     }
 
     private AssetDependencyPaths CollectModelDependencies(string requestedPath, ObjectResolvedPath effectivePath, CancellationToken cancellationToken, IReadOnlySet<ushort>? materialVariants)

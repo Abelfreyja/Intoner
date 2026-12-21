@@ -1,4 +1,6 @@
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
+using Intoner.Objects.Assets;
+using Intoner.Objects.Utils;
 using System.Numerics;
 
 namespace Intoner.Objects.Models;
@@ -50,6 +52,7 @@ internal sealed record LightModel : ObjectData
     public static readonly Vector3 DefaultColor = new(20f, 20f, 20f);
 
     internal override ObjectKind Kind => ObjectKind.Light;
+    internal override string RootResourcePath { get => ProjectionTexturePath; init => ProjectionTexturePath = value; }
 
     public Vector3 Color { get; init; } = DefaultColor;
     public LightType LightType { get; init; } = LightType.SpotLight;
@@ -93,4 +96,36 @@ internal sealed record LightModel : ObjectData
             LightType.SpotLight or LightType.FlatLight => TextureFlags.TextureType2D,
             _ => null,
         };
+
+    internal override LightModel? Sanitize()
+    {
+        if (Flags is null || Shape is null || Shadow is null || !Enum.IsDefined(LightType) || !Enum.IsDefined(FalloffType)
+         || !string.IsNullOrEmpty(ProjectionTexturePath) && (!GetProjectionTextureType(LightType).HasValue
+            || !GameAssetPathRules.IsFileKind(ProjectionTexturePath, GameAssetFileKind.Tex))
+         || !NumericsUtility.IsFinite(Color) || !float.IsFinite(Intensity)
+         || !float.IsFinite(Shape.Range) || !float.IsFinite(Shape.Falloff) || !float.IsFinite(Shape.LightAngle)
+         || !float.IsFinite(Shape.FalloffAngle) || !NumericsUtility.IsFinite(Shape.AngleDegrees)
+         || !float.IsFinite(Shadow.CharacterShadowRange) || !float.IsFinite(Shadow.ShadowPlaneNear) || !float.IsFinite(Shadow.ShadowPlaneFar))
+            return null;
+
+        return this with
+        {
+            Color = Vector3.Clamp(Color, Vector3.Zero, new(MaxColorComponent)),
+            Intensity = Math.Clamp(Intensity, 0f, 100f),
+            Shape = Shape with
+            {
+                Range = Math.Clamp(Shape.Range, 0.01f, 900f),
+                Falloff = Math.Clamp(Shape.Falloff, 0f, 1000f),
+                LightAngle = Math.Clamp(Shape.LightAngle, 0f, 180f),
+                FalloffAngle = Math.Clamp(Shape.FalloffAngle, 0f, 180f),
+                AngleDegrees = Vector2.Clamp(Shape.AngleDegrees, new(-90f), new(90f)),
+            },
+            Shadow = Shadow with
+            {
+                CharacterShadowRange = Math.Clamp(Shadow.CharacterShadowRange, 0f, 1000f),
+                ShadowPlaneNear = Math.Clamp(Shadow.ShadowPlaneNear, 0.001f, 100f),
+                ShadowPlaneFar = Math.Clamp(Shadow.ShadowPlaneFar, 0.01f, 1000f),
+            },
+        };
+    }
 }

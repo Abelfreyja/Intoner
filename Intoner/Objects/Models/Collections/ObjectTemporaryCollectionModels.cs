@@ -1,3 +1,6 @@
+using Intoner.Scene;
+using System.Collections.Immutable;
+
 namespace Intoner.Objects.Models;
 
 internal enum ObjectTemporaryCollectionReplacementKind
@@ -37,6 +40,7 @@ internal sealed record ObjectTemporarySourceSnapshot
     public DateTime UpdatedAtUtc { get; init; } = DateTime.UtcNow;
     public IReadOnlyList<ObjectSnapshot> Objects { get; init; } = [];
     public IReadOnlyList<ObjectTemporaryCollectionData> Collections { get; init; } = [];
+    public ImmutableArray<SceneEnvironment> Environments { get; init; } = [];
     public IReadOnlyList<ObjectSnapshot> RuntimeObjects { get; init; } = [];
     public IReadOnlyList<ObjectTemporaryCollectionData> RuntimeCollections { get; init; } = [];
     public string MemoryOwnerId { get; init; } = string.Empty;

@@ -10,16 +10,13 @@ internal sealed class ObjectLibraryHierarchy
     private static readonly ConditionalWeakTable<ObjectLibrarySnapshot, ObjectLibraryHierarchy> Snapshots = new();
 
     private readonly HierarchyIndex<Guid, ObjectLibraryGroup> _index;
-    private readonly IReadOnlyDictionary<Guid, ObjectLibraryFolder> _folders;
     private readonly Dictionary<Guid, ObjectLibraryPrefab> _prefabsByEntry = [];
 
     private ObjectLibraryHierarchy(
         HierarchyIndex<Guid, ObjectLibraryGroup> index,
-        IReadOnlyDictionary<Guid, ObjectLibraryFolder> folders,
         IEnumerable<ObjectLibraryPrefab> prefabs)
     {
         _index = index;
-        _folders = folders;
         foreach (ObjectLibraryPrefab prefab in prefabs)
         {
             foreach (Guid entryId in prefab.EntryIds)
@@ -38,18 +35,14 @@ internal sealed class ObjectLibraryHierarchy
     public IReadOnlyList<ObjectLibraryGroup> GetSubtree(Guid groupId)
         => _index.GetSubtree(groupId);
 
-    public IReadOnlyList<ObjectLibraryGroup> GetDescendants(Guid groupId)
-        => _index.GetDescendants(groupId);
-
-    public IReadOnlyDictionary<Guid, IReadOnlyList<TValue>> CollectSubtreeValues<TValue>(
-        Func<ObjectLibraryGroup, IEnumerable<TValue>> getDirectValues)
-        => _index.CollectSubtreeValues(getDirectValues);
-
     public bool IsDescendantOf(Guid candidateId, Guid ancestorId)
         => _index.IsDescendantOf(candidateId, ancestorId);
 
     public bool TryGetGroup(Guid groupId, out ObjectLibraryGroup group)
         => _index.TryGetNode(groupId, out group!);
+
+    public bool IsPrefabMember(Guid entryId)
+        => _prefabsByEntry.ContainsKey(entryId);
 
     public ObjectLibraryGroup? GetEntryGroup(ObjectLibraryEntry entry)
     {
@@ -80,60 +73,48 @@ internal sealed class ObjectLibraryHierarchy
     }
 
     public bool ContainsFolder(Guid? folderId)
-        => !folderId.HasValue || _folders.ContainsKey(folderId.Value);
+        => folderId is null || TryGetGroup(folderId.Value, out ObjectLibraryGroup group) && group is ObjectLibraryFolder;
+
+    public bool CanAddGroup(Guid? parentFolderId, string name)
+        => ContainsFolder(parentFolderId) && !ContainsSiblingName(parentFolderId, name);
+
+    public HashSet<string> GetSiblingNames(Guid? parentFolderId, Guid? excludedGroupId = null)
+        => GetChildren(parentFolderId).Where(group => group.Id != excludedGroupId)
+            .Select(static group => group.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     public bool ContainsSiblingName(Guid? parentFolderId, string name, Guid? excludedGroupId = null)
         => GetChildren(parentFolderId).Any(group => group.Id != excludedGroupId
             && ObjectLibraryRules.NamesMatch(group.Name, name));
 
-    public static bool TryCreate(
-        IEnumerable<ObjectLibraryFolder> folders,
-        IEnumerable<ObjectLibraryPrefab> prefabs,
-        out ObjectLibraryHierarchy hierarchy,
+    public static bool TryIndex(IEnumerable<ObjectLibraryGroup> groups, out HierarchyIndex<Guid, ObjectLibraryGroup> index,
         out IReadOnlySet<Guid> invalidIds)
-    {
-        ObjectLibraryFolder[] folderArray = folders.ToArray();
-        ObjectLibraryGroup[] groups = folderArray.Cast<ObjectLibraryGroup>().Concat(prefabs).ToArray();
-        HashSet<Guid> folderIds = folderArray.Select(static folder => folder.Id).ToHashSet();
-        HashSet<Guid> invalid = groups
-            .Where(group => group.ParentFolderId is { } parentId
-                && !folderIds.Contains(parentId))
-            .Select(static group => group.Id)
-            .ToHashSet();
+        => HierarchyIndex<Guid, ObjectLibraryGroup>.TryCreate(groups, static group => group.Id,
+            static group => group.ParentFolderId ?? RootId, RootId, null, out index, out invalidIds);
 
-        bool valid = HierarchyIndex<Guid, ObjectLibraryGroup>.TryCreate(
-            groups,
-            static group => group.Id,
-            static group => group.ParentFolderId ?? RootId,
-            RootId,
-            comparer: null,
-            out HierarchyIndex<Guid, ObjectLibraryGroup> index,
-            out IReadOnlySet<Guid> hierarchyInvalidIds);
-        invalid.UnionWith(hierarchyInvalidIds);
-        invalidIds = invalid;
-        if (!valid || invalid.Count > 0)
-        {
-            hierarchy = null!;
+    public static bool TryCreate(
+        IReadOnlyList<ObjectLibraryFolder> folders,
+        IReadOnlyList<ObjectLibraryPrefab> prefabs,
+        out ObjectLibraryHierarchy hierarchy)
+    {
+        hierarchy = null!;
+        ObjectLibraryGroup[] groups = [.. folders, .. prefabs];
+
+        if (!TryIndex(groups, out var index, out _))
             return false;
+
+        // only folders can own other groups
+        foreach (ObjectLibraryGroup group in groups)
+        {
+            if (group.ParentFolderId is { } id && (!index.TryGetNode(id, out var parent) || parent is not ObjectLibraryFolder))
+                return false;
         }
 
-        hierarchy = new ObjectLibraryHierarchy(
-            index,
-            folderArray.ToDictionary(static folder => folder.Id),
-            groups.OfType<ObjectLibraryPrefab>());
+        hierarchy = new ObjectLibraryHierarchy(index, prefabs);
         return true;
     }
 
     public static ObjectLibraryHierarchy Create(ObjectLibrarySnapshot library)
-        => Snapshots.GetValue(library, static snapshot => Create(snapshot.Folders, snapshot.Prefabs));
-
-    public static ObjectLibraryHierarchy Create(ObjectLibraryContent library)
-        => Create(library.Folders, library.Prefabs);
-
-    private static ObjectLibraryHierarchy Create(
-        IEnumerable<ObjectLibraryFolder> folders,
-        IEnumerable<ObjectLibraryPrefab> prefabs)
-        => TryCreate(folders, prefabs, out ObjectLibraryHierarchy hierarchy, out _)
+        => Snapshots.GetValue(library, static snapshot => TryCreate(snapshot.Folders, snapshot.Prefabs, out var hierarchy)
             ? hierarchy
-            : throw new InvalidOperationException("Object Library content does not form a valid hierarchy");
+            : throw new InvalidOperationException("Object Library content does not form a valid hierarchy"));
 }

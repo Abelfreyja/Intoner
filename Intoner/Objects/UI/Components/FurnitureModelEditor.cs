@@ -1,13 +1,10 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Textures.TextureWraps;
-using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Intoner.Objects.Catalog;
 using Intoner.Objects.Interop;
 using Intoner.Objects.Models;
 using Intoner.UI;
-using Intoner.UI.Performance;
-using System.Numerics;
 
 namespace Intoner.Objects.UI.Components;
 
@@ -51,13 +48,9 @@ internal sealed class FurnitureModelEditor(
         static (model, value) => model with { CameraCollision = value });
 
     private readonly FurnitureStainSelector _stainSelector = new();
-    private readonly List<FurnitureMaterialOption> _filteredWallpapers = [];
-    private string _filter = string.Empty;
-    private string? _appliedFilter;
-
-    private ImTextureID GetItemIcon(uint iconId)
-        => iconId > 0 && ui.TryGetIcon(iconId, out IDalamudTextureWrap? texture) && texture is not null
-            ? texture.Handle : ImTextureID.Null;
+    private readonly EditorChoiceCombo<FurnitureMaterialOption> _wallpaperChoices = new(static option => option.Name,
+        image: option => new EditorImage(option.IconId > 0 && ui.TryGetIcon(option.IconId, out IDalamudTextureWrap? texture) ? texture : null),
+        rowId: static option => $"wallpaper:{option.ItemId}", search: new("wallpaperSearch", "Search wallpapers"));
 
     public bool IsWallpaperTarget(ObjectSnapshot item)
         => !item.Locked && item.Model is FurnitureModel model && materials.IsWallpaperFurniture(model);
@@ -142,28 +135,24 @@ internal sealed class FurnitureModelEditor(
 
     private bool DrawWallpaperRow(EditorPropertyLabel label, ref FurnitureMaterialItemModel? material, bool mixed = false)
     {
-        string preview = "None";
         FurnitureMaterialOption? currentOption = null;
 
         if (!mixed && material is { } current)
         {
-            preview = materials.TryResolve(current.ItemId, out currentOption)
-                ? currentOption.Name : $"Unknown item {current.ItemId}";
+            materials.TryResolve(current.ItemId, out currentOption);
         }
 
         EditorPropertyTable.NextRow(label);
         using var disabled = ImRaii.Disabled(!layouts.CanSetMaterial);
-        ImGui.SetNextWindowSizeConstraints(new Vector2(260f, 0f) * ImGuiHelpers.GlobalScale,
-            new Vector2(480f, 380f) * ImGuiHelpers.GlobalScale);
-        ImTextureID? previewIcon = currentOption is not null ? GetItemIcon(currentOption.IconId) : null;
         bool changed;
-        using (var combo = EditorFieldFrame.Combo("##wallpaper", mixed ? null : string.Empty))
-            changed = combo.Success && DrawWallpaperChoices(ref material, mixed ? null : material?.ItemId ?? 0, previewIcon);
+        using (var combo = _wallpaperChoices.Begin("##wallpaper", currentOption, mixed ? null : string.Empty))
+            changed = combo.Success && DrawWallpaperChoices(ref currentOption, mixed ? null : material?.ItemId ?? 0);
 
-        if (!mixed && ImGui.IsItemVisible())
-        {
-            EditorIconText.DrawComboPreview(preview, previewIcon);
-        }
+        if (changed)
+            material = currentOption?.ToModel();
+
+        if (!mixed)
+            _wallpaperChoices.DrawPreview(currentOption, currentOption is null && material is not null ? $"Unknown item {material.ItemId}" : "None");
 
         if (!layouts.CanSetMaterial)
             IntonerTooltip.Attach("Wallpaper material changes are unavailable.");
@@ -171,68 +160,21 @@ internal sealed class FurnitureModelEditor(
         return changed;
     }
 
-    private bool DrawWallpaperChoices(ref FurnitureMaterialItemModel? material, uint? selectedId, ImTextureID? selectedIcon)
+    private bool DrawWallpaperChoices(ref FurnitureMaterialOption? selected, uint? selectedId)
     {
-        bool appearing = ImGui.IsWindowAppearing();
-        if (appearing)
-        {
-            ImGui.SetKeyboardFocusHere();
-        }
+        using var list = _wallpaperChoices.BeginResults(materials.Wallpapers, out var wallpapers, pinnedRows: 1);
 
-        _ = EditorSearchField.Draw("wallpaperSearch", ref _filter,
-            new EditorSearchFieldOptions("Search wallpapers", ThemeColors.AccentPrimary));
-        bool filterChanged = !string.Equals(_appliedFilter, _filter, StringComparison.Ordinal);
-        if (filterChanged)
-        {
-            _appliedFilter = _filter;
-            _filteredWallpapers.Clear();
-            string filter = _filter.Trim();
-            _filteredWallpapers.AddRange(materials.Wallpapers.Where(option => option.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)));
-        }
-
-        float rowHeight = EditorContextMenu.ItemHeight;
-        float listHeight = MathF.Min(240f * ImGuiHelpers.GlobalScale,
-            (_filteredWallpapers.Count + 1) * (rowHeight + ImGui.GetStyle().ItemSpacing.Y));
-        using var list = EditorScrollList.Begin("wallpapers", new Vector2(0f, listHeight),
-            EditorScrollListOptions.Panel(ThemeColors.WindowBg, 4f * ImGuiHelpers.GlobalScale, ThemeColors.AccentPrimary));
         if (!list)
         {
             return false;
         }
 
-        if (appearing || filterChanged)
-        {
-            ImGui.SetScrollY(0f);
-        }
-
-        bool changed = EditorContextMenu.DrawChoice("defaultWallpaper", "None", selectedId == 0, ThemeColors.AccentPrimary, height: rowHeight);
-        FurnitureMaterialItemModel? selection = null;
-        using UiVirtualList.Scope rows = UiVirtualList.Begin(_filteredWallpapers.Count,
-            UiVirtualListOptions.Rows(rowHeight, ImGui.GetStyle().ItemSpacing.Y));
-        while (rows.Step())
-        {
-            for (int index = rows.DisplayStart; index < rows.DisplayEnd; ++index)
-            {
-                FurnitureMaterialOption option = _filteredWallpapers[index];
-                ImTextureID? icon = option.ItemId == selectedId ? selectedIcon : GetItemIcon(option.IconId);
-
-                if (EditorContextMenu.DrawChoice($"wallpaper:{option.ItemId}", option.Name, selectedId == option.ItemId, ThemeColors.AccentPrimary,
-                        height: rowHeight, itemIcon: icon))
-                {
-                    selection = option.ToModel();
-                    changed = true;
-                }
-
-                rows.FinishItem(index);
-            }
-        }
-
-        if (!changed || selectedId == (selection?.ItemId ?? 0))
-        {
+        bool clear = EditorContextMenu.DrawChoice("defaultWallpaper", "None", selectedId == 0, ThemeColors.AccentPrimary, height: EditorContextMenu.ItemHeight);
+        FurnitureMaterialOption? picked = _wallpaperChoices.DrawChoices(wallpapers);
+        if ((!clear && picked is null) || selectedId == (picked?.ItemId ?? 0))
             return false;
-        }
 
-        material = selection;
+        selected = picked;
         return true;
     }
 }

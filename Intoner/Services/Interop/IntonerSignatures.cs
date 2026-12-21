@@ -199,6 +199,8 @@ internal static unsafe class IntonerSignatures
         new(TexHandleUpdateCategory, "object resource texture category update");
     public static readonly NativeDirectSignatureTarget ResourceHandleTypeFromPath =
         new(GetResourceHandleType, "object resource handle type from path");
+    public static readonly NativeStaticAddressTarget BgObjectBoundsManager =
+        new("48 8B 2D ?? ?? ?? ?? 48 85 ED 0F 84 ?? ?? ?? ?? 48 8D 9D", 3, "BgObject bounds manager");
     public static readonly NativeStaticAddressTarget ResourceLodConfig =
         new(LodConfig, 3, "object texture lod config");
     public static readonly NativeResolvedAddressTarget ResourceFileDescriptorRead =
@@ -223,6 +225,37 @@ internal static unsafe class IntonerSignatures
         new((nint)SceneBgObject.MemberFunctionPointers.LoadAnimationData, "BgObject.LoadAnimationData");
     public static readonly NativeResolvedAddressTarget LayoutSharedGroupInsertObject =
         new((nint)LayoutSharedGroupObject.MemberFunctionPointers.InsertObject, "LayoutSharedGroupObject.InsertObject");
+    // visual environment sampling
+    public static readonly NativeRelativeBranchTarget UpdateObjectBehaviorEnvironment =
+        new("E8 ?? ?? ?? ?? 44 88 2D ?? ?? ?? ?? 48 8B CB FF 15", "object behavior set environment update");
+    public static readonly NativeRelativeBranchTarget EnvironmentUpdateClock =
+        new("E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 05", "environment clock update");
+    public static readonly NativeRelativeBranchTarget ApplyIndoorLighting =
+        new("E8 ?? ?? ?? ?? 4C 8B 7C 24 ?? 4C 8B 74 24 ?? 4C 8B 64 24 ?? 48 8B 7C 24 ?? 48 8B 74 24 ?? 48 8B 6C 24 ?? 48 8B 5C 24", "indoor lighting presentation");
+    public static readonly NativeRelativeBranchTarget SetHousingContactShadows =
+        new("E8 ?? ?? ?? ?? 88 9E ?? ?? ?? ?? 0F B6 47 ?? 88 86", "housing contact shadow render flag");
+    public static readonly NativeRelativeBranchTarget EnvironmentCopyState =
+        new("E8 ?? ?? ?? ?? 49 3B F5 75 ?? 80 7B ?? 00", "environment state copy");
+    public static readonly NativeRelativeBranchTarget EnvironmentBlendState =
+        new("E8 ?? ?? ?? ?? EB ?? 48 8D 4B ?? 48 8B D6", "environment state blend");
+    public static readonly NativeRelativeBranchTarget EnvironmentUpdate =
+        new("E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 41 0F 28 CA E8 ?? ?? ?? ?? 48 8B 9E", "gameplay environment update");
+    public static readonly NativeRelativeBranchTarget EnvironmentSimulateLighting =
+        new("E8 ?? ?? ?? ?? 48 8B 4B ?? 0F 28 B4 24", "environment lighting simulation");
+    public static readonly NativeRelativeBranchTarget EnvironmentRenderLighting =
+        new("E8 ?? ?? ?? ?? 0F 28 74 24 ?? C6 43 ?? 00", "environment lighting render");
+    public static readonly NativeRelativeBranchTarget EnvironmentSampleAmbient =
+        new("E8 ?? ?? ?? ?? 48 8B 87 ?? ?? ?? ?? 0F 10 80 ?? ?? ?? ?? 0F 11 06", "environment ambient sample");
+    public static readonly NativeRelativeBranchTarget EnvironmentSample =
+        new("E8 ?? ?? ?? ?? 48 8B 46 ?? 48 FF C7 48 03 46", "environment visual sample");
+    public static readonly NativeRelativeBranchTarget EnvironmentFindWeather =
+        new("E8 ?? ?? ?? ?? 48 8B F0 48 85 C0 74 ?? 4C 8B C7 0F 28 CE", "environment visual weather lookup");
+    public static readonly NativeRelativeBranchTarget EnvironmentUpdateSound =
+        new("E8 ?? ?? ?? ?? F3 44 0F 10 15 ?? ?? ?? ?? 45 84 F6", "environment sound update");
+    public static readonly NativeRelativeBranchTarget EnvironmentFindSoundWeather =
+        new("E8 ?? ?? ?? ?? 4C 8B D0 48 85 C0 0F 84 ?? ?? ?? ?? 4C 8B 40", "environment sound weather lookup");
+    public static readonly NativeRelativeBranchTarget ResolveSceneBgm =
+        new("E8 ?? ?? ?? ?? 41 0F B7 46 ?? 66 41 89 46", "scene music selection");
     // asset discovery targets
     public static readonly NativeDirectSignatureTarget AssetActorVfxCreate = new(ActorVfxCreate, "object asset actor vfx create");
     public static readonly NativeResolvedAddressTarget AssetStaticVfxCreate =
@@ -305,6 +338,23 @@ internal static unsafe class IntonerSignatures
         NativeVfxPauseToggle,
         NativeVfxIsPaused,
 
+        // visual environment sampling
+        EnvironmentUpdateClock,
+        UpdateObjectBehaviorEnvironment,
+        ApplyIndoorLighting,
+        SetHousingContactShadows,
+        EnvironmentCopyState,
+        EnvironmentBlendState,
+        EnvironmentUpdate,
+        EnvironmentSimulateLighting,
+        EnvironmentRenderLighting,
+        EnvironmentSampleAmbient,
+        EnvironmentSample,
+        EnvironmentFindWeather,
+        EnvironmentUpdateSound,
+        EnvironmentFindSoundWeather,
+        ResolveSceneBgm,
+
         // furniture and housing
         NativeFurnitureCreate,
         NativeFurnitureDestroy,
@@ -341,6 +391,7 @@ internal static unsafe class IntonerSignatures
 
     private static readonly NativeStaticAddressTarget[] NativeStaticAddressTargets =
     [
+        BgObjectBoundsManager,
         ResourceLodConfig,
         SoundLayoutInstanceVirtualTable,
         SoundDataVirtualTable,

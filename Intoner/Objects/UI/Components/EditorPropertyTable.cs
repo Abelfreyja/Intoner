@@ -17,10 +17,43 @@ internal readonly record struct FloatDragSettings(float Min, float Max, float Sp
     public Vector3 Clamp(Vector3 value) => Vector3.Clamp(value, new Vector3(Min), new Vector3(Max));
 }
 
-internal readonly record struct EditorPropertyLabel(string Text, IReadOnlyList<SceneItemSnapshot>? AppliesTo = null,
-    int SelectedCount = 0, ObjectKind? Kind = null)
+internal sealed class EditorPropertyHint(FontAwesomeIcon icon, Vector4 color, string title, string detail,
+    Func<string, (string Label, string Value)[]>? properties = null)
 {
+    public FontAwesomeIcon Icon => icon;
+    public Vector4 Color => color;
+    private (string Label, string Value)[]? _rows;
+
+    public void DrawTooltip(string label)
+    {
+        _rows ??= properties?.Invoke(label) ?? [];
+        float width = MathF.Max(IntonerTooltipContent.MeasureHeaderWidth(icon, title), IntonerTooltipContent.MeasurePropertiesWidth(_rows));
+        IntonerTooltip.DrawContentSized(DrawContent, MathF.Max(width, EditorLayout.Scaled(192f)), IntonerTooltipOptions.Compact);
+    }
+
+    private void DrawContent()
+    {
+        IntonerTooltipContent.Header(icon, title, accentOverride: color);
+        IntonerTooltipContent.Properties(_rows);
+        IntonerTooltipContent.Description(detail);
+    }
+}
+
+internal readonly record struct EditorPropertyLabel(string Text, IReadOnlyList<SceneItemSnapshot>? AppliesTo = null,
+    int SelectedCount = 0, ObjectKind? Kind = null, string? Tooltip = null)
+{
+    public EditorPropertyHint? Hint { get; init; }
+    public Action? DrawTooltip { get; init; }
+
     public static implicit operator EditorPropertyLabel(string text) => new(text);
+
+    public void AttachTooltip()
+    {
+        if (DrawTooltip is not null)
+            IntonerTooltip.Attach(DrawTooltip);
+        else if (Tooltip is not null)
+            IntonerTooltip.Attach(Tooltip);
+    }
 
     public void DrawScopeTooltip()
     {
@@ -46,9 +79,12 @@ internal static class EditorPropertyTable
     private static readonly Vector4 AxisYColor = new(0.46f, 0.84f, 0.52f, 0.95f);
     private static readonly Vector4 AxisZColor = new(0.46f, 0.66f, 1.00f, 0.95f);
 
+    private static Vector2 CellPadding => new Vector2(8f, 3f) * ImGuiHelpers.GlobalScale;
+    public static float FramedRowHeight => MathF.Truncate(ImGui.GetFrameHeight() + 2f * CellPadding.Y);
+
     internal static Vector4 AxisColor(int axis) => axis switch { 0 => AxisXColor, 1 => AxisYColor, _ => AxisZColor };
 
-    public static ImRaiiScope.TableScope Begin(string id)
+    public static ImRaiiScope.TableScope Begin(string id, bool withOverrides = false)
     {
         const ImGuiTableFlags flags =
             ImGuiTableFlags.SizingStretchProp
@@ -58,26 +94,96 @@ internal static class EditorPropertyTable
           | ImGuiTableFlags.NoPadOuterX
           | ImGuiTableFlags.NoSavedSettings;
 
-        ImRaiiScope.TableScope table = ImRaiiScope.Table($"##{id}", 2, flags, new Vector2(8f, 3f) * ImGuiHelpers.GlobalScale);
+        ImRaiiScope.TableScope table = ImRaiiScope.Table($"##{id}", 2, flags, CellPadding);
         if (!table)
         {
             return table;
         }
 
-        ImGui.TableSetupColumn("Setting", ImGuiTableColumnFlags.WidthFixed, 156f * ImGuiHelpers.GlobalScale);
+        float labelWidth = 156f * ImGuiHelpers.GlobalScale;
+        if (withOverrides)
+            labelWidth += ToggleWidth;
+        ImGui.TableSetupColumn("Setting", ImGuiTableColumnFlags.WidthFixed, labelWidth);
         ImGui.TableSetupColumn("Value", ImGuiTableColumnFlags.WidthStretch);
         return table;
     }
 
+    private static float ToggleWidth => ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X;
+
     public static void NextRow(EditorPropertyLabel title, float actionWidth = 0f, Action? drawActions = null, string? originalValue = null)
+    {
+        BeginLabelColumn();
+        DrawLabel(title, actionWidth, drawActions, originalValue);
+        BeginValueColumn();
+    }
+
+    public static void NextChildRow(EditorPropertyLabel title)
+    {
+        BeginLabelColumn();
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ToggleWidth);
+        ImGui.TextUnformatted(title.Text);
+        title.AttachTooltip();
+        BeginValueColumn();
+    }
+
+    public static bool ToggleRow(EditorPropertyLabel title, ref bool enabled, EditorBadgeRenderer.InlineAction? action, bool? canEnable, bool mixed)
+    {
+        bool available = enabled || canEnable is true || mixed && canEnable is false;
+        BeginLabelColumn();
+        float availableWidth = ImGui.GetContentRegionAvail().X;
+        float hintX = ImGui.GetCursorPosX() + availableWidth - ImGui.GetTextLineHeight();
+        using (ImRaii.Disabled(!available))
+        {
+            string label = title.Text;
+            if (title.Hint is not null)
+            {
+                float width = availableWidth - ToggleWidth - ImGui.GetTextLineHeight() - EditorLayout.Scaled(4f);
+                string clipped = EditorTextUtility.ClipTextToWidth(label, MathF.Max(0f, width));
+                if (!string.Equals(clipped, label, StringComparison.Ordinal))
+                    label = $"{clipped}###{label}";
+            }
+
+            DrawCheckbox(label, ref enabled, mixed);
+            if (ImGui.IsItemVisible())
+            {
+                Vector2 min = ImGui.GetItemRectMin();
+                EditorFieldFrame.DrawInsetBorder(ImGui.GetWindowDrawList(), min, min + new Vector2(ImGui.GetFrameHeight()), EditorFieldFrame.NeutralFormBorder);
+            }
+
+            if (mixed && available && ImGui.IsItemHovered())
+            {
+                string actionText = canEnable is true ? "Click to enable the rest." : "Click to turn off the active overrides.";
+                IntonerTooltip.DrawDescription(FontAwesomeIcon.Check, title.Text, $"{title.Tooltip}\n{actionText}");
+            }
+            else
+                title.AttachTooltip();
+        }
+
+        if (title.Hint is { } hint && DrawHintIcon(hintX, hint.Color, hint.Icon))
+            hint.DrawTooltip(title.Text);
+
+        return BeginValueColumn(action);
+    }
+
+    private static void BeginLabelColumn()
     {
         ImGui.TableNextRow(ImGuiTableRowFlags.None, ImGui.GetFrameHeight() + (2f * ImGuiHelpers.GlobalScale));
         ImGui.TableNextColumn();
         ImGui.AlignTextToFramePadding();
-        DrawLabel(title, actionWidth, drawActions, originalValue);
+    }
 
+    private static bool BeginValueColumn(EditorBadgeRenderer.InlineAction? leading = null)
+    {
         ImGui.TableNextColumn();
+        bool clicked = false;
+        if (leading is { } action)
+        {
+            clicked = EditorBadgeRenderer.DrawLeadingButton(action);
+            ImGui.SameLine(0f, 0f);
+        }
+
         ImGui.SetNextItemWidth(-1f);
+        return clicked;
     }
 
     private static void DrawLabel(EditorPropertyLabel title, float actionWidth, Action? drawActions, string? originalValue)
@@ -105,15 +211,13 @@ internal static class EditorPropertyTable
             }
         }
 
+        title.AttachTooltip();
+
         if (title.AppliesTo is not null)
         {
             bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
-            ImGui.SameLine();
-            ImGui.SetCursorPosX(hintX);
-            ImGui.Dummy(new Vector2(hintWidth, ImGui.GetFrameHeight()));
-            EditorIcon.DrawCentered(ImGui.GetWindowDrawList(), FontAwesomeIcon.InfoCircle,
-                ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), ThemeColors.TextDisabled);
-            if (hovered || ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            bool hintHovered = DrawHintIcon(hintX, ThemeColors.TextDisabled);
+            if (hovered || hintHovered)
                 title.DrawScopeTooltip();
         }
 
@@ -127,16 +231,32 @@ internal static class EditorPropertyTable
         drawActions();
     }
 
+    private static bool DrawHintIcon(float x, Vector4 color, FontAwesomeIcon icon = FontAwesomeIcon.InfoCircle)
+    {
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(x);
+        ImGui.Dummy(new Vector2(ImGui.GetTextLineHeight(), ImGui.GetFrameHeight()));
+        EditorIcon.DrawCentered(ImGui.GetWindowDrawList(), icon, ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), color);
+        return ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+    }
+
     public static bool Checkbox(string id, EditorPropertyLabel title, ref bool value, bool mixed = false, string? originalValue = null)
     {
         NextRow(title, originalValue: originalValue);
 
+        bool changed = EditorFieldFrame.FinishInput(DrawCheckbox($"##{id}", ref value, mixed));
+
+        title.AttachTooltip();
+        return changed;
+    }
+
+    private static bool DrawCheckbox(string id, ref bool value, bool mixed)
+    {
         if (!mixed)
-            return EditorFieldFrame.FinishInput(ImGui.Checkbox($"##{id}", ref value));
+            return ImGui.Checkbox(id, ref value);
 
-        uint flags = 1u;
-        bool changed = EditorFieldFrame.FinishInput(ImGui.CheckboxFlags($"##{id}", ref flags, 3u));
-
+        uint flags = 1;
+        bool changed = ImGui.CheckboxFlags(id, ref flags, 3u);
         if (changed)
             value = flags == 3u;
 
@@ -153,14 +273,7 @@ internal static class EditorPropertyTable
     public static bool FloatRow(string id, string title, ref float value, float min, float max, string format, float dragSpeed = 0f)
     {
         NextRow(title);
-
-        if (dragSpeed > 0f)
-        {
-            ImGui.SetNextItemWidth(MathF.Max(1f, ImGui.GetContentRegionAvail().X));
-            return EditorFieldFrame.FinishInput(DrawDragFloatInput(id, ref value, new(min, max, dragSpeed), format));
-        }
-
-        return EditorFieldFrame.FinishInput(ImGui.SliderFloat($"##{id}", ref value, min, max, format));
+        return FloatInput(id, ref value, min, max, format, dragSpeed);
     }
 
     public static bool FloatRow(string id, string title, ref Vector2 value, float min, float max, string format = "%.3f", float dragSpeed = 0f)
@@ -170,6 +283,26 @@ internal static class EditorPropertyTable
             ? ImGui.DragFloat2($"##{id}", ref value, dragSpeed, min, max, format)
             : ImGui.SliderFloat2($"##{id}", ref value, min, max, format);
         return EditorFieldFrame.FinishInput(changed, paired: true);
+    }
+
+    public static bool FloatInput(string id, ref float value, float min, float max, string? format, float dragSpeed = 0f)
+    {
+        bool changed;
+        if (dragSpeed > 0f)
+        {
+            ImGui.SetNextItemWidth(MathF.Max(1f, ImGui.GetContentRegionAvail().X));
+            changed = DrawDragFloatInput(id, ref value, new(min, max, dragSpeed), format ?? string.Empty);
+        }
+        else
+            changed = ImGui.SliderFloat($"##{id}", ref value, min, max, format ?? string.Empty);
+
+        EditorFieldFrame.DrawDisabledEdges();
+        bool edited = EditorFieldFrame.FinishInput(changed);
+
+        if (format is null)
+            EditorFieldFrame.DrawMixedInput();
+
+        return edited;
     }
 
     internal static bool DrawDragFloatInput(string id, ref float value, FloatDragSettings drag, string format = "%.3f", float snapStep = 0f)
@@ -195,6 +328,7 @@ internal static class EditorPropertyTable
             char suffix = char.ToLowerInvariant(labels[axis][0]);
             string inputId = $"{id}_{suffix}";
             changed |= DrawDragFloatInput(inputId, ref component, drag, snapStep: snapStep);
+            EditorFieldFrame.DrawDisabledEdges();
 
             if (onActivated is not null && ImGui.IsItemActivated())
                 onActivated(axis);
@@ -237,30 +371,42 @@ internal static class EditorPropertyTable
         }
     }
 
+    private static class EnumChoices<T> where T : struct, Enum
+    {
+        public static readonly string[] Names = Enum.GetNames<T>();
+        public static readonly T[] Values = Enum.GetValues<T>();
+    }
+
     public static bool EnumRow<T>(string id, EditorPropertyLabel title, ref T current, bool mixed = false) where T : struct, Enum
     {
         NextRow(title);
-        using var combo = EditorFieldFrame.Combo($"##{id}", mixed ? null : current.ToString());
-        if (!combo)
-        {
-            return false;
-        }
 
-        bool changed = false;
-        foreach (T value in Enum.GetValues<T>())
+        if (ChoiceInput($"##{id}", EnumChoices<T>.Names, mixed ? null : current.ToString()) is not int index)
+            return false;
+
+        current = EnumChoices<T>.Values[index];
+        return true;
+    }
+
+    public static int? ChoiceInput(string id, ReadOnlySpan<string> choices, string? preview)
+    {
+        using var combo = EditorFieldFrame.Combo(id, preview);
+
+        if (!combo)
+            return null;
+
+        int? picked = null;
+        for (int i = 0; i < choices.Length; ++i)
         {
-            bool selected = !mixed && EqualityComparer<T>.Default.Equals(current, value);
-            if (ImGui.Selectable(value.ToString(), selected) && !selected)
-            {
-                current = value;
-                changed = true;
-            }
+            bool selected = string.Equals(choices[i], preview, StringComparison.Ordinal);
+
+            if (ImGui.Selectable(choices[i], selected) && !selected)
+                picked = i;
 
             if (selected)
-            {
                 ImGui.SetItemDefaultFocus();
-            }
         }
-        return changed;
+
+        return picked;
     }
 }

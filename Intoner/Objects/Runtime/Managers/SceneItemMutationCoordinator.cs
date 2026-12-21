@@ -57,56 +57,68 @@ internal sealed class SceneItemMutationCoordinator
     }
 
     public SceneMutationStatus ApplyChanges(IReadOnlyList<SceneItemSnapshotChange> changes)
-        => ApplyChanges(changes, static () => true);
+        => ApplyChangesCore(changes, null, stored: false);
 
     public SceneMutationStatus ApplyChanges(
         IReadOnlyList<SceneItemSnapshotChange> changes,
         Func<bool> commit)
-        => ApplyChangesCore(changes, commit, stored: false);
+        => ApplyChangesCore(changes, () => commit() ? SceneMutationStatus.Applied : SceneMutationStatus.Rejected, stored: false);
 
-    public SceneMutationStatus ApplyStoredChanges(IReadOnlyList<SceneItemSnapshotChange> changes, Func<bool> commit)
-        => ApplyChangesCore(changes, commit, stored: true);
-
-    private SceneMutationStatus ApplyChangesCore(IReadOnlyList<SceneItemSnapshotChange> changes, Func<bool> commit, bool stored)
+    public SceneMutationStatus ApplyChanges<TDomain>(
+        IReadOnlyList<SceneItemSnapshotChange> changes,
+        Func<TDomain?, IReadOnlyList<SceneItemSnapshotChange>, SceneMutationStatus> commit, bool stored)
+        where TDomain : class, ISceneItemDomain
     {
-        if (!TryBuildChangeBatches(changes, stored, out IReadOnlyList<DomainChangeBatch> batches))
+        TDomain? domain = _domains.All.OfType<TDomain>().SingleOrDefault();
+        if (stored && domain is null)
+            return SceneMutationStatus.Rejected;
+
+        DomainChangeBatch? batch = domain is null ? null : new(domain);
+        return ApplyChangesCore(changes, () => commit(domain, batch?.Changes ?? []), stored, batch);
+    }
+
+    public SceneMutationStatus ApplyStoredChanges(IReadOnlyList<SceneItemSnapshotChange> changes, Func<bool>? commit = null)
+        => ApplyChangesCore(changes, commit is null ? null : () => commit() ? SceneMutationStatus.Applied : SceneMutationStatus.Rejected,
+            stored: true);
+
+    private SceneMutationStatus ApplyChangesCore(IReadOnlyList<SceneItemSnapshotChange> changes,
+        Func<SceneMutationStatus>? commit, bool stored, DomainChangeBatch? commitBatch = null)
+    {
+        if (!TryBuildChangeBatches(changes, stored, commitBatch, out IReadOnlyList<DomainChangeBatch> batches))
         {
             return SceneMutationStatus.Rejected;
         }
 
-        var applied = new List<DomainChangeBatch>(batches.Count);
         SceneMutationStatus result = SceneMutationStatus.Applied;
-        foreach (DomainChangeBatch batch in batches)
+        for (int index = 0; index < batches.Count; ++index)
         {
-            SceneMutationStatus status = ApplyBatch(batch, stored);
-            if (status.IsApplied())
+            DomainChangeBatch batch = batches[index];
+            SceneMutationStatus status = ApplyBatch(batch.Domain, batch.Changes, stored);
+            if (!status.IsApplied())
             {
-                applied.Add(batch);
-                result = result.MergeApplied(status);
-                continue;
+                return Recover(status, status == SceneMutationStatus.RecoveryRequired ? index + 1 : index);
             }
 
-            if (status == SceneMutationStatus.RecoveryRequired)
+            result = result.MergeApplied(status);
+        }
+
+        SceneMutationStatus committed = Commit(commit);
+        return committed.IsApplied() ? result.MergeApplied(committed) : Recover(committed, batches.Count);
+
+        SceneMutationStatus Recover(SceneMutationStatus failure, int appliedCount)
+        {
+            for (int index = appliedCount - 1; index >= 0; --index)
             {
-                applied.Add(batch);
+                DomainChangeBatch batch = batches[index];
+                if (!ApplyBatch(batch.Domain, SceneItemHistoryChanges.Reverse(batch.Changes), stored).IsFullyApplied())
+                {
+                    DiagnosticLog.Write(_logger, LogLevel.Error, null, "could not roll back scene items in domain {DomainType}", batch.Domain.GetType().Name);
+                    failure = SceneMutationStatus.RecoveryRequired;
+                }
             }
 
-            bool batchRecovered = Rollback(applied, stored);
-            return status == SceneMutationStatus.RecoveryRequired || !batchRecovered
-                ? SceneMutationStatus.RecoveryRequired
-                : SceneMutationStatus.Rejected;
+            return failure;
         }
-
-        SceneMutationStatus commitStatus = Commit(commit);
-        if (commitStatus == SceneMutationStatus.Applied)
-        {
-            return result;
-        }
-
-        bool commitRecovered = Rollback(applied, stored);
-        return commitStatus == SceneMutationStatus.RecoveryRequired || !commitRecovered
-            ? SceneMutationStatus.RecoveryRequired
-            : SceneMutationStatus.Rejected;
     }
 
     public SceneMutationStatus DuplicateMany(
@@ -152,59 +164,30 @@ internal sealed class SceneItemMutationCoordinator
         return status;
     }
 
-    private SceneMutationStatus ApplyBatch(DomainChangeBatch batch, bool stored)
+    private SceneMutationStatus ApplyBatch(ISceneItemDomain domain, IReadOnlyList<SceneItemSnapshotChange> changes, bool stored)
     {
         try
         {
-            return stored ? batch.Domain.ApplyStoredChanges(batch.Changes) : batch.Domain.ApplyChanges(batch.Changes);
+            return stored ? domain.ApplyStoredChanges(changes) : domain.ApplyChanges(changes);
         }
         catch (Exception ex)
         {
-            DiagnosticLog.Write(_logger, LogLevel.Error, ex, "scene item change failed in domain {DomainType}", batch.Domain.GetType().Name);
+            DiagnosticLog.Write(_logger, LogLevel.Error, ex, "scene item change failed in domain {DomainType}", domain.GetType().Name);
             return SceneMutationStatus.RecoveryRequired;
         }
     }
 
-    private SceneMutationStatus Commit(Func<bool> commit)
+    private SceneMutationStatus Commit(Func<SceneMutationStatus>? commit)
     {
         try
         {
-            return commit()
-                ? SceneMutationStatus.Applied
-                : SceneMutationStatus.Rejected;
+            return commit?.Invoke() ?? SceneMutationStatus.Applied;
         }
         catch (Exception ex)
         {
             DiagnosticLog.Write(() => _logger.LogError(ex, "scene item transaction commit failed"));
             return SceneMutationStatus.RecoveryRequired;
         }
-    }
-
-    private bool Rollback(IReadOnlyList<DomainChangeBatch> applied, bool stored)
-    {
-        bool recovered = true;
-        for (int index = applied.Count - 1; index >= 0; --index)
-        {
-            DomainChangeBatch batch = applied[index];
-            SceneItemSnapshotChange[] reverseChanges = Reverse(batch.Changes);
-            try
-            {
-                SceneMutationStatus status = stored ? batch.Domain.ApplyStoredChanges(reverseChanges) : batch.Domain.ApplyChanges(reverseChanges);
-
-                if (!status.IsFullyApplied())
-                {
-                    DiagnosticLog.Write(_logger, LogLevel.Error, null, "could not roll back scene items in domain {DomainType}", batch.Domain.GetType().Name);
-                    recovered = false;
-                }
-            }
-            catch (Exception ex)
-            {
-                DiagnosticLog.Write(_logger, LogLevel.Error, ex, "scene item rollback failed in domain {DomainType}", batch.Domain.GetType().Name);
-                recovered = false;
-            }
-        }
-
-        return recovered;
     }
 
     private bool TryBuildUpdateChanges(
@@ -263,9 +246,14 @@ internal sealed class SceneItemMutationCoordinator
     private bool TryBuildChangeBatches(
         IReadOnlyList<SceneItemSnapshotChange> changes,
         bool stored,
+        DomainChangeBatch? commitBatch,
         out IReadOnlyList<DomainChangeBatch> batches)
     {
         batches = [];
+
+        if (stored && changes.Count == 0)
+            return true;
+
         bool captured = stored
             ? _domains.TryCaptureStoredItems(out Dictionary<Guid, SceneItemOwnership> placedItems)
             : _domains.TryCapturePlacedItems(out placedItems);
@@ -316,6 +304,12 @@ internal sealed class SceneItemMutationCoordinator
             else
             {
                 placedItems[candidate.Id] = new SceneItemOwnership(domain, change.After);
+            }
+
+            if (commitBatch is not null && ReferenceEquals(domain, commitBatch.Domain))
+            {
+                commitBatch.Changes.Add(change);
+                continue;
             }
 
             DomainChangeBatch? batch = result.Count > 0 ? result[^1] : null;
@@ -425,17 +419,6 @@ internal sealed class SceneItemMutationCoordinator
         }
 
         return true;
-    }
-
-    private static SceneItemSnapshotChange[] Reverse(IReadOnlyList<SceneItemSnapshotChange> changes)
-    {
-        var reversed = new SceneItemSnapshotChange[changes.Count];
-        for (int index = 0; index < changes.Count; ++index)
-        {
-            reversed[index] = changes[^(index + 1)].Reverse();
-        }
-
-        return reversed;
     }
 
     private sealed class DomainInputBatch(ISceneItemDomain domain)

@@ -108,7 +108,7 @@ internal static class SceneGroupUtility
                     SceneTransformMath.CreateRotationQuaternion(member.Transform.RotationDegrees), delta, member.Transform.RotationDegrees)
                 : scaled with { Position = transform.Position + (scaled.Position - group.Transform.Position) };
 
-            if (!NumericsUtility.IsFinite(moved.Position) || !NumericsUtility.IsFinite(moved.RotationDegrees) || !NumericsUtility.IsFinite(moved.Scale))
+            if (!moved.IsFinite())
                 return false;
 
             after.Add(member with { Transform = moved });
@@ -169,9 +169,7 @@ internal static class SceneGroupUtility
         && (group.Visible || !snapshot.Visible);
 
     private static bool IsValidTransform(SceneTransform transform)
-        => NumericsUtility.IsFinite(transform.Position)
-        && NumericsUtility.IsFinite(transform.RotationDegrees)
-        && NumericsUtility.IsFinite(transform.Scale)
+        => transform is not null && transform.IsFinite()
         && transform.Scale.X >= SceneTransformMath.MinimumScale
         && SceneTransformMath.IsUniformScale(transform.Scale);
 }

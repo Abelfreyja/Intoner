@@ -27,7 +27,7 @@ internal interface IObjectLayoutManager
     /// Gets all temporary source layouts.
     /// </summary>
     /// <returns>The temporary layout snapshots.</returns>
-    IReadOnlyList<ObjectTemporaryLayoutSnapshot> GetTemporaryLayouts();
+    IReadOnlyList<ObjectLoadedLayoutSnapshot> GetTemporaryLayouts();
 
     /// <summary>
     /// Gets all layouts currently loaded into the composed object scene.
@@ -62,32 +62,12 @@ internal interface IObjectLayoutManager
     bool TryGetLayout(Guid id, out ObjectLayoutSnapshot layout);
 
     /// <summary>
-    /// Creates a new empty saved layout.
+    /// Creates a saved layout and assigns its id to the supplied objects and groups.
     /// </summary>
-    /// <param name="name">The requested layout name.</param>
+    /// <param name="definition">The layout name, objects, groups, folders, and environments.</param>
     /// <param name="layout">The created layout snapshot when storage succeeds.</param>
     /// <returns>true when the layout was stored and added.</returns>
-    bool TryCreateLayout(string name, out ObjectLayoutSnapshot layout);
-
-    /// <summary>
-    /// Creates a new saved layout with initial object and folder contents.
-    /// </summary>
-    /// <param name="name">the requested layout name.</param>
-    /// <param name="objects">the initial layout objects.</param>
-    /// <param name="folders">the initial folders.</param>
-    /// <param name="layout">the created layout snapshot when storage succeeds.</param>
-    /// <returns>true when the layout was stored and added.</returns>
-    bool TryCreateLayout(
-        string name,
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<ObjectFolderSnapshot> folders,
-        out ObjectLayoutSnapshot layout);
-
-    /// <summary>
-    /// Creates a saved owner with objects, folders, and flat groups in one write.
-    /// </summary>
-    bool TryCreateLayout(string name, IReadOnlyList<ObjectSnapshot> objects, IReadOnlyList<ObjectFolderSnapshot> folders,
-        out ObjectLayoutSnapshot layout, IReadOnlyList<SceneGroupSnapshot> groups);
+    bool TryCreateLayout(ObjectLayoutDefinition definition, out ObjectLayoutSnapshot layout);
 
     /// <summary>
     /// Renames one saved layout.
@@ -155,9 +135,9 @@ internal interface IObjectLayoutManager
     PersistentMutationStatus DeleteLayout(Guid id);
 
     /// <summary>
-    /// Checks whether any saved layout objects exist.
+    /// Checks whether any saved layout contains objects, groups, or environments.
     /// </summary>
-    /// <returns>true when saved layout objects are stored.</returns>
+    /// <returns>true when any saved layout contains an object, group, or environment.</returns>
     bool HasAnyObjects();
 
     /// <summary>
@@ -198,8 +178,11 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
     private readonly List<Guid> _enabledLayoutIds = [];
     private Guid? _creationLayoutId;
     private int _layoutCounter;
+    private DateTime _lastCreatedAtUtc;
     private IReadOnlyList<ObjectLayoutSnapshot>? _layoutSnapshots;
     private long _layoutSnapshotsRevision;
+    private IReadOnlyList<ObjectLoadedLayoutSnapshot>? _temporaryLayouts;
+    private long _temporaryRevision;
 
     public ObjectLayoutManager(
         ILogger<ObjectLayoutManager> logger,
@@ -248,8 +231,21 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
         }
     }
 
-    public IReadOnlyList<ObjectTemporaryLayoutSnapshot> GetTemporaryLayouts()
-        => _temporarySourceStore.GetSources().Select(ToTemporaryLayout).ToList();
+    public IReadOnlyList<ObjectLoadedLayoutSnapshot> GetTemporaryLayouts()
+    {
+        lock (_stateLock)
+        {
+            long revision = _temporarySourceStore.Revision;
+
+            if (_temporaryLayouts is null || revision != _temporaryRevision)
+            {
+                _temporaryLayouts = _temporarySourceStore.GetSources().Select(ToTemporaryLayout).ToImmutableArray();
+                _temporaryRevision = revision;
+            }
+
+            return _temporaryLayouts;
+        }
+    }
 
     public IReadOnlyList<ObjectLoadedLayoutSnapshot> GetLoadedLayouts()
     {
@@ -267,22 +263,12 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
                     Name = layout.Name,
                     Revision = layout.Revision,
                     UpdatedAtUtc = layout.UpdatedAtUtc,
+                    Environments = layout.Environments,
                     Objects = layout.Objects,
                 });
             }
 
-            loadedLayouts.AddRange(_temporarySourceStore.GetSources()
-                .Select(source => new ObjectLoadedLayoutSnapshot
-                {
-                    Kind = ObjectLoadedLayoutKind.Temporary,
-                    LayoutId = null,
-                    SourceKey = source.SourceKey,
-                    SourceSessionId = source.SessionId,
-                    Name = source.Name,
-                    Revision = source.Revision,
-                    UpdatedAtUtc = source.UpdatedAtUtc,
-                    Objects = source.RuntimeObjects,
-                }));
+            loadedLayouts.AddRange(GetTemporaryLayouts());
             return loadedLayouts;
         }
     }
@@ -319,22 +305,18 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
         }
     }
 
-    public bool TryCreateLayout(string name, out ObjectLayoutSnapshot layout)
-        => TryCreateLayout(name, [], [], out layout);
-
-    public bool TryCreateLayout(
-        string name,
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<ObjectFolderSnapshot> folders,
-        out ObjectLayoutSnapshot layout)
-        => TryCreateLayout(name, objects, folders, out layout, []);
-
-    public bool TryCreateLayout(string name, IReadOnlyList<ObjectSnapshot> objects, IReadOnlyList<ObjectFolderSnapshot> folders,
-        out ObjectLayoutSnapshot layout, IReadOnlyList<SceneGroupSnapshot> groups)
+    public bool TryCreateLayout(ObjectLayoutDefinition definition, out ObjectLayoutSnapshot layout)
     {
+        if (!SceneEnvironment.TryNormalizeEntries(definition.Environments, out ImmutableArray<SceneEnvironment> normalized))
+        {
+            layout = null!;
+            return false;
+        }
+
         lock (_stateLock)
         {
-            layout = BuildCreatedLayout(name, objects, folders, groups);
+            layout = BuildCreatedLayout(definition, normalized);
+
             if (!TryValidateLayoutCandidate(layout))
             {
                 layout = null!;
@@ -377,10 +359,7 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
             id,
             layout => layout with
             {
-                Objects = objects
-                    .Select(snapshot => snapshot with { LayoutId = id })
-                    .OrderBy(static snapshot => snapshot.CreatedAtUtc)
-                    .ToImmutableArray(),
+                Objects = PrepareLayoutItems(objects, id),
             });
 
     public PersistentMutationStatus UpsertLayoutObjects(IReadOnlyList<ObjectSnapshot> snapshots)
@@ -456,13 +435,18 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
                     return PersistentMutationStatus.NotFound;
                 }
 
+                var environments = previous.Environments;
+
+                if (!update.Environments.IsDefault && update.Environments != environments
+                    && !SceneEnvironment.TryNormalizeEntries(update.Environments, out environments))
+                    return PersistentMutationStatus.InvalidRequest;
+
                 ObjectLayoutSnapshot candidate = previous with
                 {
-                    Objects = update.Objects.Select(snapshot => snapshot with { LayoutId = update.LayoutId })
-                        .OrderBy(static snapshot => snapshot.CreatedAtUtc).ToImmutableArray(),
-                    Folders = ObjectFolderUtility.OrderFolderEntries(update.Folders),
-                    Groups = update.Groups.Select(group => group with { LayoutId = update.LayoutId })
-                        .OrderBy(static group => group.CreatedAtUtc).ToImmutableArray(),
+                    Environments = environments,
+                    Objects = ReferenceEquals(update.Objects, previous.Objects) ? previous.Objects : PrepareLayoutItems(update.Objects, update.LayoutId),
+                    Folders = ReferenceEquals(update.Folders, previous.Folders) ? previous.Folders : ObjectFolderUtility.OrderFolderEntries(update.Folders),
+                    Groups = ReferenceEquals(update.Groups, previous.Groups) ? previous.Groups : PrepareLayoutItems(update.Groups, update.LayoutId),
                 };
                 if (!candidates.TryAdd(update.LayoutId, LayoutStateMatches(previous, candidate)
                         ? previous
@@ -649,7 +633,8 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
     {
         lock (_stateLock)
         {
-            return _layouts.Values.Any(static layout => layout.Objects.Count > 0 || layout.Groups.Count > 0);
+            return _layouts.Values.Any(static layout =>
+                layout.Objects.Count > 0 || layout.Groups.Count > 0 || !layout.Environments.IsEmpty);
         }
     }
 
@@ -657,7 +642,7 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
     {
         lock (_stateLock)
         {
-            return _enabledLayoutIds.Count > 0 || _temporarySourceStore.GetSources().Count > 0;
+            return _enabledLayoutIds.Count > 0 || GetTemporaryLayouts().Count > 0;
         }
     }
 
@@ -701,33 +686,34 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
         }
     }
 
-    private ObjectLayoutSnapshot BuildCreatedLayout(
-        string name,
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<ObjectFolderSnapshot> folders,
-        IReadOnlyList<SceneGroupSnapshot> groups)
+    private ObjectLayoutSnapshot BuildCreatedLayout(ObjectLayoutDefinition definition, ImmutableArray<SceneEnvironment> environments)
     {
-        var layoutId = Guid.NewGuid();
-        var now = DateTime.UtcNow;
-        ImmutableArray<ObjectSnapshot> layoutObjects = objects
-            .Select(snapshot => snapshot with { LayoutId = layoutId })
-            .OrderBy(static snapshot => snapshot.CreatedAtUtc)
-            .ToImmutableArray();
-        ImmutableArray<SceneGroupSnapshot> layoutGroups = groups.Select(group => group with { LayoutId = layoutId })
-            .OrderBy(static group => group.CreatedAtUtc).ToImmutableArray();
+        Guid layoutId = Guid.NewGuid();
+        DateTime now = DateTime.UtcNow;
+
+        if (now <= _lastCreatedAtUtc)
+            now = _lastCreatedAtUtc.AddTicks(1);
+
+        _lastCreatedAtUtc = now;
+        var layoutObjects = PrepareLayoutItems(definition.Objects, layoutId);
+        var layoutGroups = PrepareLayoutItems(definition.Groups, layoutId);
 
         return new ObjectLayoutSnapshot
         {
             Id = layoutId,
-            Name = SanitizeLayoutName(name),
+            Name = SanitizeLayoutName(definition.Name),
             Revision = 1,
             CreatedAtUtc = now,
             UpdatedAtUtc = now,
             Objects = layoutObjects,
             Groups = layoutGroups,
-            Folders = ObjectFolderUtility.ExpandFolderEntries(folders, layoutObjects, layoutGroups),
+            Environments = environments,
+            Folders = ObjectFolderUtility.ExpandFolderEntries(definition.Folders, layoutObjects, layoutGroups),
         };
     }
+
+    private static ImmutableArray<T> PrepareLayoutItems<T>(IReadOnlyList<T> items, Guid layoutId) where T : ObjectSceneItemSnapshot
+        => ObjectSnapshotUtility.AssignLayout(items.OrderBy(static item => item.CreatedAtUtc), layoutId);
 
     private bool TryUpdateLayout(
         Guid id,
@@ -813,8 +799,7 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
         IEnumerable<IEnumerable<Guid>> ownedObjectIds = candidates
             .Select(static layout => layout.Objects.Select(static snapshot => snapshot.Id)
                 .Concat(layout.Groups.Select(static group => group.Id)))
-            .Concat(_temporarySourceStore.GetSources()
-                .Select(static source => source.RuntimeObjects.Select(static snapshot => snapshot.Id)));
+            .Concat(GetTemporaryLayouts().Select(static layout => layout.Objects.Select(static snapshot => snapshot.Id)));
         return SceneIdentityValidation.TryValidate(
             ownedObjectIds,
             out conflictingId);
@@ -846,6 +831,7 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
            && left.Id == right.Id
            && string.Equals(left.Name, right.Name, StringComparison.Ordinal)
            && left.CreatedAtUtc == right.CreatedAtUtc
+           && SceneEnvironment.EntriesMatch(left.Environments, right.Environments)
            && left.Objects.SequenceEqual(right.Objects)
            && left.Groups.SequenceEqual(right.Groups)
            && ObjectFolderUtility.FolderEntriesMatch(left.Folders, right.Folders);
@@ -858,14 +844,16 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
            && left.UpdatedAtUtc == right.UpdatedAtUtc
            && LayoutStateMatches(left, right);
 
-    private static ObjectTemporaryLayoutSnapshot ToTemporaryLayout(ObjectTemporarySourceSnapshot source)
+    private static ObjectLoadedLayoutSnapshot ToTemporaryLayout(ObjectTemporarySourceSnapshot source)
         => new()
         {
+            Kind = ObjectLoadedLayoutKind.Temporary,
             SourceKey = source.SourceKey,
             SourceSessionId = source.SessionId,
             Name = source.Name,
             Revision = source.Revision,
             UpdatedAtUtc = source.UpdatedAtUtc,
+            Environments = source.Environments,
             Objects = source.RuntimeObjects,
         };
 }

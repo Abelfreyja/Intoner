@@ -1,4 +1,3 @@
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using Intoner.Objects.Resources;
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
@@ -10,47 +9,27 @@ internal static class EnvironmentVfxReferenceReader
     public static IReadOnlyList<string> Collect(ReadOnlySpan<byte> data, string sourcePath, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        LayoutFileReader file = new(data, sourcePath);
-        FileHeader header = file.Read<FileHeader>(0);
-
-        if (header.Magic != 0x42564E45 || header.TotalSize < 36 || header.NumSections != 1)
-        {
-            throw file.Invalid("unsupported ENVB header");
-        }
-
-        file = file.View(0, header.TotalSize);
-
-        if (file.Read<uint>(12) != 0x53564E45 || file.Read<int>(20) != 6)
-        {
-            throw file.Invalid("unsupported ENVS version");
-        }
-
-        LayoutFileReader contents = file.View(20, file.Length - 20);
-        int weatherCount = contents.Read<int>(8);
-        int weatherTable = contents.ArrayOffset<Weather>(0, contents.Read<int>(4), weatherCount);
+        EnvironmentFileReader environment = new(data, sourcePath);
+        var contents = environment.Contents;
         HashSet<string> paths = new(StringComparer.OrdinalIgnoreCase);
-        for (int weatherIndex = 0; weatherIndex < weatherCount; ++weatherIndex)
+        for (int weatherIndex = 0; weatherIndex < environment.Count; ++weatherIndex)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            int weatherOffset = weatherTable + weatherIndex * Unsafe.SizeOf<Weather>();
-            Weather weather = contents.Read<Weather>(weatherOffset);
-            int entries = contents.ArrayOffset<Entry>(weatherOffset, weather.OffsetEntries, weather.NumEntries);
-            for (int entryIndex = 0; entryIndex < weather.NumEntries; ++entryIndex)
+            var entries = environment.ReadEntries(weatherIndex, out _, out int origin);
+            for (int entryIndex = 0; entryIndex < entries.Length; ++entryIndex)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                int entryOffset = entries + entryIndex * Unsafe.SizeOf<Entry>();
-                Entry entry = contents.Read<Entry>(entryOffset);
-
+                var entry = entries[entryIndex];
                 if (entry.Type != 11)
                 {
                     continue;
                 }
 
-                int keyframes = contents.ArrayOffset<int>(entryOffset, entry.OffsetKeyframes, entry.NumKeyframes);
-                for (int keyIndex = 0; keyIndex < entry.NumKeyframes; ++keyIndex)
+                var offsets = environment.ReadKeyframes(origin, entryIndex, entry, out int keyframes);
+                foreach (int offset in offsets)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    int keyOffset = contents.RelativeOffset(keyframes, contents.Read<int>(keyframes + (long)keyIndex * sizeof(int)), Unsafe.SizeOf<VfxKeyframe>());
+                    int keyOffset = contents.RelativeOffset(keyframes, offset, Unsafe.SizeOf<VfxKeyframe>());
                     VfxKeyframe keyframe = contents.Read<VfxKeyframe>(keyOffset);
 
                     if (keyframe.NumPaths is < 0 or > 2)
@@ -58,11 +37,11 @@ internal static class EnvironmentVfxReferenceReader
                         throw contents.Invalid("invalid environment VFX slot count");
                     }
 
-                    int pathTable = contents.ArrayOffset<int>(keyOffset, keyframe.OffsetPaths, keyframe.NumPaths);
-                    for (int pathIndex = 0; pathIndex < keyframe.NumPaths; ++pathIndex)
+                    var pathOffsets = contents.ReadArray<int>(keyOffset, keyframe.OffsetPaths, keyframe.NumPaths, out int pathTable);
+                    foreach (int pathOffset in pathOffsets)
                     {
                         string path = ObjectResolvedPath.FromGamePath(contents.ReadString(contents.RelativeOffset(
-                            pathTable, contents.Read<int>(pathTable + (long)pathIndex * sizeof(int)), 1))).Path;
+                            pathTable, pathOffset, 1))).Path;
 
                         if (GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Avfx))
                         {
@@ -78,21 +57,6 @@ internal static class EnvironmentVfxReferenceReader
         }
 
         return paths.Order(StringComparer.OrdinalIgnoreCase).ToArray();
-    }
-
-    [StructLayout(LayoutKind.Explicit, Size = 16)]
-    private struct Weather
-    {
-        [FieldOffset(0)] public int OffsetEntries;
-        [FieldOffset(4)] public int NumEntries;
-    }
-
-    [StructLayout(LayoutKind.Explicit, Size = 12)]
-    private struct Entry
-    {
-        [FieldOffset(0)] public int OffsetKeyframes;
-        [FieldOffset(4)] public int NumKeyframes;
-        [FieldOffset(8)] public int Type;
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 48)]

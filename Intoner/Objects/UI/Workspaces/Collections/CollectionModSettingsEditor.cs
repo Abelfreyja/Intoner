@@ -276,38 +276,25 @@ internal sealed class CollectionModSettingsEditor
         float allWidth = ImGui.CalcTextSize($"All {settingCountText}").X + EditorLayout.Scaled(16f);
         float changedWidth = ImGui.CalcTextSize($"Changed {changedCountText}").X + EditorLayout.Scaled(16f);
         float modeWidth = allWidth + changedWidth;
-        const int segmentCount = 2;
+        var modes = new EditorSegmentedControl(2, EditorSegmentStyle.Compact);
 
         ImGui.SetCursorPos(new Vector2(
             startX,
             rowStartY + ((toolbarHeight - modeHeight) * 0.5f)));
-        if (EditorSegmentedControl.DrawCompactSegment(
-                "##objectCollectionModSettingsAll",
-                "All",
-                settingCountText,
-                !state.ChangedOnly,
-                enabled: true,
-                "Show all mod settings",
-                ThemeColors.AccentPrimary,
-                new Vector2(allWidth, modeHeight),
-                0,
-                segmentCount))
+        if (modes.Draw(0, new(allWidth, modeHeight), new("##objectCollectionModSettingsAll", ThemeColors.AccentPrimary, "All")
+            { Count = settingCountText, Selected = !state.ChangedOnly, Tooltip = "Show all mod settings" }))
         {
             state.ChangedOnly = false;
         }
 
         ImGui.SameLine(0f, 0f);
-        if (EditorSegmentedControl.DrawCompactSegment(
-                "##objectCollectionModSettingsChanged",
-                "Changed",
-                changedCountText,
-                state.ChangedOnly,
-                enabled: changedCount > 0,
-                "Show only settings changed from the mod defaults",
-                ThemeColors.AccentPrimary,
-                new Vector2(changedWidth, modeHeight),
-                1,
-                segmentCount))
+        if (modes.Draw(1, new(changedWidth, modeHeight), new("##objectCollectionModSettingsChanged", ThemeColors.AccentPrimary, "Changed")
+            {
+                Count = changedCountText,
+                Selected = state.ChangedOnly,
+                Enabled = changedCount > 0,
+                Tooltip = "Show only settings changed from the mod defaults",
+            }))
         {
             state.ChangedOnly = true;
         }
@@ -682,14 +669,14 @@ internal sealed class CollectionModSettingsEditor
             });
         using var frameBgHovered = ImRaii.PushColor(
             ImGuiCol.FrameBgHovered,
-                modEnabled
-                    ? CollectionModStyle.FieldHover
-                    : CollectionModStyle.Field with { W = CollectionModStyle.Field.W * 0.50f });
+            modEnabled
+                ? CollectionModStyle.FieldHover
+                : CollectionModStyle.Field with { W = CollectionModStyle.Field.W * 0.50f });
         using var frameBgActive = ImRaii.PushColor(
             ImGuiCol.FrameBgActive,
-                modEnabled
-                    ? CollectionModStyle.FieldHover
-                    : CollectionModStyle.Field with { W = CollectionModStyle.Field.W * 0.50f });
+            modEnabled
+                ? CollectionModStyle.FieldHover
+                : CollectionModStyle.Field with { W = CollectionModStyle.Field.W * 0.50f });
         using var frameBorder = ImRaii.PushColor(
             ImGuiCol.Border,
             CollectionModStyle.FieldBorder with

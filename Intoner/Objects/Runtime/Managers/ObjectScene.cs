@@ -1,13 +1,9 @@
 using Dalamud.Plugin.Services;
 using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
-using Intoner.Objects.Utils;
 using Intoner.Scene;
 using Intoner.Utils;
-using System.Numerics;
 using System.Runtime.InteropServices;
-using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
-using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
 
 namespace Intoner.Objects.Runtime;
 
@@ -313,20 +309,45 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
 
     private void PublishBounds(IReadOnlyList<ObjectSceneEntry> entries)
     {
-        _boundsBuffer.Clear();
         IReadOnlyList<ObjectBoundsSnapshot> previousBounds = _sceneState.GetBoundsSnapshots();
+        _boundsBuffer.Clear();
+        int count = 0;
         for (int index = 0; index < entries.Count; ++index)
         {
-            ObjectBoundsSnapshot? previous = _boundsBuffer.Count < previousBounds.Count ? previousBounds[_boundsBuffer.Count] : null;
-            if (!TryCreateBoundsSnapshot(entries[index].Runtime, previous, out ObjectBoundsSnapshot boundsSnapshot))
+            ObjectBoundsSnapshot? previous = count < previousBounds.Count ? previousBounds[count] : null;
+            IObjectRuntime runtime = entries[index].Runtime;
+            ObjectBoundsSnapshot? snapshot = runtime.GetBounds().ToSnapshot(runtime.Snapshot, runtime.PlacementSurfaceSupport, previous);
+
+            if (snapshot == null)
             {
                 continue;
             }
 
-            _boundsBuffer.Add(boundsSnapshot);
+            // reuse the published bounds until a snapshot changes
+            if (_boundsBuffer.Count != 0 || !ReferenceEquals(snapshot, previous))
+            {
+                CopyUnchangedPrefix();
+                _boundsBuffer.Add(snapshot);
+            }
+
+            ++count;
         }
 
+        if (_boundsBuffer.Count == 0 && count == previousBounds.Count)
+        {
+            return;
+        }
+
+        CopyUnchangedPrefix();
         _sceneState.SetBoundsSnapshots(_boundsBuffer);
+
+        void CopyUnchangedPrefix()
+        {
+            while (_boundsBuffer.Count < count)
+            {
+                _boundsBuffer.Add(previousBounds[_boundsBuffer.Count]);
+            }
+        }
     }
 
     private bool ShouldReloadForCurrentLocation(ObjectSceneRefreshState refreshState, out SceneLocationScope currentLocation)
@@ -505,38 +526,6 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
             string.IsNullOrEmpty(failureCode) ? ObjectRuntimeStateKind.Active : ObjectRuntimeStateKind.LoadFailed,
             failureCode);
 
-    private static bool TryCreateBoundsSnapshot(IObjectRuntime runtime, ObjectBoundsSnapshot? previous, out ObjectBoundsSnapshot boundsSnapshot)
-    {
-        var snapshot = runtime.Snapshot;
-        (bool hasWorldBounds, bool hasLocalBounds) = runtime.GetBounds(out AxisAlignedBounds worldBounds, out OrientedBounds localBounds);
-        var hasPlacementClearance = runtime.TryGetPlacementClearance(out ObjectPlacementClearance placementClearance);
-
-        if (!hasWorldBounds && !hasLocalBounds && !hasPlacementClearance && snapshot.Kind != ObjectKind.Light)
-        {
-            boundsSnapshot = default!;
-            return false;
-        }
-
-        var min = snapshot.Transform.Position;
-        var max = snapshot.Transform.Position;
-        if (hasWorldBounds)
-        {
-            min = worldBounds.Min;
-            max = worldBounds.Max;
-        }
-        else if (hasLocalBounds)
-        {
-            var axisBounds = CreateAxisAlignedBounds(localBounds);
-            min = axisBounds.Min;
-            max = axisBounds.Max;
-        }
-
-        boundsSnapshot = ObjectBoundsSnapshot.ReuseOrCreate(previous, snapshot, min, max,
-            hasLocalBounds ? new SceneOrientedBounds(localBounds.Transform, localBounds.HalfExtents) : null,
-            hasPlacementClearance ? placementClearance : null, runtime.PlacementSurfaceSupport);
-        return true;
-    }
-
     private ObjectRuntimeStateSnapshot CreateRuntimeStateSnapshot(
         ObjectSnapshot snapshot,
         bool isActive,
@@ -568,21 +557,5 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
             snapshot.Id,
             ObjectRuntimeStateKind.Inactive,
             null);
-    }
-
-    private static AxisAlignedBounds CreateAxisAlignedBounds(OrientedBounds bounds)
-    {
-        Span<Vector3> corners = stackalloc Vector3[8];
-        ObjectShapeMath.CopyOrientedBoxCorners(bounds, corners);
-
-        var min = corners[0];
-        var max = corners[0];
-        for (var index = 1; index < corners.Length; ++index)
-        {
-            min = Vector3.Min(min, corners[index]);
-            max = Vector3.Max(max, corners[index]);
-        }
-
-        return new AxisAlignedBounds(min, max);
     }
 }

@@ -11,19 +11,9 @@ internal sealed partial class SceneItemInspector
     private int _selectionRevision = -1;
     private int _lastInspectorFrame = -1;
     private bool _inputScope;
-    private MultiSelection? _multiSelection;
+    private InspectorMultiSelection? _multiSelection;
     private (SceneCreationContext[] Locations, EditorBadge[] Badges) _locationMetadata = ([], []);
     private bool _locationsAssigned;
-
-    private sealed record MultiSelection(
-        InspectorTransformTargets Transforms,
-        InspectorTransformTargets? Pivots,
-        InspectorSelection<ObjectSnapshot>? Objects,
-        InspectorSelection<ObjectSnapshot>[] Kinds,
-        EditorBadge[] Badges)
-    {
-        public bool GroupsOnly => Objects is null;
-    }
 
     internal void ResetSelection()
     {
@@ -31,7 +21,7 @@ internal sealed partial class SceneItemInspector
         _multiSelection = null;
         _locationMetadata = ([], []);
         _selectionRevision = -1;
-        _selectionRows.Reset();
+        _properties.Reset();
         _models.Reset();
         _transformEditor.Reset();
     }
@@ -60,17 +50,17 @@ internal sealed partial class SceneItemInspector
             return;
 
         _locationsAssigned = source.Count > 0 && source.All(static item => item is ObjectSceneItemSnapshot { CreatedIn.IsAssigned: true });
-        _multiSelection = _interaction.Selection.Count > 1 ? BuildMultiSelection(source, scene.PersistentRevision) : null;
+        _multiSelection = _interaction.Selection.Items.Count > 1 ? BuildMultiSelection(source, scene.PersistentRevision) : null;
     }
 
-    private MultiSelection? BuildMultiSelection(IReadOnlyList<SceneItemSnapshot> source, long revision)
+    private InspectorMultiSelection? BuildMultiSelection(IReadOnlyList<SceneItemSnapshot> source, long revision)
     {
         if (source.Any(static item => item is not ObjectSceneItemSnapshot))
             return null;
 
-        IReadOnlyList<Guid> selected = _interaction.Selection.SelectedItemIds;
+        IReadOnlyList<Guid> selected = _interaction.Selection.Items.Ids;
         var affected = new InspectorSelection<ObjectSceneItemSnapshot>(source.Cast<ObjectSceneItemSnapshot>().ToArray(), _historyCoordinator);
-        var roots = affected.Matching(item => _interaction.Selection.IsExplicitlySelected(item.Id));
+        var roots = affected.Matching(item => _interaction.Selection.Items.Contains(item.Id));
         if (roots is null || roots.Items.Count != selected.Count)
             return null;
 

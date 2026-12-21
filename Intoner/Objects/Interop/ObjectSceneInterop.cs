@@ -2,7 +2,6 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using Intoner.Objects.Utils;
 using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
-using ObjectHighlightColor = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectHighlightColor;
 using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
 using SceneObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
 
@@ -25,11 +24,13 @@ internal static unsafe class ObjectSceneInterop
     public static void UpdateMaterials(DrawObject* drawObject)
         => drawObject->UpdateMaterials();
 
-    public static bool TryApplyTransparency(DrawObject* drawObject, float transparency)
+    public static bool TryApplyTransparency(DrawObject* drawObject, ObjectType type, float transparency)
     {
-        if (!IsDrawObjectLoaded(drawObject)
-            || (drawObject->GetObjectType() == ObjectType.BgObject
-                && !BgObjectSceneInterop.IsModelLoaded((BgObject*)drawObject)))
+        bool ready = type == ObjectType.BgObject
+            ? BgObjectSceneInterop.IsModelLoaded((BgObject*)drawObject)
+            : IsDrawObjectLoaded(drawObject);
+
+        if (!ready)
         {
             return false;
         }
@@ -40,42 +41,15 @@ internal static unsafe class ObjectSceneInterop
         return true;
     }
 
-    public static void ApplyOutlineColor(DrawObject* drawObject, ObjectHighlightColor outlineColor)
-        => drawObject->OutlineColor = outlineColor;
-
-    public static void ApplyOutlineColor(SceneObject* graphics, ObjectHighlightColor outlineColor)
+    public static DrawObject* GetDrawObject(SceneObject* graphics, out ObjectType type)
     {
-        if (!TryGetDrawObject(graphics, out var drawObject))
-        {
-            return;
-        }
-
-        ApplyOutlineColor(drawObject, outlineColor);
+        type = graphics == null ? default : graphics->GetObjectType();
+        return graphics != null && IsDrawObject(type) ? (DrawObject*)graphics : null;
     }
 
-    public static bool TryGetDrawObject(SceneObject* graphics, out DrawObject* drawObject)
-    {
-        drawObject = null;
-        if (graphics == null)
-        {
-            return false;
-        }
-
-        switch (graphics->GetObjectType())
-        {
-            case ObjectType.Terrain:
-            case ObjectType.BgObject:
-            case ObjectType.CharacterBase:
-            case ObjectType.VfxObject:
-            case ObjectType.Light:
-            case ObjectType.EnvSpace:
-            case ObjectType.EnvLocation:
-                drawObject = (DrawObject*)graphics;
-                return true;
-            default:
-                return false;
-        }
-    }
+    public static bool IsDrawObject(ObjectType type)
+        => type is ObjectType.Terrain or ObjectType.BgObject or ObjectType.CharacterBase or ObjectType.VfxObject
+            or ObjectType.Light or ObjectType.EnvSpace or ObjectType.EnvLocation;
 
     public static bool TryGetDrawObjectOrientedBounds(DrawObject* drawObject, out OrientedBounds bounds)
     {

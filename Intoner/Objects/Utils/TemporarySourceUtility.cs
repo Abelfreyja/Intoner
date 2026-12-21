@@ -1,4 +1,5 @@
 using Intoner.Objects.Models;
+using System.Collections.Immutable;
 
 namespace Intoner.Objects.Utils;
 
@@ -6,6 +7,9 @@ internal static class TemporarySourceUtility
 {
     public static string NormalizeKey(string? sourceKey)
         => TextUtility.TrimOrEmpty(sourceKey);
+
+    public static bool IsValidWrite(string sourceKey, Guid sessionId, long revision)
+        => sourceKey.Length > 0 && sessionId != Guid.Empty && revision > 0;
 
     public static string ResolveName(string? existingName, string requestedName, string fallback)
     {
@@ -15,42 +19,31 @@ internal static class TemporarySourceUtility
             : TextUtility.TrimOrFallback(existingName, fallback);
     }
 
-    public static List<ObjectSnapshot> CreateRuntimeObjects(
-        string sourceKey,
-        IEnumerable<ObjectSnapshot> objects)
-        => OrderObjects(objects.Select(snapshot => RemapObject(sourceKey, snapshot)));
-
-    public static Dictionary<Guid, ObjectSnapshot> CreateObjectMap(IEnumerable<ObjectSnapshot> objects)
-        => objects.ToDictionary(static snapshot => snapshot.Id);
-
-    public static bool TryFindObject(
-        IReadOnlyList<ObjectSnapshot> objects,
-        Guid objectId,
-        out ObjectSnapshot snapshot)
+    public static (ImmutableArray<ObjectSnapshot> Objects, ImmutableArray<ObjectSnapshot> RuntimeObjects) PrepareObjects(
+        string sourceKey, IEnumerable<ObjectSnapshot> objects)
     {
-        foreach (ObjectSnapshot candidate in objects)
+        var ordered = objects.OrderBy(static snapshot => snapshot.CreatedAtUtc).ToImmutableArray();
+        if (ordered.IsEmpty)
+            return ([], []);
+
+        Dictionary<Guid, Guid>? ids = ordered.Any(static item => item.Model is FurnitureModel { AttachmentParentId: not null })
+            ? ordered.ToDictionary(static item => item.Id, item => ObjectIdentityUtility.CreateTemporaryObjectId(sourceKey, item.Id))
+            : null;
+        var runtime = ImmutableArray.CreateBuilder<ObjectSnapshot>(ordered.Length);
+        foreach (ObjectSnapshot snapshot in ordered)
         {
-            if (candidate.Id == objectId)
+            runtime.Add(snapshot with
             {
-                snapshot = candidate;
-                return true;
-            }
+                Id = ids?[snapshot.Id] ?? ObjectIdentityUtility.CreateTemporaryObjectId(sourceKey, snapshot.Id),
+                LayoutId = null,
+                Model = ids != null && snapshot.Model is FurnitureModel { AttachmentParentId: { } parent } furniture
+                    ? ObjectSnapshotUtility.RemapFurnitureAttachment(furniture, parent, ids) : snapshot.Model,
+                CollectionId = snapshot.CollectionId.Length == 0
+                    ? string.Empty
+                    : ObjectIdentityUtility.CreateTemporaryCollectionId(sourceKey, snapshot.CollectionId),
+            });
         }
 
-        snapshot = null!;
-        return false;
+        return (ordered, runtime.MoveToImmutable());
     }
-
-    public static List<ObjectSnapshot> OrderObjects(IEnumerable<ObjectSnapshot> objects)
-        => objects.OrderBy(static snapshot => snapshot.CreatedAtUtc).ToList();
-
-    private static ObjectSnapshot RemapObject(string sourceKey, ObjectSnapshot snapshot)
-        => snapshot with
-        {
-            Id = ObjectIdentityUtility.CreateTemporaryObjectId(sourceKey, snapshot.Id),
-            LayoutId = null,
-            CollectionId = snapshot.CollectionId.Length == 0
-                ? string.Empty
-                : ObjectIdentityUtility.CreateTemporaryCollectionId(sourceKey, snapshot.CollectionId),
-        };
 }

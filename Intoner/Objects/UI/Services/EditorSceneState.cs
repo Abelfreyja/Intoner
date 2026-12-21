@@ -2,9 +2,49 @@ using Intoner.Displays;
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
 using Intoner.Objects.UI.Services;
+using Intoner.Objects.Utils;
 using Intoner.Scene;
 
 namespace Intoner.Objects.UI;
+
+internal sealed class EditorSceneGroups
+{
+    public static readonly EditorSceneGroups Empty = new([], []);
+
+    private readonly Dictionary<Guid, (Guid? LayoutId, List<ObjectSnapshot> Items)> _members = [];
+    private readonly Dictionary<Guid, Guid> _owners = [];
+    private readonly HashSet<Guid> _locked = [];
+
+    public IReadOnlyList<SceneGroupSnapshot> Items { get; }
+    public IReadOnlySet<Guid> WithLockedMembers => _locked;
+
+    public EditorSceneGroups(IReadOnlyList<SceneGroupSnapshot> groups, IReadOnlyList<ObjectSnapshot> objects)
+    {
+        Items = groups;
+        if (groups.Count == 0)
+            return;
+
+        foreach (var group in groups)
+            _members.Add(group.Id, (group.LayoutId, []));
+
+        foreach (var item in objects)
+        {
+            if (item.GroupId is not { } id || !_members.TryGetValue(id, out var group) || group.LayoutId != item.LayoutId)
+                continue;
+
+            group.Items.Add(item);
+            _owners.Add(item.Id, id);
+            if (item.Locked)
+                _locked.Add(id);
+        }
+    }
+
+    public IReadOnlyList<ObjectSnapshot> Members(Guid id)
+        => _members.TryGetValue(id, out var group) ? group.Items : [];
+
+    public bool TryGetOwner(Guid id, out Guid groupId)
+        => _owners.TryGetValue(id, out groupId);
+}
 
 internal sealed class EditorSceneState
 {
@@ -19,6 +59,7 @@ internal sealed class EditorSceneState
     private EditorSceneData? _selectedScene;
     private int _selectedRevision;
     private IReadOnlyList<SceneItemSnapshot>? _selectedItems;
+    private bool _canCopySelection;
     private IReadOnlyList<SceneItemSnapshot>? _selectedActiveItems;
 
     public EditorSceneState(
@@ -47,11 +88,42 @@ internal sealed class EditorSceneState
         public IReadOnlyDictionary<Guid, SceneItemSnapshot> ActiveItemLookup { get; init; }
             = new Dictionary<Guid, SceneItemSnapshot>();
         public IReadOnlySet<Guid> ActiveObjectIds { get; init; } = new HashSet<Guid>();
-        public IReadOnlySet<Guid> SelectableItemIds { get; init; } = new HashSet<Guid>();
-        public IReadOnlySet<Guid> GroupsWithLockedMembers { get; init; } = new HashSet<Guid>();
+        public EditorSceneGroups Groups { get; init; } = EditorSceneGroups.Empty;
 
-        public SceneItemSnapshot? FindCurrentItem(Guid itemId)
-            => ActiveItemLookup.GetValueOrDefault(itemId) ?? ItemLookup.GetValueOrDefault(itemId);
+        public SceneItemSnapshot? FindCurrentItem(Guid itemId, bool activeOnly = false)
+        {
+            if (activeOnly)
+                return ActiveItemLookup.GetValueOrDefault(itemId);
+
+            return ItemLookup.TryGetValue(itemId, out var item) ? ActiveItemLookup.GetValueOrDefault(itemId) ?? item : null;
+        }
+
+        public IReadOnlyList<SceneItemSnapshot> ResolveSelectedItems(IReadOnlyList<Guid> ids, bool activeOnly = false)
+        {
+            List<SceneItemSnapshot> items = new(ids.Count);
+            foreach (Guid id in ids)
+            {
+                if (FindCurrentItem(id, activeOnly) is not { } item)
+                    continue;
+
+                var members = Groups.Members(id);
+                int start = items.Count;
+                for (int i = 0; i < members.Count; ++i)
+                {
+                    if (FindCurrentItem(members[i].Id, activeOnly) is not { } member)
+                        break;
+
+                    items.Add(member);
+                }
+
+                if (items.Count - start == members.Count)
+                    items.Add(item);
+                else
+                    items.RemoveRange(start, items.Count - start);
+            }
+
+            return items.AsReadOnly();
+        }
 
         public bool CanMoveToPlayer(IReadOnlyList<SceneItemSnapshot> items)
         {
@@ -67,7 +139,7 @@ internal sealed class EditorSceneState
 
     internal IReadOnlyList<SceneItemSnapshot> ResolveSelectedCurrentItems(EditorSceneData? scene = null, bool activeOnly = false)
     {
-        if (!_selection.HasSelection)
+        if (_selection.Items.Count == 0)
         {
             _selectedScene = null;
             _selectedItems = null;
@@ -85,13 +157,20 @@ internal sealed class EditorSceneState
             _selectedActiveItems = null;
         }
 
-        return activeOnly
-            ? _selectedActiveItems ??= _selection.ResolveSelectedItems(scene.ActiveItemLookup).AsReadOnly()
-            : _selectedItems ??= _selection.ResolveSelectedItems(scene.ItemLookup, scene.ActiveItemLookup).AsReadOnly();
+        if (activeOnly)
+            return _selectedActiveItems ??= scene.ResolveSelectedItems(_selection.Items.Ids, activeOnly: true);
+
+        if (_selectedItems is null)
+        {
+            _selectedItems = scene.ResolveSelectedItems(_selection.Items.Ids);
+            _canCopySelection = ObjectOrganizationUtility.AreAllObjects(_selectedItems)
+                && _selectedItems.Count(item => _selection.Items.Contains(item.Id)) == _selection.Items.Count;
+        }
+        return _selectedItems;
     }
 
     internal IEnumerable<ObjectSnapshot> ResolveExplicitlySelectedObjects()
-        => ResolveSelectedCurrentItems().OfType<ObjectSnapshot>().Where(item => _selection.IsExplicitlySelected(item.Id));
+        => ResolveSelectedCurrentItems().OfType<ObjectSnapshot>().Where(item => _selection.Items.Contains(item.Id));
 
     internal EditorSceneData GetEditorSceneData()
     {
@@ -128,21 +207,14 @@ internal sealed class EditorSceneState
             if (current.Persistent != revisions.Persistent || current.Active != revisions.Active)
                 continue;
 
-            HashSet<Guid>? lockedGroups = persistentChanged ? [] : null;
             var currentObjects = new ObjectSnapshot[objects.Count];
             for (int index = 0; index < objects.Count; ++index)
             {
                 ObjectSnapshot snapshot = objects[index];
-                if (lockedGroups is not null && snapshot is { Locked: true, GroupId: { } groupId })
-                    lockedGroups.Add(groupId);
-
                 currentObjects[index] = activeItemLookup.TryGetValue(snapshot.Id, out SceneItemSnapshot? active)
                     ? (ObjectSnapshot)active
                     : snapshot;
             }
-
-            if (persistentChanged)
-                _selection.UpdateGroups(items);
 
             _editorSceneData = new EditorSceneData
             {
@@ -155,32 +227,16 @@ internal sealed class EditorSceneState
                 ItemLookup = itemLookup,
                 ActiveItemLookup = activeItemLookup,
                 ActiveObjectIds = activeObjectIds,
-                SelectableItemIds = persistentChanged
-                    ? items.Where(static snapshot => !snapshot.Locked).Select(static snapshot => snapshot.Id).ToHashSet()
-                    : _editorSceneData.SelectableItemIds,
-                GroupsWithLockedMembers = lockedGroups ?? _editorSceneData.GroupsWithLockedMembers,
+                Groups = persistentChanged ? new([.. itemLookup.Values.OfType<SceneGroupSnapshot>()], objects) : _editorSceneData.Groups,
             };
+
+            if (persistentChanged)
+                _selection.Items.UpdateGroups(_editorSceneData.Groups);
+
             return _editorSceneData;
         }
     }
 
     internal bool HasSelectedClipboardObjects()
-    {
-        if (!_selection.HasSelection)
-        {
-            return false;
-        }
-
-        EditorSceneData scene = GetEditorSceneData();
-        IReadOnlyList<Guid> ids = _selection.SelectedItemIds;
-        for (int index = 0; index < ids.Count; ++index)
-        {
-            if (scene.FindCurrentItem(ids[index]) is not (ObjectSnapshot or SceneGroupSnapshot))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+        => _selection.Environments.Count > 0 || ResolveSelectedCurrentItems().Count > 0 && _canCopySelection;
 }

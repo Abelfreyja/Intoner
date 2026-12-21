@@ -1,28 +1,35 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
+using System.Collections.Immutable;
 
 namespace Intoner.Objects.Library;
 
-/// <summary> creates reusable prefab aggregates from placed scene objects </summary>
+/// <summary> scene contents captured together from one group or folder </summary>
+internal readonly record struct ObjectLibraryPrefabSource(SceneCreationContext Location, IReadOnlyList<ObjectSnapshot> Objects)
+{
+    public IReadOnlyList<SceneEnvironment> Environments { get; init; } = [];
+    public string Color { get; init; } = string.Empty;
+    public bool IsEmpty => Objects.Count == 0 && Environments.Count == 0;
+}
+
+/// <summary> creates reusable prefabs from placed objects and environment presets </summary>
 internal static class ObjectLibraryPrefabFactory
 {
-    public static bool TryCreate(
-        string name,
-        string color,
-        SceneCreationContext capturedIn,
-        IReadOnlyList<ObjectSnapshot> snapshots,
-        out ObjectLibraryPrefab prefab,
-        out ObjectLibraryEntry[] entries)
+    public static bool TryCreate(string name, ObjectLibraryPrefabSource source,
+        out ObjectLibraryPrefab prefab, out ObjectLibraryEntry[] entries)
     {
         prefab = default!;
         entries = [];
         string normalizedName = ObjectLibraryRules.NormalizeName(name);
-        if (normalizedName.Length == 0 || !capturedIn.IsAssigned || snapshots.Count == 0)
+        if (normalizedName.Length == 0 || source.Location is not { IsAssigned: true }
+            || source.Objects is null || source.Environments is null || source.IsEmpty
+            || !SceneEnvironment.TryNormalizeEntries(source.Environments.ToImmutableArray(), out var normalizedEnvironments))
         {
             return false;
         }
 
+        var snapshots = source.Objects;
         Dictionary<Guid, Guid> entryIds = new(snapshots.Count);
         for (int index = 0; index < snapshots.Count; ++index)
         {
@@ -34,16 +41,29 @@ internal static class ObjectLibraryPrefabFactory
         }
 
         DateTimeOffset createdAt = DateTimeOffset.UtcNow;
-        entries = new ObjectLibraryEntry[snapshots.Count];
+        entries = new ObjectLibraryEntry[snapshots.Count + normalizedEnvironments.Length];
         for (int index = 0; index < snapshots.Count; ++index)
         {
             ObjectSnapshot snapshot = snapshots[index];
-            if (!TryCreateEntry(snapshot, entryIds, createdAt, out entries[index]))
+            ObjectLibraryEntry member = new()
+            {
+                Id = entryIds[snapshot.Id],
+                Name = snapshot.Name,
+                CreatedAtUtc = createdAt,
+                Preset = new() { Kind = snapshot.Kind, Visible = snapshot.Visible, Scale = snapshot.Transform.Scale, Model = snapshot.Model },
+                WorldTransform = snapshot.Transform,
+                AttachmentParentEntryId = snapshot.Model is FurnitureModel { AttachmentParentId: { } parentId }
+                    && entryIds.TryGetValue(parentId, out Guid mappedId) ? mappedId : null,
+            };
+            if (!ObjectLibraryRules.TryNormalizeEntry(member, out entries[index]))
             {
                 entries = [];
                 return false;
             }
         }
+
+        for (int index = 0; index < normalizedEnvironments.Length; ++index)
+            entries[snapshots.Count + index] = ObjectLibraryEntry.FromEnvironment(normalizedEnvironments[index], createdAt);
 
         if (!ObjectLibraryPrefabPlacementResolver.CanResolve(entries))
         {
@@ -55,52 +75,10 @@ internal static class ObjectLibraryPrefabFactory
         {
             Id = Guid.NewGuid(),
             Name = normalizedName,
-            Color = ObjectFolderUtility.SanitizeFolderColorValue(color),
+            Color = ObjectFolderUtility.SanitizeFolderColorValue(source.Color),
             CreatedAtUtc = createdAt,
-            CapturedIn = capturedIn,
+            CapturedIn = source.Location,
             EntryIds = entries.Select(static entry => entry.Id).ToArray(),
-        };
-        return true;
-    }
-
-    private static bool TryCreateEntry(
-        ObjectSnapshot snapshot,
-        IReadOnlyDictionary<Guid, Guid> entryIds,
-        DateTimeOffset createdAt,
-        out ObjectLibraryEntry entry)
-    {
-        entry = default!;
-        string name = ObjectLibraryRules.NormalizeName(snapshot.Name);
-        ObjectLibraryPreset preset = new()
-        {
-            Kind = snapshot.Kind,
-            Visible = snapshot.Visible,
-            Scale = snapshot.Transform.Scale,
-            Model = snapshot.Model,
-        };
-        if (name.Length == 0
-         || !ObjectLibraryRules.TryNormalizePreset(preset, out ObjectLibraryPreset? normalizedPreset)
-         || !ObjectLibraryRules.TryNormalizeWorldTransform(
-             snapshot.Transform,
-             normalizedPreset.Scale,
-             out SceneTransform? worldTransform))
-        {
-            return false;
-        }
-
-        Guid? parentEntryId = snapshot.Model is FurnitureModel { AttachmentParentId: { } parentId }
-            && entryIds.TryGetValue(parentId, out Guid resolvedParentId)
-                ? resolvedParentId
-                : null;
-        entry = new ObjectLibraryEntry
-        {
-            Id = entryIds[snapshot.Id],
-            Name = name,
-            FolderId = null,
-            AttachmentParentEntryId = parentEntryId,
-            CreatedAtUtc = createdAt,
-            Preset = normalizedPreset,
-            WorldTransform = worldTransform,
         };
         return true;
     }

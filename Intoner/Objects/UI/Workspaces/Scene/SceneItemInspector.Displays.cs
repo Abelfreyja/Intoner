@@ -1,5 +1,4 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Intoner.Displays;
@@ -12,66 +11,9 @@ namespace Intoner.Objects.UI;
 
 internal sealed partial class SceneItemInspector
 {
-    private readonly List<EditorIconButton.Item> _displayActions = [];
-
-    private void DrawDisplayInspectorHero(DisplaySnapshot selected)
-    {
-        bool inputActive = _sceneInputService.IsActiveFor(selected.Id);
-        _displayActions.Clear();
-        _displayActions.Add(new("displayInteract", FontAwesomeIcon.MousePointer,
-            inputActive ? "Stop Interacting With Display" : "Interact With Display",
-            _sceneInputService.CanActivate(selected.Id) || inputActive, inputActive));
-        _displayActions.Add(new("displayDuplicate", FontAwesomeIcon.Copy, "Duplicate Display"));
-        _displayActions.Add(new("displayVisibility", selected.Visible ? FontAwesomeIcon.EyeSlash : FontAwesomeIcon.Eye,
-            selected.Visible ? "Hide Display" : "Show Display"));
-        _displayActions.Add(new("displayLock", selected.Locked ? FontAwesomeIcon.Unlock : FontAwesomeIcon.Lock,
-            selected.Locked ? "Unlock Display" : "Lock Display"));
-        _displayActions.Add(_sceneItems.MoveToPlayerAction(_sceneState.ResolveSelectedCurrentItems()));
-        _displayActions.Add(new("displayRemove", FontAwesomeIcon.Trash, "Remove Display",
-            IconColor: ThemeColors.DimRed, TooltipTitleColor: ThemeColors.DimRed));
-        EditorHeroCard.Draw(
-            "display-inspector-hero",
-            new EditorHeroCard.Content(
-                FontAwesomeIcon.SlidersH,
-                "Edit Display",
-                SceneItemPresentation.BuildDisplayStatus(selected),
-                ThemeColors.AccentPrimary,
-                null),
-            new EditorHeroCard.Actions(_displayActions, id => ExecuteDisplayInspectorAction(selected, id)));
-    }
-
-    private void ExecuteDisplayInspectorAction(DisplaySnapshot selected, string id)
-    {
-        switch (id)
-        {
-            case "displayInteract":
-                if (_sceneInputService.IsActiveFor(selected.Id))
-                    _sceneInputService.Deactivate();
-                else
-                    _ = _sceneInputService.TryActivate(selected.Id,
-                        EditorInputUtility.CaptureScenePointerButtons(includeAuxiliaryButtons: true));
-                break;
-            case "displayDuplicate":
-                _ = _historyCoordinator.TryDuplicateSceneItems([selected]);
-                break;
-            case "displayVisibility":
-                _ = _sceneCommands.TrySetSceneItemsVisibleWithHistory([selected], !selected.Visible);
-                break;
-            case "displayLock":
-                _ = _sceneCommands.TrySetSceneItemsLockedWithHistory([selected], !selected.Locked);
-                break;
-            case "objectMoveToPlayer":
-                _ = _historyCoordinator.TryMoveItemsToPlayer(_sceneState.ResolveSelectedCurrentItems());
-                break;
-            case "displayRemove":
-                _ = _historyCoordinator.TryRemoveSceneItems([selected]);
-                break;
-        }
-    }
-
     private void DrawDisplayInspectorDetails(DisplaySnapshot selected)
     {
-        EditorCard.DrawRemainingSpaceScrollCard("display-inspector-details", "##displayInspectorScroll", _editorOverlayLayer, _ =>
+        EditorCard.DrawScrollCard("display-inspector-details", "##displayInspectorScroll", _editorOverlayLayer, _ =>
         {
             ImGui.TextUnformatted(selected.Name);
             ImGui.TextDisabled($"Display | created {EditorTimestampFormatter.FormatFull(selected.CreatedAtUtc)}");
@@ -79,7 +21,6 @@ internal sealed partial class SceneItemInspector
             DrawDisplaySnapshotEditor(selected);
         });
     }
-
 
     private void DrawDisplaySnapshotEditor(DisplaySnapshot snapshot)
     {
@@ -142,8 +83,8 @@ internal sealed partial class SceneItemInspector
             Apply("DisplaySize", "Resize Display", settings with { Size = size });
 
         Vector4 tint = settings.Tint;
-        if (_models.Colors.Draw("displayTint_selected", "Tint", ref tint, out bool applied, alpha: true))
-            Apply("DisplayTint", "Change Display Tint", settings with { Tint = tint }, immediate: applied);
+        if (_models.Colors.Draw("displayTint_selected", "Tint", ref tint, out uint pickerEditId, alpha: true))
+            Apply(pickerEditId == 0 ? "DisplayTint" : $"DisplayTint:{pickerEditId}", "Change Display Tint", settings with { Tint = tint });
 
         Vector2 cropMin = new(settings.UvRect.X, settings.UvRect.Y);
         if (EditorPropertyTable.FloatRow("displayCropMin", "Crop Min", ref cropMin, 0f, 1f, dragSpeed: 0.005f))

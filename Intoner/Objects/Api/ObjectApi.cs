@@ -3,8 +3,10 @@ using Intoner.Objects.Interop.Ipc;
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
 using Intoner.Objects.Utils;
+using Intoner.Scene;
 using Intoner.Services;
 using Intoner.Utils;
+using System.Collections.Immutable;
 using TemporaryObjectChangeKindDto = Intoner.Objects.Api.TemporaryObjectChangeKind;
 using TemporaryObjectChangeKindModel = Intoner.Objects.Models.ObjectTemporaryChangeKind;
 
@@ -42,7 +44,8 @@ internal sealed class ApiState(IntonerBuildInfoService buildInfo)
         | ObjectApiCapabilities.RuntimeState
         | ObjectApiCapabilities.RevisionEvents
         | ObjectApiCapabilities.PersistentSceneApply
-        | ObjectApiCapabilities.SavedLayoutEvents;
+        | ObjectApiCapabilities.SavedLayoutEvents
+        | ObjectApiCapabilities.EnvironmentPresets;
 
     private readonly Guid _instanceId = Guid.NewGuid();
     private int _state = (int)ObjectApiHostState.Ready;
@@ -126,12 +129,7 @@ internal sealed class LayoutApi(
 
     private SavedObjectLayoutMutationResult ToMutationResult(PersistentMutationResult result)
     {
-        ObjectRevisionSnapshot revisions = result.SceneRevision > 0
-            ? new ObjectRevisionSnapshot(
-                result.SceneRevision,
-                result.PersistentRevision,
-                result.SavedLayoutsRevision)
-            : revisionTracker.GetSnapshot();
+        ObjectRevisionSnapshot revisions = result.Revisions ?? revisionTracker.GetSnapshot();
         return new SavedObjectLayoutMutationResult(
             ApiResultMapper.ToDto(result.Status),
             result.IsAccepted,
@@ -199,13 +197,22 @@ internal sealed class TemporarySourceApi(
                 "temporary source contains invalid collection data");
         }
 
+        if (!ObjectApiMapper.TryToSceneEnvironments(dto.Environments, out ImmutableArray<SceneEnvironment> environments))
+        {
+            return Failure(
+                TemporarySourceMutationStatus.InvalidEnvironment,
+                sourceKey,
+                "temporary source contains invalid environment data");
+        }
+
         return ToDto(temporarySourceService.TryApply(
             sourceKey,
             dto.SessionId,
             dto.Name,
             snapshots,
             collections,
-            dto.Revision));
+            dto.Revision,
+            environments));
     }
 
     public TemporarySourceMutationResult ApplyObjectChanges(string sourceKey, TemporaryObjectChangeSet dto)
@@ -307,6 +314,7 @@ internal sealed class TemporarySourceApi(
             TemporarySourceMutationStatus.InvalidSource => "source id, session id, and a positive revision are required",
             TemporarySourceMutationStatus.InvalidObject => "temporary source contains invalid object data",
             TemporarySourceMutationStatus.InvalidCollection => "temporary source contains invalid collection data",
+            TemporarySourceMutationStatus.InvalidEnvironment => "temporary source contains invalid environment data",
             TemporarySourceMutationStatus.StaleRevision => "source revision is older than the authoritative revision",
             TemporarySourceMutationStatus.ObjectNotFound => "temporary source or object was not found",
             TemporarySourceMutationStatus.SourceMismatch => "source session does not match the authoritative session",
@@ -316,7 +324,6 @@ internal sealed class TemporarySourceApi(
             TemporarySourceMutationStatus.IdentityConflict => "one or more runtime object ids belong to another scene source",
             _ => "temporary source mutation failed",
         };
-
 }
 
 internal sealed class SourceBuilderApi(ITemporarySourceBuilder sourceBuilder)
@@ -361,7 +368,10 @@ internal sealed class SceneApi(
             sceneView.GetStandaloneObjectSnapshots().Select(ObjectApiMapper.ToWorldObject).ToList(),
             layoutManager.GetLoadedLayouts().Select(ObjectApiMapper.ToLoadedLayout).ToList(),
             sceneView.GetRuntimeStateSnapshots().Select(ObjectApiMapper.ToRuntimeState).ToList(),
-            ObjectApiMapper.ToLocation(sceneView.GetCurrentLocationContext()));
+            ObjectApiMapper.ToLocation(sceneView.GetCurrentLocationContext()))
+        {
+            StandaloneEnvironments = ObjectApiMapper.ToWorldEnvironments(sceneView.GetPlacedEnvironments(null)),
+        };
 }
 
 internal sealed class PersistentSceneApi(
@@ -412,12 +422,7 @@ internal sealed class PersistentSceneApi(
             StandaloneObjects = standaloneObjects,
             Layouts = layouts,
         });
-        ObjectRevisionSnapshot revisions = result.SceneRevision > 0
-            ? new ObjectRevisionSnapshot(
-                result.SceneRevision,
-                result.PersistentRevision,
-                result.SavedLayoutsRevision)
-            : revisionTracker.GetSnapshot();
+        ObjectRevisionSnapshot revisions = result.Revisions ?? revisionTracker.GetSnapshot();
         return new PersistentObjectSceneMutationResult(
             ApiResultMapper.ToDto(result.Status),
             result.IsAccepted,
@@ -428,17 +433,18 @@ internal sealed class PersistentSceneApi(
 
     private PersistentObjectSceneSnapshot CreateSnapshot()
     {
-        ObjectFolderSceneState folderState = folderService.CaptureSceneState();
-
         return new PersistentObjectSceneSnapshot(
             sceneView.GetPersistentSceneRevision(),
             layoutManager.GetEnabledLayouts().Select(ObjectApiMapper.ToSavedLayout).ToList(),
             layoutManager.GetCreationLayoutId(),
             ObjectApiMapper.ToPersistentSet(
                 sceneView.GetStandaloneObjectSnapshots(),
-                folderState.StandaloneFolders,
+                folderService.GetExplicitFolders(null),
                 sceneView.GetPlacedGroups().Where(static group => !group.LayoutId.HasValue).ToArray()),
-            ObjectApiMapper.ToLocation(sceneView.GetCurrentLocationContext()));
+            ObjectApiMapper.ToLocation(sceneView.GetCurrentLocationContext()))
+        {
+            StandaloneEnvironments = ObjectApiMapper.ToWorldEnvironments(sceneView.GetPlacedEnvironments(null)),
+        };
     }
 
     private bool TrySanitizeObjects(
@@ -594,13 +600,10 @@ internal sealed class ObjectMutationApi(
         return ToDto(mutationService.DuplicateObjectSnapshot(id, dto!.ExpectedRevision));
     }
 
-    private ObjectMutationResult ToDto(PersistentMutationResult result)
+    private static ObjectMutationResult ToDto(PersistentMutationResult result)
     {
-        ObjectMutationReceipt? receipt = result.IsAccepted
-            ? new ObjectMutationReceipt(
-                result.EntityId,
-                result.SceneRevision,
-                result.PersistentRevision)
+        ObjectMutationReceipt? receipt = result.IsAccepted && result.Revisions is { } revisions
+            ? new ObjectMutationReceipt(result.EntityId, revisions.SceneRevision, revisions.PersistentSceneRevision)
             : null;
         return new ObjectMutationResult(
             ApiResultMapper.ToDto(result.Status),

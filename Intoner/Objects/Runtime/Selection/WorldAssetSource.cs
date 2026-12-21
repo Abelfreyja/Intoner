@@ -29,7 +29,7 @@ internal sealed record WorldAsset(ObjectData Model, Matrix4x4 Transform, SceneOr
     public bool HasBounds { get; init; } = true;
     public string? GeometryPath { get; init; }
 
-    public string Path => ObjectSnapshotUtility.GetDeclaredRootResourcePath(Model);
+    public string Path => Model.RootResourcePath;
     public ObjectKind Kind => Model.Kind;
 
     public SceneTransform CreatePlacementTransform()

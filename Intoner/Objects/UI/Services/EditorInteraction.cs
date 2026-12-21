@@ -7,11 +7,11 @@ namespace Intoner.Objects.UI.Services;
 
 internal sealed class EditorInteraction : IDisposable
 {
-    private readonly IHistoryCoordinator _history;
-    private readonly Gizmo _gizmo;
-    private readonly IShortcutService _shortcuts;
+    private readonly IHistoryCoordinator     _history;
+    private readonly Gizmo                   _gizmo;
+    private readonly IShortcutService        _shortcuts;
     private readonly IObjectWorkspaceHistory _workspaceHistory;
-    private readonly ISceneLocationService _locations;
+    private readonly ISceneLocationService   _locations;
 
     public EditorSelectionService Selection { get; }
     public EditorDialog Dialog { get; } = new();
@@ -26,22 +26,23 @@ internal sealed class EditorInteraction : IDisposable
         IObjectWorkspaceHistory workspaceHistory,
         ISceneLocationService locations)
     {
-        Selection = selection;
-        _history = history;
-        _gizmo = gizmo;
-        _shortcuts = shortcuts;
+        Selection         = selection;
+        _history          = history;
+        _gizmo            = gizmo;
+        _shortcuts        = shortcuts;
         _workspaceHistory = workspaceHistory;
-        _locations = locations;
+        _locations        = locations;
+
         _workspaceHistory.MutationStarting += CommitPendingHistory;
         _locations.TransitionStarted += CancelLocationInteractions;
-        _history.ConnectSelectionHandlers(CaptureSelection, ApplySelection);
+        Selection.Changed += OnSelectionChanged;
     }
 
     public void Dispose()
     {
         _workspaceHistory.MutationStarting -= CommitPendingHistory;
         _locations.TransitionStarted -= CancelLocationInteractions;
-        _history.DisconnectSelectionHandlers();
+        Selection.Changed -= OnSelectionChanged;
     }
 
     private void CancelLocationInteractions()
@@ -50,28 +51,8 @@ internal sealed class EditorInteraction : IDisposable
         _gizmo.CancelPreviewInteractions();
     }
 
-    public Guid[] CaptureSelection()
-        => [.. Selection.SelectedItemIds];
-
-    public void ApplySelection(IReadOnlyList<Guid>? itemIds)
+    private void OnSelectionChanged()
     {
-        if (itemIds is null)
-        {
-            return;
-        }
-
-        SelectionChanged(itemIds.Count == 0
-            ? Selection.TryClear()
-            : Selection.TryReplaceSelection(itemIds));
-    }
-
-    public void SelectionChanged(bool changed)
-    {
-        if (!changed)
-        {
-            return;
-        }
-
         _history.CommitPendingInspectorEdits();
         _gizmo.ExitGroupPivotEditing();
     }

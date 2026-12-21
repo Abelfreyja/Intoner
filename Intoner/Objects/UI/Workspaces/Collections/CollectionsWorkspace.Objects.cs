@@ -14,17 +14,13 @@ internal sealed partial class CollectionsWorkspace
 {
     private void DrawObjectCollectionEmptyWorkspace(float height)
     {
-        Vector2 padding = EditorLayout.ResolveObjectListCardPadding();
-        EditorCard.DrawPanelCard(
-            "objectCollectionsEmptyWorkspace",
-            ThemeColors.ButtonDefault with { W = 0.20f },
-            ThemeColors.AccentPrimary with { W = 0.14f },
-            EditorLayout.Scaled(6f),
-            padding,
-            height,
-            () => EditorEmptyState.Draw(
-                "Create a collection to assign Penumbra mods to placed objects.",
-                EditorLayout.Positive(height - (padding.Y * 2f))));
+        var card = new EditorCard(ThemeColors.ButtonDefault with { W = 0.20f }, ThemeColors.AccentPrimary with { W = 0.14f })
+        {
+            Rounding = EditorLayout.Scaled(6f),
+        };
+        card.Draw("objectCollectionsEmptyWorkspace", () => EditorEmptyState.Draw(
+            "Create a collection to assign Penumbra mods to placed objects.",
+            EditorLayout.Positive(height - card.Padding.Y * 2f)), height);
     }
 
     private void DrawObjectCollectionObjectsSection(
@@ -96,7 +92,6 @@ internal sealed partial class CollectionsWorkspace
             (snapshot, _) => _sceneItems.DrawPlacedObjectCard(
                 snapshot,
                 activeObjectIds.Contains(snapshot.Id),
-                _interaction.Selection.Contains(snapshot.Id),
                 selectableRowOrder,
                 rowMetrics));
     }

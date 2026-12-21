@@ -25,7 +25,8 @@ internal static class SegmentedChoiceRow
     {
         bool changed = false;
         float spacing = EditorSegmentedControl.Spacing;
-        float segmentWidth = EditorSegmentedControl.ResolveSegmentWidth(controlWidth, options.Count);
+        var segments = new EditorSegmentedControl(options.Count);
+        var size = new Vector2(segments.SegmentWidth(controlWidth), controlHeight);
 
         for (var index = 0; index < options.Count; ++index)
         {
@@ -38,18 +39,12 @@ internal static class SegmentedChoiceRow
                 ImGui.SameLine(0f, spacing);
             }
 
-            if (EditorSegmentedControl.DrawSegment(
-                    $"##segmentedChoice_{definition.Id}_{index}",
-                    null,
-                    option.Label,
-                    null,
-                    selected,
-                    optionEnabled,
-                    ResolveTooltip(option, definition.Description),
-                    accent,
-                    new Vector2(segmentWidth, controlHeight),
-                    index,
-                    options.Count))
+            if (segments.Draw(index, size, new($"##segmentedChoice_{definition.Id}_{index}", accent, option.Label)
+                {
+                    Selected = selected,
+                    Enabled = optionEnabled,
+                    Tooltip = ResolveTooltip(option, definition.Description),
+                }))
             {
                 value = option.Value;
                 changed = true;

@@ -189,7 +189,7 @@ internal sealed class DebugIpcSamples
 
     private bool TryResolveSelectedIpcSnapshot(bool persistedOnly, out ObjectSnapshot snapshot)
     {
-        var selectedObjectId = _interaction.Selection.PrimaryItemId;
+        var selectedObjectId = _interaction.Selection.Items.Primary;
         if (!selectedObjectId.HasValue)
         {
             snapshot = null!;

@@ -1,14 +1,8 @@
-using System.Runtime.InteropServices;
+using Intoner.Objects.Models;
 using Intoner.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace Intoner.Objects.Runtime;
-
-[StructLayout(LayoutKind.Auto)]
-internal readonly record struct ObjectRevisionSnapshot(
-    long SceneRevision,
-    long PersistentSceneRevision,
-    long SavedLayoutsRevision);
 
 /// <summary>
 /// Tracks scene revision counters and publishes scene change notifications.

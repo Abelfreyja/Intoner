@@ -1,6 +1,5 @@
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using Intoner.Objects.Interop;
 using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
@@ -9,6 +8,7 @@ using Intoner.Scene;
 using Intoner.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
 using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
 
@@ -33,6 +33,44 @@ internal enum ObjectRuntimeUpdateResult
     /// The snapshot was rejected and should not be recreated automatically.
     /// </summary>
     Rejected,
+}
+
+/// <summary>
+/// Describes the world bounds, oriented bounds, and placement clearance available for one object.
+/// </summary>
+[StructLayout(LayoutKind.Auto)]
+internal readonly record struct ObjectRuntimeBounds(AxisAlignedBounds? World, OrientedBounds? Oriented,
+    ObjectPlacementClearance? Clearance = null)
+{
+    public ObjectBoundsSnapshot? ToSnapshot(ObjectSnapshot item, ObjectPlacementSurfaceSupport support, ObjectBoundsSnapshot? previous)
+    {
+        if (World == null && Oriented == null && Clearance == null && item.Kind != ObjectKind.Light)
+        {
+            return null;
+        }
+
+        AxisAlignedBounds? world = World;
+        SceneOrientedBounds? local = null;
+
+        if (Oriented is { } oriented)
+        {
+            local = new SceneOrientedBounds(oriented.Transform, oriented.HalfExtents);
+            world ??= ObjectShapeMath.CreateAxisAlignedBounds(oriented.Transform, oriented.HalfExtents);
+        }
+
+        Vector3 min = world.HasValue ? world.Value.Min : item.Transform.Position;
+        Vector3 max = world.HasValue ? world.Value.Max : item.Transform.Position;
+
+        if (previous != null && previous.Id == item.Id && previous.Kind == item.Kind
+            && string.Equals(previous.Name, item.Name, StringComparison.Ordinal)
+            && previous.Min == min && previous.Max == max && previous.OrientedBounds == local
+            && previous.PlacementClearance == Clearance && previous.PlacementSurfaceSupport == support)
+        {
+            return previous;
+        }
+
+        return new ObjectBoundsSnapshot(item, min, max, local, Clearance, support);
+    }
 }
 
 /// <summary>
@@ -74,22 +112,10 @@ internal interface IObjectRuntime : ISceneSelectableRuntime, IDisposable
     void FrameworkUpdate();
 
     /// <summary>
-    /// Resolves both bounds shapes while allowing shared input observation.
+    /// Resolves the world bounds, oriented bounds, and placement clearance for one scene update.
     /// </summary>
-    /// <param name="worldBounds">the axis aligned world bounds when available</param>
-    /// <param name="orientedBounds">the oriented local bounds when available</param>
-    /// <returns>the availability of each bounds shape, independently</returns>
-    (bool World, bool Oriented) GetBounds(out AxisAlignedBounds worldBounds, out OrientedBounds orientedBounds);
-
-    /// <summary>
-    /// Tries to resolve axis aligned world bounds.
-    /// </summary>
-    bool TryGetBounds(out AxisAlignedBounds bounds);
-
-    /// <summary>
-    /// Tries to resolve oriented local bounds.
-    /// </summary>
-    bool TryGetOrientedBounds(out OrientedBounds bounds);
+    /// <returns>The available bounds and clearance, with null for any missing values.</returns>
+    ObjectRuntimeBounds GetBounds();
 
     /// <summary>
     /// Attempts to apply the given sanitized snapshot to this object runtime.
@@ -116,13 +142,6 @@ internal interface IObjectRuntime : ISceneSelectableRuntime, IDisposable
     ObjectRuntimeUpdateResult TryRefreshResources(ObjectSnapshot snapshot);
 
     /// <summary>
-    /// Tries to resolve the native clearance used by housing floor placement checks.
-    /// </summary>
-    /// <param name="clearance">the resolved clearance when available</param>
-    /// <returns>true when clearance was available</returns>
-    bool TryGetPlacementClearance(out ObjectPlacementClearance clearance);
-
-    /// <summary>
     /// gets native placement surfaces exposed by this object runtime
     /// </summary>
     ObjectPlacementSurfaceSupport PlacementSurfaceSupport { get; }
@@ -133,72 +152,35 @@ internal interface IObjectRuntime : ISceneSelectableRuntime, IDisposable
     bool ContainsCollider(nint colliderAddress);
 }
 
-internal struct DeferredVisualState
+internal struct DeferredVisualState<TModel>(
+    Action<ObjectSnapshot> applyRuntimeState,
+    Func<TModel, TModel, bool> needsVisualState,
+    Func<TModel, bool> tryApplyVisualState) where TModel : ObjectData
 {
-    private bool _needsReplay;
     private bool _runtimeStateApplied;
-
-    public readonly bool NeedsReplay => _needsReplay;
-
-    public void Reset()
-    {
-        _needsReplay = false;
-        _runtimeStateApplied = false;
-    }
+    public bool NeedsReplay { get; private set; }
 
     public void RequestReplay()
-        => _needsReplay = true;
+        => NeedsReplay = true;
 
-    public ObjectRuntimeUpdateResult Apply<TModel>(
-        ObjectSnapshot snapshot,
-        ObjectSnapshot previousSnapshot,
-        Action<ObjectSnapshot> applyRuntimeState,
-        Func<TModel, TModel?, bool> needsVisualState,
-        Func<TModel, bool> tryApplyVisualState)
-        where TModel : ObjectData
+    public void Apply(ObjectSnapshot snapshot, ObjectSnapshot previous)
     {
-        var model = (TModel)snapshot.Model;
-        var previousModel = (TModel)previousSnapshot.Model;
-
-        if (_runtimeStateApplied && !_needsReplay
-            && snapshot.Transform == previousSnapshot.Transform && snapshot.Visible == previousSnapshot.Visible
-            && snapshot.Model == previousSnapshot.Model)
-        {
-            return ObjectRuntimeUpdateResult.Applied;
-        }
+        if (_runtimeStateApplied && !NeedsReplay && snapshot.Transform == previous.Transform
+            && snapshot.Visible == previous.Visible && snapshot.Model == previous.Model)
+            return;
 
         applyRuntimeState(snapshot);
         _runtimeStateApplied = true;
+        TModel model = (TModel)snapshot.Model;
 
-        if (!_needsReplay && !needsVisualState(model, previousModel))
-        {
-            return ObjectRuntimeUpdateResult.Applied;
-        }
-
-        _needsReplay = !tryApplyVisualState(model);
-        return ObjectRuntimeUpdateResult.Applied;
+        if (NeedsReplay || needsVisualState(model, (TModel)previous.Model))
+            NeedsReplay = !tryApplyVisualState(model);
     }
 
-    public void Replay<TModel>(
-        ObjectSnapshot snapshot,
-        Action<ObjectSnapshot> applyRuntimeState,
-        Func<TModel, bool> tryApplyVisualState)
-        where TModel : ObjectData
+    public void Replay(ObjectSnapshot snapshot)
     {
-        if (!_needsReplay)
-        {
-            return;
-        }
-
-        var model = (TModel)snapshot.Model;
-        applyRuntimeState(snapshot);
-        _runtimeStateApplied = true;
-        if (!tryApplyVisualState(model))
-        {
-            return;
-        }
-
-        _needsReplay = false;
+        if (NeedsReplay)
+            Apply(snapshot, snapshot);
     }
 }
 
@@ -246,19 +228,9 @@ internal abstract class ObjectRuntime : IObjectRuntime
 
     public abstract void AppendSelectionDraws(SceneSelectionCollector collector);
 
-    public virtual void AppendGraphicsObjects(HashSet<nint> graphics)
-    { }
+    public abstract void AppendGraphicsObjects(HashSet<nint> graphics);
 
-    public virtual (bool World, bool Oriented) GetBounds(out AxisAlignedBounds worldBounds, out OrientedBounds orientedBounds)
-        => (TryGetBounds(out worldBounds), TryGetOrientedBounds(out orientedBounds));
-
-    public abstract bool TryGetBounds(out AxisAlignedBounds bounds);
-    public abstract bool TryGetOrientedBounds(out OrientedBounds bounds);
-    public virtual bool TryGetPlacementClearance(out ObjectPlacementClearance clearance)
-    {
-        clearance = default;
-        return false;
-    }
+    public abstract ObjectRuntimeBounds GetBounds();
 
     public void Dispose()
     {
@@ -341,40 +313,6 @@ internal abstract class ObjectRuntime : IObjectRuntime
         Snapshot = snapshot;
         return ObjectRuntimeUpdateResult.Applied;
     }
-
-    protected static unsafe bool TryGetDrawObjectOrientedBounds(DrawObject* drawObject, out OrientedBounds bounds)
-    {
-        bounds = default;
-        return drawObject != null && ObjectSceneInterop.TryGetDrawObjectOrientedBounds(drawObject, out bounds);
-    }
-
-    protected static unsafe bool TryGetDrawObjectBounds(DrawObject* drawObject, out AxisAlignedBounds bounds)
-    {
-        bounds = default;
-        return drawObject != null && ObjectSceneInterop.TryGetDrawObjectBounds(drawObject, out bounds);
-    }
-}
-
-internal abstract unsafe class LayoutObjectRuntime : ObjectRuntime
-{
-    protected abstract ILayoutInstance* LayoutInstance { get; }
-
-    public override void AppendGraphicsObjects(HashSet<nint> graphics)
-        => ObjectLayoutInterop.AppendGraphicsObjects(LayoutInstance, graphics);
-
-    public override nint Address
-        => (nint)LayoutInstance;
-
-    protected LayoutObjectRuntime(IFramework framework, ILogger logger, ObjectSnapshot snapshot)
-        : base(framework, logger, snapshot)
-    {
-    }
-
-    public override bool TryGetBounds(out AxisAlignedBounds bounds)
-    {
-        bounds = default;
-        return LayoutInstance != null && ObjectLayoutInterop.TryGetBounds(LayoutInstance, out bounds);
-    }
 }
 
 internal abstract unsafe class DrawObjectRuntime : ObjectRuntime
@@ -387,11 +325,15 @@ internal abstract unsafe class DrawObjectRuntime : ObjectRuntime
 
     protected abstract DrawObject* DrawObjectPointer { get; }
 
+    public override nint Address => (nint)DrawObjectPointer;
+
     public override void AppendGraphicsObjects(HashSet<nint> graphics)
     {
-        if (DrawObjectPointer != null)
+        nint address = Address;
+
+        if (address != 0)
         {
-            graphics.Add((nint)DrawObjectPointer);
+            graphics.Add(address);
         }
     }
 
@@ -400,45 +342,24 @@ internal abstract unsafe class DrawObjectRuntime : ObjectRuntime
     {
     }
 
-    public override bool TryGetBounds(out AxisAlignedBounds bounds)
+    public override ObjectRuntimeBounds GetBounds()
+        => ReadBounds(default);
+
+    protected ObjectRuntimeBounds ReadBounds(in ObjectRuntimeBounds cached)
     {
-        bounds = default;
-        return CanResolveDrawObjectBounds(DrawObjectPointer) && TryGetDrawObjectBounds(DrawObjectPointer, out bounds);
-    }
-
-    public override bool TryGetOrientedBounds(out OrientedBounds bounds)
-    {
-        bounds = default;
-        return CanResolveDrawObjectBounds(DrawObjectPointer) && TryGetDrawObjectOrientedBounds(DrawObjectPointer, out bounds);
-    }
-
-    protected virtual bool CanResolveDrawObjectBounds(DrawObject* drawObject)
-        => drawObject != null;
-}
-
-internal abstract unsafe class LayoutDrawObjectRuntime : LayoutObjectRuntime
-{
-    protected abstract DrawObject* DrawObjectPointer { get; }
-
-    public override void AppendGraphicsObjects(HashSet<nint> graphics)
-    {
-        if (DrawObjectPointer != null)
+        DrawObject* draw = DrawObjectPointer;
+        AxisAlignedBounds? world = cached.World;
+        OrientedBounds? oriented = cached.Oriented;
+        if (!world.HasValue && ObjectSceneInterop.TryGetDrawObjectBounds(draw, out var axisBounds))
         {
-            graphics.Add((nint)DrawObjectPointer);
+            world = axisBounds;
         }
-    }
 
-    protected LayoutDrawObjectRuntime(IFramework framework, ILogger logger, ObjectSnapshot snapshot)
-        : base(framework, logger, snapshot)
-    {
-    }
+        if (!oriented.HasValue && ObjectSceneInterop.TryGetDrawObjectOrientedBounds(draw, out var localBounds))
+        {
+            oriented = localBounds;
+        }
 
-    public override bool TryGetOrientedBounds(out OrientedBounds bounds)
-    {
-        bounds = default;
-        return CanResolveDrawObjectBounds(DrawObjectPointer) && TryGetDrawObjectOrientedBounds(DrawObjectPointer, out bounds);
+        return new ObjectRuntimeBounds(world, oriented);
     }
-
-    protected virtual bool CanResolveDrawObjectBounds(DrawObject* drawObject)
-        => drawObject != null;
 }

@@ -223,6 +223,9 @@ internal static class SearchTermUtility
         });
     }
 
+    public static bool MatchesFields(IReadOnlyList<string> tokens, params ReadOnlySpan<string?> fields)
+        => tokens.Count == 0 || MatchesSearchText(string.Join('\n', fields), tokens);
+
     public static bool MatchesSearchText(string searchText, IReadOnlyList<string> searchTokens)
         => MatchesNormalizedSearchText(NormalizeSearchText(searchText), searchTokens);
 

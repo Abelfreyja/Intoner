@@ -227,6 +227,9 @@ internal static class IntonerServiceCollectionExtensions
         services.AddScoped<ITemporarySourceService, TemporarySourceService>();
         services.AddScoped<IObjectManager, ObjectManager>();
         services.AddScoped<ObjectSceneHost>();
+        services.AddScoped<ISceneEnvironmentService, SceneEnvironmentService>();
+        services.AddScoped<ISceneEnvironmentRuntime, SceneEnvironmentRuntime>();
+        services.AddSingleton<IEnvironmentPresentationService, EnvironmentPresentationService>();
         return services;
     }
 
@@ -392,9 +395,14 @@ internal static class IntonerServiceCollectionExtensions
         services.AddScoped<ObjectEditorCatalog>();
         services.AddScoped<EditorAssetSoundQuery>();
         services.AddScoped<ObjectBrowserRowRenderer>();
+        services.AddScoped<ObjectDestinationMenu>();
         services.AddScoped<SceneItemControls>();
+        services.AddScoped<EnvironmentPropertyEditor>();
+        services.AddScoped<SceneEnvironmentControls>();
         services.AddTransient<FurnitureModelEditor>();
         services.AddScoped<InspectorModelEditor>();
+        services.AddScoped<InspectorHeader>();
+        services.AddScoped<InspectorProperties>();
         services.AddScoped<SceneItemInspector>();
         services.AddScoped<CreateWorkspace>();
         services.AddScoped<CreatePlacementControls>();
@@ -411,6 +419,7 @@ internal static class IntonerServiceCollectionExtensions
         services.AddScoped<CollectionsWorkspace>();
         services.AddScoped<CollectionModSettingsEditor>();
         services.AddScoped<EditorColumnPanel>();
+        services.AddScoped<PlacedSceneList>();
         services.AddScoped<SceneWorkspace>();
         services.AddScoped<EditorToolbar>();
         services.AddScoped<DebugWorkspace>();

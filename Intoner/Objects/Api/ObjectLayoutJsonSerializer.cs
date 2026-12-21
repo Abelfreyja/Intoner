@@ -59,7 +59,7 @@ internal static class ObjectLayoutJsonSerializer
                 return false;
             }
 
-            if (formatVersion is not (1 or 2) && formatVersion != ObjectLayoutFileDocument.CurrentFormatVersion)
+            if (formatVersion is not (1 or 2 or 3) && formatVersion != ObjectLayoutFileDocument.CurrentFormatVersion)
             {
                 errorMessage = $"Unsupported layout file version: {formatVersion}.";
                 return false;
@@ -101,9 +101,15 @@ internal static class ObjectLayoutJsonSerializer
                 return false;
             }
 
-            if (!TryToSnapshots(document.Objects, document.Id, out List<ObjectSnapshot> snapshots, out errorMessage)
+            if (!TryMapObjectEntries(document.Objects, _ => document.Id, out List<ObjectSnapshot> snapshots, out errorMessage)
                 || !SceneGroupUtility.TryValidateOwner(document.Id, snapshots, groups, out errorMessage))
             {
+                return false;
+            }
+
+            if (!TryReadEnvironments(formatVersion, document.Environments, out ImmutableArray<SceneEnvironment> environments))
+            {
+                errorMessage = "The layout contains invalid or duplicate Environment records.";
                 return false;
             }
 
@@ -116,6 +122,7 @@ internal static class ObjectLayoutJsonSerializer
                 UpdatedAtUtc = document.UpdatedAtUtc,
                 Objects = snapshots.OrderBy(static snapshot => snapshot.CreatedAtUtc).ToImmutableArray(),
                 Groups = groups.OrderBy(static group => group.CreatedAtUtc).ToImmutableArray(),
+                Environments = environments,
                 Folders = ObjectFolderUtility.ExpandFolderEntries(document.Folders, snapshots, groups),
             };
             errorMessage = string.Empty;
@@ -174,7 +181,7 @@ internal static class ObjectLayoutJsonSerializer
                     return false;
                 }
             }
-            else if (formatVersion != ObjectLayoutAutosaveDocument.CurrentFormatVersion)
+            else if (formatVersion != 3 && formatVersion != ObjectLayoutAutosaveDocument.CurrentFormatVersion)
             {
                 errorMessage = $"Unsupported autosave file version: {formatVersion}.";
                 return false;
@@ -199,7 +206,7 @@ internal static class ObjectLayoutJsonSerializer
                 return false;
             }
 
-            if (!TryToAutosaveSnapshots(document.Objects, out List<ObjectSnapshot> snapshots, out errorMessage))
+            if (!TryMapObjectEntries(document.Objects, static entry => entry.LayoutId, out List<ObjectSnapshot> snapshots, out errorMessage))
             {
                 return false;
             }
@@ -213,48 +220,80 @@ internal static class ObjectLayoutJsonSerializer
                 return false;
             }
 
-            ILookup<Guid?, ObjectSnapshot> objectsByOwner = snapshots.ToLookup(static snapshot => snapshot.LayoutId);
-            errorMessage = "The autosave contains invalid group metadata.";
-            if (!ObjectApiMapper.TryToGroups(document.StandaloneGroups, null, out List<SceneGroupSnapshot> standaloneGroups)
-                || !SceneGroupUtility.TryValidateOwner(null, objectsByOwner[null].ToArray(), standaloneGroups, out errorMessage))
+            if (!TryReadEnvironments(formatVersion, document.StandaloneEnvironments, out var standaloneEnvironments))
+            {
+                errorMessage = "The autosave contains invalid Unassigned Environment presets.";
                 return false;
-            Dictionary<Guid, IReadOnlyList<SceneGroupSnapshot>> groupsByOwner = [];
+            }
+
+            ILookup<Guid?, ObjectSnapshot> objectsByOwner = snapshots.ToLookup(static snapshot => snapshot.LayoutId);
+            ImmutableArray<ObjectSnapshot> standaloneObjects = ObjectsFor(null);
+            errorMessage = "The autosave contains invalid group metadata.";
+
+            if (!ObjectApiMapper.TryToGroups(document.StandaloneGroups, null, out List<SceneGroupSnapshot> standaloneGroups)
+                || !SceneGroupUtility.TryValidateOwner(null, standaloneObjects, standaloneGroups, out errorMessage))
+                return false;
+
+            var layouts = ImmutableArray.CreateBuilder<ObjectLayoutSnapshot>(document.Layouts.Count);
             foreach (ObjectLayoutAutosaveOwner owner in document.Layouts)
             {
-                errorMessage = "The autosave contains invalid group metadata.";
-                if (!ObjectApiMapper.TryToGroups(owner.Groups, owner.Id, out List<SceneGroupSnapshot> groups)
-                    || !SceneGroupUtility.TryValidateOwner(owner.Id, objectsByOwner[owner.Id].ToArray(), groups, out errorMessage))
+                if (formatVersion >= 4 && owner.CreatedAtUtc == default)
+                {
+                    errorMessage = "The autosave contains a layout without a valid creation timestamp.";
                     return false;
-                groupsByOwner.Add(owner.Id, groups);
+                }
+
+                ImmutableArray<ObjectSnapshot> objects = ObjectsFor(owner.Id);
+                errorMessage = "The autosave contains invalid group metadata.";
+
+                if (!ObjectApiMapper.TryToGroups(owner.Groups, owner.Id, out List<SceneGroupSnapshot> groups)
+                    || !SceneGroupUtility.TryValidateOwner(owner.Id, objects, groups, out errorMessage))
+                    return false;
+
+                if (!TryReadEnvironments(formatVersion, owner.Environments, out ImmutableArray<SceneEnvironment> environments))
+                {
+                    errorMessage = "The autosave contains invalid or duplicate layout Environment records.";
+                    return false;
+                }
+
+                layouts.Add(new ObjectLayoutSnapshot
+                {
+                    Id = owner.Id,
+                    Name = owner.Name,
+                    Folders = ObjectFolderUtility.ExpandFolderEntries(owner.Folders, objects, groups),
+                    Groups = groups,
+                    Environments = environments,
+                    Objects = objects,
+                    CreatedAtUtc = formatVersion >= 4 ? owner.CreatedAtUtc : document.SavedAtUtc,
+                    UpdatedAtUtc = document.SavedAtUtc,
+                });
             }
+
             IEnumerable<Guid> groupIds = document.StandaloneGroups.Select(static group => group.Id)
                 .Concat(document.Layouts.SelectMany(static owner => owner.Groups).Select(static group => group.Id));
+
             if (!SceneIdentityValidation.TryValidate([snapshots.Select(static snapshot => snapshot.Id), groupIds], out _))
             {
                 errorMessage = "The autosave contains duplicate scene item identities.";
                 return false;
             }
-            workspace = NormalizeAutosaveFolders(new ObjectPersistentWorkspaceSnapshot
+
+            workspace = new ObjectPersistentWorkspaceSnapshot
             {
-                StandaloneObjects = objectsByOwner[null].OrderBy(static snapshot => snapshot.CreatedAtUtc).ToImmutableArray(),
-                StandaloneFolders = document.StandaloneFolders,
+                StandaloneObjects = standaloneObjects,
+                StandaloneFolders = ObjectFolderUtility.ExpandFolderEntries(document.StandaloneFolders, standaloneObjects, standaloneGroups),
                 StandaloneGroups = standaloneGroups,
+                StandaloneEnvironments = standaloneEnvironments,
                 CreationLayoutId = document.CreationLayoutId,
-                Layouts = document.Layouts.Select(layout => new ObjectLayoutSnapshot
-                {
-                    Id = layout.Id,
-                    Name = layout.Name,
-                    Folders = layout.Folders,
-                    Groups = groupsByOwner[layout.Id],
-                    Objects = objectsByOwner[layout.Id].OrderBy(static snapshot => snapshot.CreatedAtUtc).ToImmutableArray(),
-                    CreatedAtUtc = document.SavedAtUtc,
-                    UpdatedAtUtc = document.SavedAtUtc,
-                }).ToImmutableArray(),
+                Layouts = layouts.MoveToImmutable(),
                 Revision = document.PersistentRevision,
                 CapturedAtUtc = document.SavedAtUtc,
-            });
+            };
             errorMessage = string.Empty;
             return true;
+
+            ImmutableArray<ObjectSnapshot> ObjectsFor(Guid? owner)
+                => objectsByOwner[owner].OrderBy(static snapshot => snapshot.CreatedAtUtc).ToImmutableArray();
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException)
         {
@@ -262,6 +301,12 @@ internal static class ObjectLayoutJsonSerializer
             errorMessage = ex.Message;
             return false;
         }
+    }
+
+    private static bool TryReadEnvironments(int version, ImmutableArray<SceneEnvironment> entries, out ImmutableArray<SceneEnvironment> environments)
+    {
+        environments = [];
+        return entries.IsDefault || version >= 4 && SceneEnvironment.TryNormalizeEntries(entries, out environments);
     }
 
     private static bool TryParseJson(string json, string sourceLabel, out JsonDocument document, out string errorMessage)
@@ -282,8 +327,6 @@ internal static class ObjectLayoutJsonSerializer
 
     public static ObjectLayoutAutosaveDocument BuildAutosaveDocument(ObjectPersistentWorkspaceSnapshot workspace)
     {
-        workspace = NormalizeAutosaveFolders(workspace);
-
         return new ObjectLayoutAutosaveDocument
         {
             DocumentKind = ObjectLayoutAutosaveDocument.DocumentKindValue,
@@ -295,25 +338,16 @@ internal static class ObjectLayoutJsonSerializer
             {
                 Id = layout.Id,
                 Name = layout.Name,
-                Folders = [.. layout.Folders],
+                CreatedAtUtc = layout.CreatedAtUtc,
+                Folders = [.. ObjectFolderUtility.ExpandFolderEntries(layout.Folders, layout.Objects, layout.Groups)],
                 Groups = layout.Groups.Select(ObjectApiMapper.ToPersistentGroup).ToList(),
+                Environments = layout.Environments.IsEmpty ? default : layout.Environments,
             }).ToList(),
             Objects = workspace.EnumerateObjects()
                 .Select(BuildAutosaveObject).ToList(),
-            StandaloneFolders = [.. workspace.StandaloneFolders],
+            StandaloneFolders = [.. ObjectFolderUtility.ExpandFolderEntries(workspace.StandaloneFolders, workspace.StandaloneObjects, workspace.StandaloneGroups)],
+            StandaloneEnvironments = workspace.StandaloneEnvironments.IsEmpty ? default : workspace.StandaloneEnvironments,
             StandaloneGroups = workspace.StandaloneGroups.Select(ObjectApiMapper.ToPersistentGroup).ToList(),
-        };
-    }
-
-    private static ObjectPersistentWorkspaceSnapshot NormalizeAutosaveFolders(ObjectPersistentWorkspaceSnapshot workspace)
-    {
-        return workspace with
-        {
-            StandaloneFolders = ObjectFolderUtility.ExpandFolderEntries(workspace.StandaloneFolders, workspace.StandaloneObjects, workspace.StandaloneGroups),
-            Layouts = workspace.Layouts.Select(static layout => layout with
-            {
-                Folders = ObjectFolderUtility.ExpandFolderEntries(layout.Folders, layout.Objects, layout.Groups),
-            }).ToImmutableArray(),
         };
     }
 
@@ -405,6 +439,7 @@ internal static class ObjectLayoutJsonSerializer
             Objects = layout.Objects.Select(BuildLayoutFileObject).ToList(),
             Folders = [.. folders],
             Groups = layout.Groups.Select(ObjectApiMapper.ToPersistentGroup).ToList(),
+            Environments = layout.Environments.IsEmpty ? default : layout.Environments,
         };
     }
 
@@ -483,17 +518,6 @@ internal static class ObjectLayoutJsonSerializer
         };
         return true;
     }
-
-    private static bool TryToSnapshots(
-        IReadOnlyList<ObjectLayoutFileObject>? objects,
-        Guid layoutId,
-        out List<ObjectSnapshot> snapshots, out string errorMessage)
-        => TryMapObjectEntries(objects, _ => layoutId, out snapshots, out errorMessage);
-
-    private static bool TryToAutosaveSnapshots(
-        IReadOnlyList<ObjectLayoutAutosaveObject>? objects,
-        out List<ObjectSnapshot> snapshots, out string errorMessage)
-        => TryMapObjectEntries(objects, static entry => entry.LayoutId, out snapshots, out errorMessage);
 
     private static bool TryUpgradeLayout(JsonElement root, int formatVersion, out JsonElement upgradedRoot, out string errorMessage)
     {

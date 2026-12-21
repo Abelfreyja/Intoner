@@ -122,43 +122,36 @@ internal sealed class ObjectBrowserPanel
         var accent = ThemeColors.AccentPrimary;
         var currentFilter = filter;
         bool changed = false;
-        var cardPadding = EditorLayout.ResolveObjectListCardPadding();
-        EditorCard.DrawPanelCard(
-            $"{header.Id}_header",
-            ThemeColors.ButtonDefault with { W = 0.30f },
-            accent with { W = 0.28f },
-            EditorLayout.Scaled(8f),
-            cardPadding,
-            () =>
+        EditorCard.Hero(accent, 0.28f).Draw($"{header.Id}_header", () =>
+        {
+            Vector2 headerRowStart = ImGui.GetCursorPos();
+            float headerRowWidth = ImGui.GetContentRegionAvail().X;
+            float headerRowMaxX = headerRowStart.X + headerRowWidth;
+            DrawCreateBrowserSourceHeading(
+                header.Title,
+                counts.Filtered == counts.Total
+                    ? $"{counts.Total} entries"
+                    : $"{counts.Filtered} shown of {counts.Total}",
+                counts.Catalog ?? counts.Total);
+
+            float headerRowEndY = ImGui.GetCursorPosY();
+
+            if (actions is { } buttons)
             {
-                Vector2 headerRowStart = ImGui.GetCursorPos();
-                float headerRowWidth = ImGui.GetContentRegionAvail().X;
-                float headerRowMaxX = headerRowStart.X + headerRowWidth;
-                DrawCreateBrowserSourceHeading(
-                    header.Title,
-                    counts.Filtered == counts.Total
-                        ? $"{counts.Total} entries"
-                        : $"{counts.Filtered} shown of {counts.Total}",
-                    counts.Catalog ?? counts.Total);
+                float actionY = headerRowStart.Y + MathF.Max(0f, ((headerRowEndY - headerRowStart.Y) - buttons.Size.Y) * 0.5f);
+                var previousCursorY = ImGui.GetCursorPosY();
+                var rightAlignedX = MathF.Max(ImGui.GetCursorPosX(), headerRowMaxX - buttons.Size.X);
+                ImGui.SetCursorPos(new Vector2(rightAlignedX, actionY));
+                buttons.Draw();
+                ImGui.SetCursorPos(new Vector2(headerRowStart.X, MathF.Max(headerRowEndY, previousCursorY)));
+            }
 
-                float headerRowEndY = ImGui.GetCursorPosY();
-
-                if (actions is { } buttons)
-                {
-                    float actionY = headerRowStart.Y + MathF.Max(0f, ((headerRowEndY - headerRowStart.Y) - buttons.Size.Y) * 0.5f);
-                    var previousCursorY = ImGui.GetCursorPosY();
-                    var rightAlignedX = MathF.Max(ImGui.GetCursorPosX(), headerRowMaxX - buttons.Size.X);
-                    ImGui.SetCursorPos(new Vector2(rightAlignedX, actionY));
-                    buttons.Draw();
-                    ImGui.SetCursorPos(new Vector2(headerRowStart.X, MathF.Max(headerRowEndY, previousCursorY)));
-                }
-
-                changed = EditorSearchField.Draw(
-                    $"{header.Id}Filter",
-                    ref currentFilter,
-                    new EditorSearchFieldOptions(header.SearchHint, ThemeColors.AccentPrimary));
-                changed |= drawFilters?.Invoke() == true;
-            });
+            changed = EditorSearchField.Draw(
+                $"{header.Id}Filter",
+                ref currentFilter,
+                new EditorSearchFieldOptions(header.SearchHint, ThemeColors.AccentPrimary));
+            changed |= drawFilters?.Invoke() == true;
+        });
         filter = currentFilter;
         return changed;
     }
@@ -236,7 +229,7 @@ internal sealed class ObjectBrowserPanel
         }
 
         ObjectLibrarySnapshot library = _objectLibrary.Current;
-        string libraryDetail = $"{ObjectEditorCatalog.BuildSavedObjectCountLabel(library.Entries.Count)} in "
+        string libraryDetail = $"{ObjectEditorCatalog.FormatLibraryMembers(library.Counts, saved: true)} in "
             + ObjectEditorCatalog.BuildLibraryGroupCountLabel(library.Folders.Count, library.Prefabs.Count);
         if (EditorChoiceMenu.DrawOption(
                 "objectLibrarySource",

@@ -10,6 +10,8 @@ internal static class ObjectLibraryDocuments
 {
     private const int FileVersion = 1;
     private const int PrefabFileVersion = 2;
+    private const int EnvironmentFileVersion = 2;
+    private const int EnvironmentPrefabVersion = 3;
 
     private static readonly JsonSerializerOptions JsonOptions = CreateJsonOptions();
     private static readonly JsonSerializerOptions LegacyJsonOptions = LegacySceneLocationConverter.CreateJsonOptions(JsonOptions);
@@ -24,7 +26,7 @@ internal static class ObjectLibraryDocuments
     public static ObjectLibraryStateDocument? DeserializeState(string json)
     {
         ObjectLibraryStateDocument? document = JsonSerializer.Deserialize<ObjectLibraryStateDocument>(json, JsonOptions);
-        return document is { Version: FileVersion } ? document : null;
+        return document is not null && document.Version == StateVersion(document.Entries) ? document : null;
     }
 
     public static ObjectLibraryPrefabDocument? DeserializePrefab(string json)
@@ -34,14 +36,17 @@ internal static class ObjectLibraryDocuments
         if (root.RootElement.ValueKind != JsonValueKind.Object
             || !root.RootElement.TryGetPropertyIgnoreCase("version", out JsonElement property)
             || property.ValueKind != JsonValueKind.Number || !property.TryGetInt32(out int version)
-            || version is not (1 or PrefabFileVersion))
+            || version is not (1 or PrefabFileVersion or EnvironmentPrefabVersion))
         {
             return null;
         }
 
         JsonSerializerOptions options = version == 1 ? LegacyJsonOptions : JsonOptions;
         ObjectLibraryPrefabDocument? document = root.RootElement.Deserialize<ObjectLibraryPrefabDocument>(options);
-        return document is null ? null : document with { Version = PrefabFileVersion };
+        if (document is null || (version == EnvironmentPrefabVersion) != HasEnvironments(document.Entries))
+            return null;
+
+        return version == 1 ? document with { Version = PrefabFileVersion } : document;
     }
 
     public static string Serialize(ObjectLibraryStateDocument document)
@@ -50,16 +55,23 @@ internal static class ObjectLibraryDocuments
     public static string Serialize(ObjectLibraryPrefabDocument document)
         => JsonSerializer.Serialize(document, JsonOptions);
 
+    private static bool HasEnvironments(IReadOnlyList<ObjectLibraryEntry> entries)
+        => entries.Any(static entry => entry?.Environment is not null);
+
+    private static int StateVersion(IReadOnlyList<ObjectLibraryEntry> entries)
+        => HasEnvironments(entries) ? EnvironmentFileVersion : FileVersion;
+
     private static ObjectLibraryStateDocument CreateState(
         IEnumerable<ObjectLibraryEntry> entries,
         IReadOnlyList<ObjectLibraryFolder> folders,
         IEnumerable<ObjectLibraryPrefab> prefabs)
     {
         HashSet<Guid> prefabEntryIds = prefabs.SelectMany(static prefab => prefab.EntryIds).ToHashSet();
+        var standalone = entries.Where(entry => !prefabEntryIds.Contains(entry.Id)).ToArray();
         return new ObjectLibraryStateDocument
         {
-            Version = FileVersion,
-            Entries = entries.Where(entry => !prefabEntryIds.Contains(entry.Id)).ToArray(),
+            Version = StateVersion(standalone),
+            Entries = standalone,
             Folders = folders.ToArray(),
         };
     }
@@ -67,40 +79,43 @@ internal static class ObjectLibraryDocuments
     public static ObjectLibraryPrefabDocument CreatePrefab(
         ObjectLibraryPrefab prefab,
         IReadOnlyDictionary<Guid, ObjectLibraryEntry> entries)
-        => new()
+    {
+        var members = prefab.EntryIds.Select(id => entries[id]).ToArray();
+        return new()
         {
-            Version = PrefabFileVersion,
+            Version = HasEnvironments(members) ? EnvironmentPrefabVersion : PrefabFileVersion,
             Id = prefab.Id,
             Name = prefab.Name,
             ParentFolderId = prefab.ParentFolderId,
             Color = prefab.Color,
             CreatedAtUtc = prefab.CreatedAtUtc,
             CapturedIn = prefab.CapturedIn,
-            Entries = prefab.EntryIds.Select(id => entries[id]).ToArray(),
+            Entries = members,
         };
+    }
 
     public static ObjectLibraryContent CreateContent(
-        ObjectLibraryStateDocument state,
+        ObjectLibraryStateDocument validState,
         IEnumerable<ObjectLibraryPrefabFile> prefabFiles,
         out IReadOnlyList<ObjectLibraryPrefabConflict> conflicts)
     {
-        ObjectLibraryContent stateContent = ObjectLibraryRules.Normalize(state.Entries, state.Folders, []);
-        List<ObjectLibraryEntry> entries = [.. stateContent.Entries];
+        List<ObjectLibraryEntry> entries = [.. validState.Entries];
         List<ObjectLibraryPrefab> prefabs = [];
         List<ObjectLibraryPrefabConflict> rejected = [];
         HashSet<Guid> entryIds = entries.Select(static entry => entry.Id).ToHashSet();
-        HashSet<Guid> groupIds = stateContent.Folders.Select(static folder => folder.Id).ToHashSet();
-        Dictionary<Guid, HashSet<string>> groupNames = ObjectLibraryRules.CreateSiblingNameSets(stateContent.Folders);
+        HashSet<Guid> folderIds = validState.Folders.Select(static folder => folder.Id).ToHashSet();
+        HashSet<Guid> groupIds = new(folderIds);
+        Dictionary<Guid, HashSet<string>> groupNames = ObjectLibraryRules.CreateSiblingNameSets(validState.Folders);
 
         foreach (ObjectLibraryPrefabFile file in prefabFiles)
         {
-            if (!TryCreatePrefabContent(file.Document, stateContent.Folders, out ObjectLibraryContent prefabContent))
+            ObjectLibraryPrefab prefab = file.Prefab;
+            if (prefab.ParentFolderId is { } parentId && !folderIds.Contains(parentId))
             {
                 continue;
             }
 
-            ObjectLibraryPrefab prefab = prefabContent.Prefabs[0];
-            ObjectLibraryEntry? duplicateEntry = prefabContent.Entries
+            ObjectLibraryEntry? duplicateEntry = file.Entries
                 .FirstOrDefault(entry => entryIds.Contains(entry.Id));
             string? conflict = null;
             if (groupIds.Contains(prefab.Id))
@@ -124,13 +139,13 @@ internal static class ObjectLibraryDocuments
 
             _ = groupIds.Add(prefab.Id);
             _ = ObjectLibraryRules.GetSiblingNameSet(groupNames, prefab.ParentFolderId).Add(prefab.Name);
-            entryIds.UnionWith(prefabContent.Entries.Select(static entry => entry.Id));
-            entries.AddRange(prefabContent.Entries);
+            entryIds.UnionWith(prefab.EntryIds);
+            entries.AddRange(file.Entries);
             prefabs.Add(prefab);
         }
 
         conflicts = rejected;
-        return ObjectLibraryRules.Normalize(entries, stateContent.Folders, prefabs);
+        return new ObjectLibraryContent(entries.ToArray(), validState.Folders.ToArray(), prefabs.ToArray());
     }
 
     public static bool StateEquals(ObjectLibraryStateDocument left, ObjectLibraryStateDocument right)
@@ -164,10 +179,8 @@ internal static class ObjectLibraryDocuments
             }
 
             ObjectLibraryPrefabDocument document = CreatePrefab(prefab, nextEntries);
-            changes.Add(new ObjectLibraryDocumentChange(
-                GetPrefabPath(prefabDirectoryPath, prefab.Id),
-                Serialize(document),
-                document));
+            string path = GetPrefabPath(prefabDirectoryPath, prefab.Id);
+            changes.Add(new ObjectLibraryDocumentChange(path, Serialize(document), new(path, prefab, document.Entries)));
         }
 
         HashSet<Guid> nextPrefabIds = after.Prefabs.Select(static prefab => prefab.Id).ToHashSet();
@@ -187,25 +200,12 @@ internal static class ObjectLibraryDocuments
 
     public static bool IsValid(ObjectLibraryStateDocument document)
     {
+        if (document.Entries.Any(static entry => entry is null) || document.Folders.Any(static folder => folder is null))
+            return false;
+
         ObjectLibraryContent content = ObjectLibraryRules.Normalize(document.Entries, document.Folders, []);
         return content.Entries.SequenceEqual(document.Entries)
             && content.Folders.SequenceEqual(document.Folders);
-    }
-
-    public static bool IsValid(ObjectLibraryPrefabDocument document)
-    {
-        ObjectLibraryFolder[] parent = document.ParentFolderId is { } parentId
-            ?
-            [
-                new ObjectLibraryFolder
-                {
-                    Id = parentId,
-                    Name = "parent",
-                    CreatedAtUtc = DateTimeOffset.UnixEpoch,
-                },
-            ]
-            : [];
-        return TryCreatePrefabContent(document, parent, out _);
     }
 
     private static JsonSerializerOptions CreateJsonOptions()
@@ -216,12 +216,11 @@ internal static class ObjectLibraryDocuments
         return options;
     }
 
-    private static bool TryCreatePrefabContent(
-        ObjectLibraryPrefabDocument document,
-        IReadOnlyList<ObjectLibraryFolder> folders,
-        out ObjectLibraryContent content)
+    public static ObjectLibraryPrefabFile? ReadPrefab(string path, ObjectLibraryPrefabDocument? document)
     {
-        ObjectLibraryEntry[] entries = document.Entries.ToArray();
+        if (document?.Entries is null || document.Entries.Any(static entry => entry is null))
+            return null;
+
         ObjectLibraryPrefab prefab = new()
         {
             Id = document.Id,
@@ -230,13 +229,9 @@ internal static class ObjectLibraryDocuments
             Color = document.Color,
             CreatedAtUtc = document.CreatedAtUtc,
             CapturedIn = document.CapturedIn,
-            EntryIds = entries.Select(static entry => entry.Id).ToArray(),
+            EntryIds = document.Entries.Select(static entry => entry.Id).ToArray(),
         };
-        content = ObjectLibraryRules.Normalize(entries, folders, [prefab]);
-        return content.Prefabs.Length == 1
-            && content.Entries.Length == entries.Length
-            && content.Entries.SequenceEqual(entries)
-            && ObjectLibraryRules.PrefabEquals(content.Prefabs[0], prefab);
+        return ObjectLibraryRules.IsValidPrefab(prefab, document.Entries) ? new(path, prefab, document.Entries) : null;
     }
 
     private static bool PrefabContentEquals(
@@ -269,9 +264,7 @@ internal sealed record ObjectLibraryPrefabDocument
     public required IReadOnlyList<ObjectLibraryEntry> Entries { get; init; }
 }
 
-internal readonly record struct ObjectLibraryPrefabFile(
-    string Path,
-    ObjectLibraryPrefabDocument Document);
+internal sealed record ObjectLibraryPrefabFile(string Path, ObjectLibraryPrefab Prefab, IReadOnlyList<ObjectLibraryEntry> Entries);
 
 internal readonly record struct ObjectLibraryPrefabConflict(
     string Path,
@@ -284,4 +277,4 @@ internal sealed record ObjectLibrarySavePlan(
 internal sealed record ObjectLibraryDocumentChange(
     string Path,
     string? Contents,
-    ObjectLibraryPrefabDocument? Prefab);
+    ObjectLibraryPrefabFile? Prefab);

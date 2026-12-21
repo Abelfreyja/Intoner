@@ -157,21 +157,12 @@ internal sealed class DisplayRuntime : ISceneSelectableRuntime, ISceneInputTarge
                 IsManipulationBounds: true);
         }
 
-        Span<Vector3> corners = stackalloc Vector3[8];
-        ObjectShapeMath.CopyOrientedBoxCorners(orientedBounds, corners);
-        Vector3 min = corners[0];
-        Vector3 max = corners[0];
-        for (int index = 1; index < corners.Length; ++index)
-        {
-            min = Vector3.Min(min, corners[index]);
-            max = Vector3.Max(max, corners[index]);
-        }
-
+        var bounds = ObjectShapeMath.CreateAxisAlignedBounds(orientedBounds.Transform, orientedBounds.HalfExtents);
         return new SceneItemBoundsSnapshot(
             snapshot.Id,
             SceneBoundsCategory.Display,
-            min,
-            max,
+            bounds.Min,
+            bounds.Max,
             orientedBounds,
             IsManipulationBounds: true);
     }

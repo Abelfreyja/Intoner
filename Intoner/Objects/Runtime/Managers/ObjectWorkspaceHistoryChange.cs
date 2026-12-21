@@ -1,5 +1,4 @@
 using Intoner.Objects.Models;
-using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Collections.Immutable;
 using System.Runtime.InteropServices;
@@ -12,40 +11,123 @@ internal readonly record struct ObjectWorkspaceHistoryVersion(long Content, long
 /// <summary> captures stored owner state and workspace selection for layout history </summary>
 internal sealed record ObjectWorkspaceHistoryState(
     IReadOnlyList<ObjectLayoutSnapshot> Layouts,
-    IReadOnlyList<SceneItemSnapshot> Standalone,
-    IReadOnlyList<ObjectFolderSnapshot> StandaloneFolders,
+    ObjectSceneContent Standalone,
     IReadOnlyList<Guid> EnabledLayoutIds,
     Guid? CreationLayoutId);
 
-internal sealed record ObjectSavedLayoutChange(ObjectLayoutSnapshot? Before, ObjectLayoutSnapshot? After, int BeforeIndex = -1, int AfterIndex = -1)
+/// <summary> retains only the sections changed by a workspace operation </summary>
+internal readonly struct WorkspaceContentChange
+{
+    private readonly ImmutableArray<SceneContentSection> _sections;
+    public bool ItemsChanged => HasChange && _sections.Contains(SceneContentSection.Items);
+    public bool HasChange => !_sections.IsDefaultOrEmpty;
+
+    private WorkspaceContentChange(ImmutableArray<SceneContentSection> sections)
+        => _sections = sections;
+
+    public static WorkspaceContentChange Between(ObjectSceneContent? before, ObjectSceneContent? after)
+    {
+        if (ReferenceEquals(before, after))
+            return default;
+
+        if (before is null || after is null)
+            return new(SceneContentSection.All);
+
+        return new([.. SceneContentSection.All.Where(section => !section.Matches(before, after))]);
+    }
+
+    public bool Matches(ObjectSceneContent current, ObjectSceneContent expected)
+        => !HasChange || _sections.All(section => section.Matches(current, expected));
+
+    public T Apply<T>(ObjectSceneContent source, T target) where T : ObjectSceneContent
+    {
+        foreach (var section in _sections.AsSpan())
+            target = section.Copy(source, target);
+
+        return target;
+    }
+}
+
+internal sealed record ObjectLayoutHistoryChange(ObjectLayoutSnapshot? Before, ObjectLayoutSnapshot? After,
+    int BeforeIndex, int AfterIndex, WorkspaceContentChange Content)
 {
     public Guid Id => (After ?? Before)!.Id;
-    public bool ContentsChanged => Before is null || After is null || !ObjectWorkspaceHistoryChange.ContentsMatch(Before, After);
-    public bool NameChanged => !string.Equals(Before?.Name, After?.Name, StringComparison.Ordinal);
-    public ObjectSavedLayoutChange Reverse() => this with { Before = After, After = Before, BeforeIndex = AfterIndex, AfterIndex = BeforeIndex };
+    private bool NameChanged => !string.Equals(Before?.Name, After?.Name, StringComparison.Ordinal);
+
+    public static ObjectLayoutHistoryChange? Between(ObjectLayoutSnapshot? before, ObjectLayoutSnapshot? after, int beforeIndex, int afterIndex)
+    {
+        if (ReferenceEquals(before, after))
+            return null;
+
+        var content = WorkspaceContentChange.Between(before, after);
+
+        if (before is null || after is null)
+            return new(before, after, beforeIndex, afterIndex, content);
+
+        if (!content.HasChange && string.Equals(before.Name, after.Name, StringComparison.Ordinal))
+            return null;
+
+        return new(Retain(before), Retain(after), beforeIndex, afterIndex, content);
+
+        ObjectLayoutSnapshot Retain(ObjectLayoutSnapshot layout)
+            => content.Apply(layout, new ObjectLayoutSnapshot
+            {
+                Id = layout.Id,
+                Name = layout.Name,
+                Revision = layout.Revision,
+                CreatedAtUtc = layout.CreatedAtUtc,
+                UpdatedAtUtc = layout.UpdatedAtUtc,
+            });
+    }
+
+    public bool Matches(ObjectLayoutSnapshot? saved)
+        => Before is null ? saved is null
+            : saved is not null && (!NameChanged || string.Equals(saved.Name, Before.Name, StringComparison.Ordinal))
+            && Content.Matches(saved, Before);
+
+    public ObjectLayoutSnapshot? Restore(ObjectLayoutSnapshot? saved, long revisionFloor)
+    {
+        if (After is null)
+            return null;
+
+        var next = saved is null ? After : Content.Apply(After, saved);
+        return next with
+        {
+            Name = NameChanged ? After.Name : next.Name,
+            Revision = checked(Math.Max(next.Revision, revisionFloor) + 1),
+            UpdatedAtUtc = DateTime.UtcNow,
+        };
+    }
+
+    public ObjectLayoutHistoryChange Reverse() => this with { Before = After, After = Before, BeforeIndex = AfterIndex, AfterIndex = BeforeIndex };
 }
 
 /// <summary> retains only the owners and selection changed by a layout operation </summary>
 internal sealed class ObjectWorkspaceHistoryChange
 {
-    public IReadOnlyList<ObjectSavedLayoutChange> Layouts { get; }
+    public IReadOnlyList<ObjectLayoutHistoryChange> Layouts { get; }
     public ObjectWorkspaceHistoryState Before { get; }
     public ObjectWorkspaceHistoryState After { get; }
     public bool SelectionChanged { get; }
-    public bool StandaloneChanged { get; }
+    public WorkspaceContentChange Standalone { get; }
     private readonly HashSet<Guid> _changedEnabledIds;
     private readonly bool _creationChanged;
     private readonly bool _enabledOrderChanged;
-    public bool HasChange => Layouts.Count > 0 || SelectionChanged || StandaloneChanged;
+    public bool HasChange => Layouts.Count > 0 || SelectionChanged || Standalone.HasChange;
 
-    private ObjectWorkspaceHistoryChange(IReadOnlyList<ObjectSavedLayoutChange> layouts, ObjectWorkspaceHistoryState before,
-        ObjectWorkspaceHistoryState after, bool selectionChanged, bool standaloneChanged)
+    private ObjectWorkspaceHistoryChange(
+        IReadOnlyList<ObjectLayoutHistoryChange> layouts,
+        ObjectWorkspaceHistoryState before,
+        ObjectWorkspaceHistoryState after,
+        bool selectionChanged,
+        WorkspaceContentChange standalone)
     {
-        Layouts = layouts;
-        Before = before;
-        After = after;
+        Layouts          = layouts;
+        Before           = before;
+        After            = after;
         SelectionChanged = selectionChanged;
-        StandaloneChanged = standaloneChanged;
+        Standalone       = standalone;
+
         _changedEnabledIds = before.EnabledLayoutIds.ToHashSet();
         _changedEnabledIds.SymmetricExceptWith(after.EnabledLayoutIds);
         _creationChanged = before.CreationLayoutId != after.CreationLayoutId;
@@ -55,43 +137,28 @@ internal sealed class ObjectWorkspaceHistoryChange
 
     public static ObjectWorkspaceHistoryChange Build(ObjectWorkspaceHistoryState before, ObjectWorkspaceHistoryState after)
     {
-        Dictionary<Guid, (ObjectLayoutSnapshot Layout, int Index)> previous = before.Layouts
-            .Select(static (layout, index) => (Layout: layout, Index: index)).ToDictionary(static entry => entry.Layout.Id);
-        Dictionary<Guid, (ObjectLayoutSnapshot Layout, int Index)> next = after.Layouts
-            .Select(static (layout, index) => (Layout: layout, Index: index)).ToDictionary(static entry => entry.Layout.Id);
-        List<ObjectSavedLayoutChange> layouts = [];
-        foreach (Guid id in previous.Keys.Concat(next.Keys).Distinct())
+        var remaining = after.Layouts.Select(static (layout, index) => (Layout: layout, Index: index))
+            .ToDictionary(static entry => entry.Layout.Id);
+        List<ObjectLayoutHistoryChange> layouts = [];
+        for (int i = 0; i < before.Layouts.Count; ++i)
         {
-            ObjectLayoutSnapshot? oldLayout = previous.TryGetValue(id, out (ObjectLayoutSnapshot Layout, int Index) old) ? old.Layout : null;
-            ObjectLayoutSnapshot? newLayout = next.TryGetValue(id, out (ObjectLayoutSnapshot Layout, int Index) current) ? current.Layout : null;
-            bool contents = oldLayout is null || newLayout is null || !ContentsMatch(oldLayout, newLayout);
+            var previous = before.Layouts[i];
+            remaining.Remove(previous.Id, out var current);
 
-            if (!contents && string.Equals(oldLayout!.Name, newLayout!.Name, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            int beforeIndex = oldLayout is null ? -1 : old.Index;
-            int afterIndex = newLayout is null ? -1 : current.Index;
-
-            if (!contents)
-            {
-                oldLayout = oldLayout! with { Objects = [], Groups = [], Folders = [] };
-                newLayout = newLayout! with { Objects = [], Groups = [], Folders = [] };
-            }
-
-            layouts.Add(new ObjectSavedLayoutChange(oldLayout, newLayout, beforeIndex, afterIndex));
+            if (ObjectLayoutHistoryChange.Between(previous, current.Layout, i, current.Layout is null ? -1 : current.Index) is { } change)
+                layouts.Add(change);
         }
 
+        foreach (var (layout, index) in remaining.Values)
+            layouts.Add(ObjectLayoutHistoryChange.Between(null, layout, -1, index)!);
+
         bool selection = before.CreationLayoutId != after.CreationLayoutId || !before.EnabledLayoutIds.SequenceEqual(after.EnabledLayoutIds);
-        bool standalone = !SceneItemHistoryChanges.ItemsMatch(before.Standalone, after.Standalone)
-            || !ObjectFolderUtility.FolderEntriesMatch(before.StandaloneFolders, after.StandaloneFolders);
+        var standalone = WorkspaceContentChange.Between(before.Standalone, after.Standalone);
         ObjectWorkspaceHistoryState Retain(ObjectWorkspaceHistoryState state)
             => state with
             {
                 Layouts = [],
-                Standalone = standalone ? state.Standalone : [],
-                StandaloneFolders = standalone ? state.StandaloneFolders : [],
+                Standalone = standalone.Apply(state.Standalone, ObjectSceneContent.Empty),
                 EnabledLayoutIds = selection ? state.EnabledLayoutIds : [],
                 CreationLayoutId = selection ? state.CreationLayoutId : null,
             };
@@ -99,10 +166,13 @@ internal sealed class ObjectWorkspaceHistoryChange
     }
 
     public ObjectWorkspaceHistoryChange Reverse()
-        => new(layouts: Layouts.Reverse().Select(static change => change.Reverse()).ToImmutableArray(), before: After, after: Before, selectionChanged: SelectionChanged, standaloneChanged: StandaloneChanged);
+        => new(Layouts.Reverse().Select(static change => change.Reverse()).ToImmutableArray(), After, Before, SelectionChanged, Standalone);
 
-    public SceneHistoryResult Validate(ObjectWorkspaceHistoryState current)
+    public SceneHistoryResult Resolve(ObjectWorkspaceHistoryState current, IReadOnlyDictionary<Guid, long>? revisionFloors,
+        out ObjectWorkspaceHistoryState? result)
     {
+        result = null;
+
         if (SelectionChanged && (_creationChanged && current.CreationLayoutId != Before.CreationLayoutId
             || _changedEnabledIds.Any(id => current.EnabledLayoutIds.Contains(id) != Before.EnabledLayoutIds.Contains(id))
             || _enabledOrderChanged && !current.EnabledLayoutIds.SequenceEqual(Before.EnabledLayoutIds)))
@@ -110,50 +180,53 @@ internal sealed class ObjectWorkspaceHistoryChange
             return SceneHistoryResult.Conflict("Enabled layouts or the creation destination changed externally.");
         }
 
-        if (StandaloneChanged && (!SceneItemHistoryChanges.ItemsMatch(current.Standalone, Before.Standalone)
-            || !ObjectFolderUtility.FolderEntriesMatch(current.StandaloneFolders, Before.StandaloneFolders)))
+        if (!Standalone.Matches(current.Standalone, Before.Standalone))
         {
             return SceneHistoryResult.Conflict("Standalone objects or folders changed externally.");
         }
 
-        Dictionary<Guid, ObjectLayoutSnapshot> layouts = current.Layouts.ToDictionary(static layout => layout.Id);
-        foreach (ObjectSavedLayoutChange change in Layouts)
-        {
-            layouts.TryGetValue(change.Id, out ObjectLayoutSnapshot? saved);
+        OrderedDictionary<Guid, ObjectLayoutSnapshot> layouts = new(current.Layouts.Count);
+        foreach (var layout in current.Layouts)
+            layouts.Add(layout.Id, layout);
 
-            if (change.Before is null ? saved is not null : saved is null
-                || change.NameChanged && !string.Equals(saved.Name, change.Before.Name, StringComparison.Ordinal)
-                || change.ContentsChanged && !ContentsMatch(saved, change.Before))
-            {
+        List<(ObjectLayoutSnapshot Layout, int Index)> restored = [];
+        foreach (var change in Layouts)
+        {
+            layouts.TryGetValue(change.Id, out var saved);
+
+            if (!change.Matches(saved))
                 return SceneHistoryResult.Conflict($"Layout \"{(change.After ?? change.Before)!.Name}\" changed, was removed, or was replaced externally.");
-            }
+
+            var next = change.Restore(saved, revisionFloors?.GetValueOrDefault(change.Id) ?? 0);
+
+            if (next is null)
+                layouts.Remove(change.Id);
+            else if (saved is null)
+                restored.Add((next, change.AfterIndex));
+            else
+                layouts[change.Id] = next;
         }
+
+        foreach (var (layout, index) in restored.OrderBy(static entry => entry.Index))
+            layouts.Insert(Math.Min(index, layouts.Count), layout.Id, layout);
 
         GetSelection(current, out IReadOnlyList<Guid> enabled, out Guid? creation);
 
-        if (enabled.Any(id => Layouts.FirstOrDefault(change => change.Id == id) is { } transition
-                ? transition.After is null : !layouts.ContainsKey(id)))
-        {
+        if (enabled.Any(id => !layouts.ContainsKey(id)))
             return SceneHistoryResult.Conflict("A layout required by this action no longer exists.");
-        }
 
         if (creation.HasValue && !enabled.Contains(creation.Value))
         {
             return SceneHistoryResult.Conflict("The current creation destination requires this layout to stay enabled.");
         }
 
+        result = new(layouts.Values.ToImmutableArray(), Standalone.Apply(After.Standalone, current.Standalone), enabled, creation);
         return SceneHistoryResult.Success;
     }
 
-    public void GetSelection(ObjectWorkspaceHistoryState current, out IReadOnlyList<Guid> enabled, out Guid? creation)
+    private void GetSelection(ObjectWorkspaceHistoryState current, out IReadOnlyList<Guid> enabled, out Guid? creation)
     {
         creation = _creationChanged ? After.CreationLayoutId : current.CreationLayoutId;
-
-        if (!SelectionChanged)
-        {
-            enabled = current.EnabledLayoutIds;
-            return;
-        }
 
         if (_enabledOrderChanged)
         {
@@ -194,8 +267,4 @@ internal sealed class ObjectWorkspaceHistoryChange
 
         enabled = ids;
     }
-
-    public static bool ContentsMatch(ObjectLayoutSnapshot left, ObjectLayoutSnapshot right)
-        => SceneItemHistoryChanges.ItemsMatch(left.Objects, right.Objects) && SceneItemHistoryChanges.ItemsMatch(left.Groups, right.Groups)
-            && ObjectFolderUtility.FolderEntriesMatch(left.Folders, right.Folders);
 }

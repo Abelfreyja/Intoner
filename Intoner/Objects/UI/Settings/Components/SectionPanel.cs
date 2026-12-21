@@ -5,7 +5,6 @@ using Dalamud.Interface.Utility.Raii;
 using Intoner.Objects.UI.Components;
 using Intoner.UI;
 using System.Numerics;
-using static Intoner.Objects.UI.Components.EditorCard;
 using static Intoner.Objects.UI.Settings.Components.SettingsChrome;
 
 namespace Intoner.Objects.UI.Settings.Components;
@@ -46,20 +45,19 @@ internal static class SectionPanel
     {
         Vector4 accent = result.Tab.Accent;
 
-        DrawPanelCard(
-            $"objectSettingsSection{result.Section.Id}",
-            ThemeColors.ButtonDefault with { W = 0.22f },
-            accent with { W = 0.20f },
-            PanelRounding,
-            PanelPadding,
-            () =>
-            {
-                DrawSectionTitle(result.Section, result.Entries.Count, accent);
-                ImGuiHelpers.ScaledDummy(6f);
-                DrawSectionDivider(accent);
-                ImGuiHelpers.ScaledDummy(6f);
-                DrawSectionBody(result, accent);
-            });
+        var card = new EditorCard(ThemeColors.ButtonDefault with { W = 0.22f }, accent with { W = 0.20f })
+        {
+            Rounding = PanelRounding,
+            Padding = PanelPadding,
+        };
+        card.Draw($"objectSettingsSection{result.Section.Id}", () =>
+        {
+            DrawSectionTitle(result.Section, result.Entries.Count, accent);
+            ImGuiHelpers.ScaledDummy(6f);
+            DrawSectionDivider(accent);
+            ImGuiHelpers.ScaledDummy(6f);
+            DrawSectionBody(result, accent);
+        });
     }
 
     private static void DrawSectionTitle(SettingsSection section, int entryCount, Vector4 accent)
@@ -211,18 +209,17 @@ internal static class SectionPanel
 
     private static void DrawEmptyResults()
     {
-        DrawPanelCard(
-            "objectSettingsEmptyResults",
-            ThemeColors.ButtonDefault with { W = 0.18f },
-            ThemeColors.Border with { W = 0.20f },
-            PanelRounding,
-            PanelPadding,
-            () =>
-            {
-                EditorIcon.DrawInline(FontAwesomeIcon.Search, ThemeColors.TextDisabled);
-                ImGui.SameLine(0f, Scaled(8f));
-                ImGui.TextDisabled("No settings match the current search.");
-            });
+        var card = new EditorCard(ThemeColors.ButtonDefault with { W = 0.18f }, ThemeColors.Border with { W = 0.20f })
+        {
+            Rounding = PanelRounding,
+            Padding = PanelPadding,
+        };
+        card.Draw("objectSettingsEmptyResults", () =>
+        {
+            EditorIcon.DrawInline(FontAwesomeIcon.Search, ThemeColors.TextDisabled);
+            ImGui.SameLine(0f, Scaled(8f));
+            ImGui.TextDisabled("No settings match the current search.");
+        });
     }
 
     private const ImGuiTableFlags SettingsTableFlags =

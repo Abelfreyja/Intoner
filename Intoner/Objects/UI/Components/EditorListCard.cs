@@ -8,7 +8,7 @@ namespace Intoner.Objects.UI.Components;
 
 internal sealed class EditorListCard(EdgeGlowRenderer edgeGlowRenderer)
 {
-    public readonly record struct Interaction(bool Clicked, bool RightClicked, bool Hovered, Vector2 Min, Vector2 Max);
+    public readonly record struct Interaction(bool Clicked, bool Hovered, Vector2 Min, Vector2 Max);
 
     public static float MinimumTextWidth => 40f * ImGuiHelpers.GlobalScale;
 
@@ -55,14 +55,8 @@ internal sealed class EditorListCard(EdgeGlowRenderer edgeGlowRenderer)
             EditorTextUtility.ClipTextToWidth(title, textWidth));
 
         float metaY = min.Y + padY + ImGui.GetTextLineHeight() + (4f * scale);
-        EditorBadgeRenderer.DrawAt(
-            drawList,
-            badges,
-            min.X + padX,
-            metaY,
-            selected,
-            maxRight: max.X - padX,
-            panelSurface: panelBadgeSurface);
+        new EditorBadgeRenderer(badges).DrawAt(drawList,
+            new(min.X + padX, metaY), max.X - min.X - padX * 2f, new(selected, PanelSurface: panelBadgeSurface));
 
         return interaction.Clicked;
     }
@@ -80,7 +74,6 @@ internal sealed class EditorListCard(EdgeGlowRenderer edgeGlowRenderer)
         bool clicked = ImGui.Selectable($"##{id}", selected, flags, size);
         return new Interaction(
             clicked,
-            ImGui.IsItemClicked(ImGuiMouseButton.Right),
             ImGui.IsItemHovered(),
             ImGui.GetItemRectMin(),
             ImGui.GetItemRectMax());

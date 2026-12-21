@@ -9,6 +9,10 @@ namespace Intoner.Objects.UI;
 internal sealed partial class SceneEditorCommands
 {
     internal string? GetPasteIntoGroupUnavailableReason(SceneGroupSnapshot group)
+        => GetGroupEditUnavailableReason(group)
+            ?? (_objectClipboard.CanPasteObjects(requireObjects: true) ? null : "Clipboard does not contain Intoner objects.");
+
+    private string? GetGroupEditUnavailableReason(SceneGroupSnapshot group)
     {
         if (!_sceneView.GetPlacedGroups().Contains(group))
             return "This group has changed or is no longer available.";
@@ -22,14 +26,14 @@ internal sealed partial class SceneEditorCommands
 
     internal bool PasteObjectsIntoGroup(SceneGroupSnapshot group)
     {
-        if (GetPasteIntoGroupUnavailableReason(group) is not null
+        if (GetGroupEditUnavailableReason(group) is not null
             || !TryReadClipboardImport(group.LayoutId, ObjectPasteDestination.Ungrouped, out ObjectTransferImport import)
-            || import.Objects.Count == 0)
+            || import.Objects.Count == 0 || !import.Environments.IsEmpty)
             return false;
 
         ObjectSnapshot[] members = import.Objects.Select(snapshot => ObjectOrganizationUtility.WithGroup(snapshot with { CreatedIn = group.CreatedIn }, group)).ToArray();
         _interaction.CommitPendingHistory();
-        return GetPasteIntoGroupUnavailableReason(group) is null
+        return GetGroupEditUnavailableReason(group) is null
             && _historyCoordinator.TryApplySceneChanges(SceneHistoryKind.Import, "Paste into Group", [group], [.. members, group], [group.Id]);
     }
 
@@ -129,7 +133,7 @@ internal sealed partial class SceneEditorCommands
             return false;
         _interaction.CommitPendingHistory();
         return _historyCoordinator.TryApplySceneChanges(SceneHistoryKind.Organization, "Remove From Group", members,
-            members.Select(static snapshot => snapshot with { GroupId = null }).ToArray(), _interaction.CaptureSelection());
+            members.Select(static snapshot => snapshot with { GroupId = null }).ToArray(), _interaction.Selection.Items.Ids);
     }
 
     private SceneGroupSnapshot CreateGroup(Guid? owner, string folder, SceneCreationContext context,

@@ -68,7 +68,7 @@ internal sealed class DebugWorkspace
         => value ? "on" : "off";
 
     private void DrawObjectIpcTesterCard(string id)
-        => EditorCard.DrawRemainingSpaceScrollCard(id, $"##{id}_scroll", _editorOverlayLayer, _ => DrawObjectIpcTesterContent());
+        => EditorCard.DrawScrollCard(id, $"##{id}_scroll", _editorOverlayLayer, _ => DrawObjectIpcTesterContent());
 
     private void DrawObjectIpcTesterContent()
     {
@@ -932,18 +932,7 @@ internal sealed class DebugWorkspace
 
     private static void DrawUtilityWorkspaceHero(string id, FontAwesomeIcon icon, string title, string subtitle)
     {
-        var scale = ImGuiHelpers.GlobalScale;
-        var accent = ThemeColors.AccentPrimary;
-
-        EditorCard.DrawPanelCard(
-            id,
-            ThemeColors.ButtonDefault with { W = 0.30f },
-            accent with { W = 0.24f },
-            8f * scale,
-            new Vector2(10f * scale, 8f * scale),
-            () =>
-            {
-                DrawCardHeader($"{id}Header", icon, title, subtitle, accent);
-            });
+        Vector4 accent = ThemeColors.AccentPrimary;
+        EditorCard.Hero(accent).Draw(id, () => DrawCardHeader($"{id}Header", icon, title, subtitle, accent));
     }
 }

@@ -3,6 +3,7 @@ using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Layer;
 using Intoner.Objects.Interop;
 using Intoner.Objects.Models;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
 using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
@@ -22,17 +23,15 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
     private readonly List<nint> _instances = [];
     private readonly List<BoundsInput> _boundsInputs = [];
     private int _count;
-    private bool _canReuseBounds;
-    private bool _worldBoundsValid;
-    private bool _orientedBoundsValid;
-    private bool _clearanceValid;
-    private bool _hasPlacementMarker;
-    private bool _hasWorldBounds;
-    private bool _hasOrientedBounds;
-    private AxisAlignedBounds _worldBounds;
-    private OrientedBounds _orientedBounds;
-    private bool _hasClearance;
-    private ObjectPlacementClearance _clearance;
+    private bool _meshesReady;
+    private bool _hasLights;
+    private bool _hasDynamicGraphics;
+    private AxisAlignedBounds? _meshBounds;
+    private AxisAlignedBounds? _worldBounds;
+    private OrientedBounds? _orientedBounds;
+    private ObjectPlacementClearance? _clearance;
+
+    private bool CanReuseWorldBounds => _meshesReady && !_hasLights && !_hasDynamicGraphics;
 
     public IReadOnlyList<nint> Instances => _instances;
     public bool MembershipChanged { get; private set; }
@@ -41,23 +40,26 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
 
     public void Observe(SharedGroupLayoutInstance* instance, bool inspectColliders)
     {
+        bool wasReady = _meshesReady;
         _count = 0;
-        _canReuseBounds = true;
+        _meshesReady = true;
+        _hasLights = false;
+        _hasDynamicGraphics = false;
         MembershipChanged = false;
         VisualsChanged = false;
         HasActiveColliders = false;
-        _hasPlacementMarker = false;
-        ObserveInstance((ILayoutInstance*)instance, 0, inspectColliders && diagnostics.IsCapturing);
+
+        bool geometryChanged = instance != null && ObserveInstance((ILayoutInstance*)instance, 0, inspectColliders && diagnostics.IsCapturing);
+
         if (_count < _instances.Count)
         {
             _instances.RemoveRange(_count, _instances.Count - _count);
             _boundsInputs.RemoveRange(_count, _boundsInputs.Count - _count);
             MembershipChanged = true;
             VisualsChanged = true;
-            InvalidateBounds();
         }
 
-        if (!_canReuseBounds)
+        if (wasReady != _meshesReady || VisualsChanged || geometryChanged)
         {
             InvalidateBounds();
         }
@@ -65,159 +67,177 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
 
     public void InvalidateBounds()
     {
-        _worldBoundsValid = false;
-        _orientedBoundsValid = false;
-        _clearanceValid = false;
+        _meshBounds = null;
+        _worldBounds = null;
+        _orientedBounds = null;
+        _clearance = null;
     }
 
-    public bool TryGetBounds(SharedGroupLayoutInstance* instance, out AxisAlignedBounds bounds)
+    public ObjectRuntimeBounds GetBounds(SharedGroupLayoutInstance* instance)
     {
         if (instance == null)
         {
-            bounds = default;
+            return default;
+        }
+
+        SharedGroupBoundsQuery query = new(instance);
+        OrientedBounds? oriented = _orientedBounds ?? ReadOrientedBounds(ref query);
+        AxisAlignedBounds? world = _worldBounds ?? ReadWorldBounds(ref query);
+        return new ObjectRuntimeBounds(world, oriented, _clearance ?? ReadClearance(ref query));
+    }
+
+    private AxisAlignedBounds? ReadWorldBounds(ref SharedGroupBoundsQuery query)
+    {
+        diagnostics.Count(ObjectFrameworkCounter.FurnitureWorldBoundsQueries);
+        if (!query.TryGetWorldBounds(out var bounds))
+        {
+            return null;
+        }
+
+        if (CanReuseWorldBounds)
+        {
+            _worldBounds = bounds;
+        }
+
+        return bounds;
+    }
+
+    private OrientedBounds? ReadOrientedBounds(ref SharedGroupBoundsQuery query)
+    {
+        diagnostics.Count(ObjectFrameworkCounter.FurnitureOrientedBoundsQueries);
+        bool cached = _meshBounds.HasValue;
+        bool available = query.TryGetOrientedBounds(ref _meshBounds, out var bounds);
+        if (cached && _meshBounds.HasValue)
+        {
+            diagnostics.Count(ObjectFrameworkCounter.FurnitureMeshBoundsReuses);
+        }
+        else if (cached)
+        {
+            _meshesReady = false;
+            InvalidateBounds();
+        }
+
+        if (!available)
+        {
+            _meshBounds = null;
+            return null;
+        }
+
+        if (_meshesReady && !_hasDynamicGraphics && _meshBounds.HasValue)
+        {
+            _orientedBounds = bounds;
+        }
+
+        return bounds;
+    }
+
+    private ObjectPlacementClearance? ReadClearance(ref SharedGroupBoundsQuery query)
+    {
+        diagnostics.Count(ObjectFrameworkCounter.FurnitureClearanceQueries);
+        if (!query.TryGetPlacementClearance(out var clearance, out InstanceType source))
+        {
+            return null;
+        }
+
+        bool cacheable = source switch
+        {
+            InstanceType.SphereCastRange => false,
+            InstanceType.BgPart => _meshesReady,
+            _ => CanReuseWorldBounds,
+        };
+        if (cacheable)
+        {
+            _clearance = clearance;
+        }
+
+        return clearance;
+    }
+
+    private bool ObserveInstance(ILayoutInstance* instance, nint parent, bool inspectColliders)
+    {
+        if (inspectColliders && !HasActiveColliders)
+        {
+            HasActiveColliders = IsColliderActive(instance);
+        }
+
+        InstanceType type = instance->Id.Type;
+        ref NativeBoundsInput geometry = ref ObserveNode(instance, parent, type);
+
+        if (type == InstanceType.BgPart)
+        {
+            if (!geometry.TryObserve(((BgPartsLayoutInstance*)instance)->GraphicsObject, out NativeBoundsChange change))
+            {
+                _meshesReady = false;
+                diagnostics.Count(ObjectFrameworkCounter.FurniturePendingMeshes);
+            }
+
+            VisualsChanged |= change == NativeBoundsChange.Resource;
+            return change != NativeBoundsChange.None;
+        }
+
+        if (!ObjectLayoutInterop.IsSharedGroup(type))
+        {
+            if (type == InstanceType.Light)
+            {
+                _hasLights = true;
+                diagnostics.Count(ObjectFrameworkCounter.FurnitureLightNodes);
+            }
+            else if (SharedGroupBoundsQuery.IsDynamicLeaf(type))
+            {
+                _hasDynamicGraphics = true;
+                diagnostics.Count(type == InstanceType.Vfx ? ObjectFrameworkCounter.FurnitureVfxNodes : ObjectFrameworkCounter.FurnitureOtherDynamicNodes);
+            }
+
             return false;
-        }
-
-        if (!_worldBoundsValid)
-        {
-            diagnostics.Count(ObjectFrameworkCounter.FurnitureWorldBoundsQueries);
-            _hasWorldBounds = ObjectLayoutInterop.TryGetBounds((ILayoutInstance*)instance, out _worldBounds);
-            _worldBoundsValid = _canReuseBounds;
-        }
-
-        bounds = _worldBounds;
-        return _hasWorldBounds;
-    }
-
-    public bool TryGetOrientedBounds(SharedGroupLayoutInstance* instance, out OrientedBounds bounds)
-    {
-        if (instance == null)
-        {
-            bounds = default;
-            return false;
-        }
-
-        if (!_orientedBoundsValid)
-        {
-            diagnostics.Count(ObjectFrameworkCounter.FurnitureOrientedBoundsQueries);
-            _hasOrientedBounds = ObjectLayoutInterop.TryGetSharedGroupOrientedBounds(instance, out _orientedBounds);
-            _orientedBoundsValid = _canReuseBounds;
-        }
-
-        bounds = _orientedBounds;
-        return _hasOrientedBounds;
-    }
-
-    public bool TryGetPlacementClearance(SharedGroupLayoutInstance* instance, out ObjectPlacementClearance clearance)
-    {
-        if (instance == null)
-        {
-            clearance = default;
-            return false;
-        }
-
-        if (!_clearanceValid)
-        {
-            diagnostics.Count(ObjectFrameworkCounter.FurnitureClearanceQueries);
-            _hasClearance = ObjectLayoutInterop.TryGetSharedGroupPlacementClearance(instance, out _clearance);
-            _clearanceValid = _canReuseBounds && !_hasPlacementMarker;
-        }
-
-        clearance = _clearance;
-        return _hasClearance;
-    }
-
-    private void ObserveInstance(ILayoutInstance* instance, nint parent, bool inspectColliders)
-    {
-        if (instance == null)
-        {
-            return;
-        }
-
-        if (inspectColliders && !HasActiveColliders && instance->IsColliderActive())
-        {
-            HasActiveColliders = true;
-        }
-
-        _hasPlacementMarker |= instance->Id.Type == InstanceType.SphereCastRange;
-        ObserveBoundsInput(instance, parent);
-        if (!ObjectLayoutInterop.IsSharedGroup(instance->Id.Type))
-        {
-            return;
         }
 
         SharedGroupLayoutInstance* group = (SharedGroupLayoutInstance*)instance;
+        bool changed = geometry.ObserveTransform(in group->Transform);
+
         foreach (var child in group->Instances.Instances.AsSpan())
         {
-            if (child.Value != null)
+            if (child.Value == null || child.Value->Instance == null)
             {
-                ObserveInstance(child.Value->Instance, (nint)instance, inspectColliders);
+                _meshesReady = false;
+                continue;
             }
+
+            changed |= ObserveInstance(child.Value->Instance, (nint)instance, inspectColliders);
         }
+
+        return changed;
     }
 
-    private void ObserveBoundsInput(ILayoutInstance* instance, nint parent)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsColliderActive(ILayoutInstance* instance)
+        => instance->IsColliderActive();
+
+    private ref NativeBoundsInput ObserveNode(ILayoutInstance* instance, nint parent, InstanceType type)
     {
         int index = _count++;
-        bool added = index == _instances.Count;
 
-        if (added)
+        if (index == _instances.Count)
         {
-            _instances.Add((nint)instance);
+            _instances.Add(0);
             _boundsInputs.Add(default);
         }
 
-        ref BoundsInput previous = ref CollectionsMarshal.AsSpan(_boundsInputs)[index];
-        bool membershipChanged = added || _instances[index] != (nint)instance || previous.Type != instance->Id.Type;
-        bool parentChanged = previous.Parent != parent;
-        nint previousGraphics = previous.Geometry.Graphics;
-        nint previousModelResourceHandle = previous.Geometry.ModelResourceHandle;
-        bool geometryChanged = ObserveGeometry(instance, ref previous);
+        ref BoundsInput node = ref CollectionsMarshal.AsSpan(_boundsInputs)[index];
 
-        if (membershipChanged || parentChanged
-            || previousGraphics != previous.Geometry.Graphics || previousModelResourceHandle != previous.Geometry.ModelResourceHandle)
-        {
-            VisualsChanged = true;
-        }
-
-        if (membershipChanged)
+        if (_instances[index] != (nint)instance || node.Type != type)
         {
             MembershipChanged = true;
             _instances[index] = (nint)instance;
+            node.Type = type;
+            node.Geometry = default;
         }
-
-        if (membershipChanged || parentChanged)
+        else if (node.Parent == parent)
         {
-            previous.Parent = parent;
-            previous.Type = instance->Id.Type;
+            return ref node.Geometry;
         }
 
-        if (membershipChanged || parentChanged || geometryChanged)
-        {
-            InvalidateBounds();
-        }
-    }
-
-    private bool ObserveGeometry(ILayoutInstance* instance, ref BoundsInput input)
-    {
-        if (ObjectLayoutInterop.IsSharedGroup(instance->Id.Type))
-        {
-            SharedGroupLayoutInstance* group = (SharedGroupLayoutInstance*)instance;
-            return input.Geometry.ObserveTransform(group->Transform.Translation, group->Transform.Rotation, group->Transform.Scale);
-        }
-
-        if (instance->Id.Type == InstanceType.BgPart)
-        {
-            _canReuseBounds &= input.Geometry.TryObserve(((BgPartsLayoutInstance*)instance)->GraphicsObject, out bool changed);
-            return changed;
-        }
-
-        if (input.Type != instance->Id.Type)
-        {
-            input.Geometry = default;
-        }
-
-        _canReuseBounds &= instance->Id.Type is InstanceType.Sound or InstanceType.TargetMarker or InstanceType.ChairMarker or InstanceType.SphereCastRange;
-        return false;
+        node.Parent = parent;
+        VisualsChanged = true;
+        return ref node.Geometry;
     }
 }

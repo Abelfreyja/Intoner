@@ -1,6 +1,7 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
+using System.Collections.Immutable;
 using System.Numerics;
 using ObjectOutlineColorApi = Intoner.Objects.Api.ObjectOutlineColor;
 using ObjectOutlineColorModel = Intoner.Objects.Models.ObjectOutlineColor;
@@ -103,7 +104,10 @@ internal static class ObjectApiMapper
             layout.Revision,
             layout.CreatedAtUtc,
             layout.UpdatedAtUtc,
-            ToPersistentSet(layout.Objects, layout.Folders, layout.Groups));
+            ToPersistentSet(layout.Objects, layout.Folders, layout.Groups))
+        {
+            Environments = ToWorldEnvironments(layout.Environments),
+        };
 
     public static PersistentObjectSet ToPersistentSet(
         IReadOnlyList<ObjectSnapshot> objects,
@@ -128,7 +132,10 @@ internal static class ObjectApiMapper
             layout.Name,
             layout.Revision,
             layout.UpdatedAtUtc,
-            layout.Objects.Select(ToWorldObject).ToList());
+            layout.Objects.Select(ToWorldObject).ToList())
+        {
+            Environments = ToWorldEnvironments(layout.Environments),
+        };
 
     public static ObjectLocationData ToLocation(SceneCreationContext context)
         => new(
@@ -154,7 +161,53 @@ internal static class ObjectApiMapper
             source.Revision,
             source.UpdatedAtUtc,
             source.Objects.Select(ToWorldObject).ToList(),
-            source.Collections.Select(ToTemporaryCollection).ToList());
+            source.Collections.Select(ToTemporaryCollection).ToList())
+        {
+            Environments = ToWorldEnvironments(source.Environments),
+        };
+
+    public static WorldEnvironment[] ToWorldEnvironments(ImmutableArray<SceneEnvironment> environments)
+        => environments.IsDefaultOrEmpty ? [] : environments.Select(ToWorldEnvironment).ToArray();
+
+    public static WorldEnvironment ToWorldEnvironment(SceneEnvironment environment)
+        => new(environment.Id, environment.Name, ToLocation(environment.Location), environment.Enabled)
+        {
+            Priority = environment.Priority,
+            MinuteOfDay = environment.MinuteOfDay,
+            WeatherId = environment.WeatherId,
+            Appearance = EnvironmentAppearanceMapper.ToApi(environment.Appearance),
+        };
+
+    public static bool TryToSceneEnvironments(IReadOnlyList<WorldEnvironment>? dtos, out ImmutableArray<SceneEnvironment> environments)
+        => TryMapEnvironments(dtos, ToSceneEnvironment, out environments);
+
+    internal static bool TryMapEnvironments<T>(IReadOnlyList<T>? source, Func<T?, SceneEnvironment?> read,
+        out ImmutableArray<SceneEnvironment> environments) where T : class
+    {
+        environments = [];
+        if (source is null || source.Count == 0)
+            return source is not null;
+
+        var entries = ImmutableArray.CreateBuilder<SceneEnvironment>(source.Count);
+        foreach (var value in source)
+        {
+            if (read(value) is not { } entry)
+                return false;
+
+            entries.Add(entry);
+        }
+
+        environments = entries.DrainToImmutable();
+        return true;
+    }
+
+    internal static SceneEnvironment? ToSceneEnvironment(WorldEnvironment? dto)
+        => dto?.Location is null ? null : new SceneEnvironment(dto.Id, ToCreationContext(dto.Location), dto.Enabled, dto.MinuteOfDay, dto.WeatherId)
+        {
+            Name = dto.Name,
+            Priority = dto.Priority,
+            Appearance = EnvironmentAppearanceMapper.FromApi(dto.Appearance),
+        };
 
     public static TemporaryObjectCollection ToTemporaryCollection(ObjectTemporaryCollectionData collection)
         => new(
@@ -365,7 +418,7 @@ internal static class ObjectApiMapper
             return false;
         }
 
-        ObjectDataPatch? model = null;
+        IObjectDataPatch? model = null;
         ObjectKind? modelKind = null;
         if (dto.Model is not null)
         {
@@ -424,7 +477,7 @@ internal static class ObjectApiMapper
         }
     }
 
-    private static bool TryToObjectDataPatch(ObjectKind kind, WorldObjectModelPatch model, out ObjectDataPatch objectDataPatch)
+    private static bool TryToObjectDataPatch(ObjectKind kind, WorldObjectModelPatch model, out IObjectDataPatch objectDataPatch)
     {
         switch (kind)
         {
@@ -723,6 +776,7 @@ internal static class ObjectApiMapper
             ObjectTemporaryMutationStatus.AlreadyApplied => TemporarySourceMutationStatus.AlreadyApplied,
             ObjectTemporaryMutationStatus.InvalidCollection => TemporarySourceMutationStatus.InvalidCollection,
             ObjectTemporaryMutationStatus.IdentityConflict => TemporarySourceMutationStatus.IdentityConflict,
+            ObjectTemporaryMutationStatus.InvalidEnvironment => TemporarySourceMutationStatus.InvalidEnvironment,
             _ => throw new ArgumentOutOfRangeException(nameof(status), status, null),
         };
 
@@ -1031,7 +1085,7 @@ internal static class ObjectApiMapper
     public static ObjectVector3 ToObjectVector3(Vector3 value)
         => new(value.X, value.Y, value.Z);
 
-    private static ObjectVector4 ToObjectVector4(Vector4 value)
+    public static ObjectVector4 ToObjectVector4(Vector4 value)
         => new(value.X, value.Y, value.Z, value.W);
 
     private static ObjectOutlineColorApi ToApiOutlineColor(ObjectOutlineColorModel value)
@@ -1053,7 +1107,7 @@ internal static class ObjectApiMapper
             ? ToVector3(value.Value)
             : null;
 
-    private static Vector4 ToVector4(ObjectVector4 value)
+    public static Vector4 ToVector4(ObjectVector4 value)
         => new(value.X, value.Y, value.Z, value.W);
 
     private static Vector4? ToVector4(ObjectVector4? value)

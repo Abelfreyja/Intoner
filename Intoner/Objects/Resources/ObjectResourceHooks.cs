@@ -1,6 +1,5 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.System.Resource;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using FFXIVClientStructs.FFXIV.Client.System.Scheduler.Base;
@@ -23,7 +22,7 @@ internal struct ObjectGetResourceParameters
         => SegmentOffset != 0 || SegmentLength != 0;
 }
 
-internal sealed unsafe class ObjectResourceHooks : IDisposable
+internal sealed unsafe class ObjectResourceHooks(ILogger logger) : IDisposable
 {
     public delegate ResourceHandle* GetResourceSyncDelegate(
         ResourceManager* resourceManager,
@@ -52,66 +51,60 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
         ScheduleResourceLoadData* loadData,
         byte useMap);
 
-    private readonly InteropHookCollection _hooks;
-    private readonly InteropHookCollection _sharedGroupHooks;
+    private readonly InteropHookCollection _hooks = new(logger);
+    private readonly InteropHookCollection _sharedGroupHooks = new(logger);
 
-    public readonly Hook<GetResourceSyncDelegate>? GetResourceSyncHook;
-    public readonly Hook<GetResourceAsyncDelegate>? GetResourceAsyncHook;
-    public readonly Hook<ResourceHandle.Delegates.Load>? ModelResourceLoadHook;
-    public readonly Hook<ModelResourceHandle.Delegates.LoadMaterials>? ModelResourceLoadMaterialsHook;
-    public readonly Hook<MaterialResourceHandle.Delegates.LoadTexFiles>? MaterialResourceLoadTexFilesHook;
-    public readonly Hook<MaterialResourceHandle.Delegates.LoadShpkFiles>? MaterialResourceLoadShpkFilesHook;
-    public readonly Hook<ResourceHandle.Delegates.Load>? ApricotResourceLoadHook;
-    public readonly Hook<SceneBgObject.Delegates.LoadAnimationData>? BgObjectLoadAnimationDataHook;
-    public readonly Hook<ResourceEventListener.Delegates.Load>? SharedGroupLayoutResourceLoadHook;
-    public readonly Hook<LayoutSharedGroupObject.Delegates.InsertObject>? LayoutSharedGroupInsertObjectHook;
-    public readonly Hook<ResourceHandle.Delegates.IncRef>? ResourceHandleIncRefHook;
-    public readonly Hook<ResourceHandleDestructorDelegate>? ResourceHandleDestructorHook;
-    public readonly Hook<SchedulerTimeline.Delegates.LoadTimelineResources>? SchedulerTimelineLoadResourcesHook;
-    public readonly Hook<GetCachedScheduleResourceDelegate>? GetCachedScheduleResourceHook;
+    public Hook<GetResourceSyncDelegate>? GetResourceSyncHook { get; private set; }
+    public Hook<GetResourceAsyncDelegate>? GetResourceAsyncHook { get; private set; }
+    public Hook<ResourceHandle.Delegates.Load>? ModelResourceLoadHook { get; private set; }
+    public Hook<ModelResourceHandle.Delegates.LoadMaterials>? ModelResourceLoadMaterialsHook { get; private set; }
+    public Hook<MaterialResourceHandle.Delegates.LoadTexFiles>? MaterialResourceLoadTexFilesHook { get; private set; }
+    public Hook<MaterialResourceHandle.Delegates.LoadShpkFiles>? MaterialResourceLoadShpkFilesHook { get; private set; }
+    public Hook<ResourceHandle.Delegates.Load>? ApricotResourceLoadHook { get; private set; }
+    public Hook<SceneBgObject.Delegates.LoadAnimationData>? BgObjectLoadAnimationDataHook { get; private set; }
+    public Hook<ResourceEventListener.Delegates.Load>? SharedGroupLayoutResourceLoadHook { get; private set; }
+    public Hook<LayoutSharedGroupObject.Delegates.InsertObject>? LayoutSharedGroupInsertObjectHook { get; private set; }
+    public Hook<ResourceHandle.Delegates.IncRef>? ResourceHandleIncRefHook { get; private set; }
+    public Hook<ResourceHandleDestructorDelegate>? ResourceHandleDestructorHook { get; private set; }
+    public Hook<SchedulerTimeline.Delegates.LoadTimelineResources>? SchedulerTimelineLoadResourcesHook { get; private set; }
+    public Hook<GetCachedScheduleResourceDelegate>? GetCachedScheduleResourceHook { get; private set; }
 
-    public ObjectResourceHooks(
-        ILogger logger,
-        IGameInteropProvider gameInteropProvider,
-        ISigScanner sigScanner,
-        GetResourceSyncDelegate getResourceSyncDetour,
-        GetResourceAsyncDelegate getResourceAsyncDetour,
-        ResourceHandle.Delegates.Load modelResourceLoadDetour,
-        ModelResourceHandle.Delegates.LoadMaterials modelResourceLoadMaterialsDetour,
-        MaterialResourceHandle.Delegates.LoadTexFiles materialResourceLoadTexFilesDetour,
-        MaterialResourceHandle.Delegates.LoadShpkFiles materialResourceLoadShpkFilesDetour,
-        ResourceHandle.Delegates.Load apricotResourceLoadDetour,
-        SceneBgObject.Delegates.LoadAnimationData bgObjectLoadAnimationDataDetour,
-        ResourceEventListener.Delegates.Load sharedGroupLayoutResourceLoadDetour,
-        LayoutSharedGroupObject.Delegates.InsertObject layoutSharedGroupInsertObjectDetour,
-        ResourceHandle.Delegates.IncRef resourceHandleIncRefDetour,
-        ResourceHandleDestructorDelegate resourceHandleDestructorDetour,
-        SchedulerTimeline.Delegates.LoadTimelineResources schedulerTimelineLoadResourcesDetour,
-        GetCachedScheduleResourceDelegate getCachedScheduleResourceDetour)
+    public void Register(ObjectResourceLoader loader, IGameInteropProvider interop, ISigScanner scanner)
     {
-        _hooks = new InteropHookCollection(logger);
-        _sharedGroupHooks = new InteropHookCollection(logger);
-        try
+        lock (_sharedGroupHooks.RegistrationLock)
         {
-            GetResourceSyncHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, IntonerSignatures.ResourceSync, getResourceSyncDetour));
-            GetResourceAsyncHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, IntonerSignatures.ResourceAsync, getResourceAsyncDetour));
-            ModelResourceLoadHook = _hooks.Add(InteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, IntonerSignatures.ModelLoad, modelResourceLoadDetour));
-            ModelResourceLoadMaterialsHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, IntonerSignatures.ModelResourceLoadMaterials, modelResourceLoadMaterialsDetour));
-            MaterialResourceLoadTexFilesHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, IntonerSignatures.MaterialTextureLoad, materialResourceLoadTexFilesDetour));
-            MaterialResourceLoadShpkFilesHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, IntonerSignatures.MaterialShaderLoad, materialResourceLoadShpkFilesDetour));
-            ApricotResourceLoadHook = _hooks.Add(InteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, IntonerSignatures.ApricotLoad, apricotResourceLoadDetour));
-            BgObjectLoadAnimationDataHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, IntonerSignatures.BgObjectAnimationLoad, bgObjectLoadAnimationDataDetour));
-            SharedGroupLayoutResourceLoadHook = _sharedGroupHooks.Add(InteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, IntonerSignatures.SharedGroupLayoutResourceLoadHook, sharedGroupLayoutResourceLoadDetour));
-            LayoutSharedGroupInsertObjectHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, IntonerSignatures.LayoutSharedGroupInsertObject, layoutSharedGroupInsertObjectDetour));
-            ResourceHandleIncRefHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, IntonerSignatures.ResourceHandleIncRef, resourceHandleIncRefDetour));
-            ResourceHandleDestructorHook = _hooks.Add(InteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, IntonerSignatures.ResourceHandleDestructor, resourceHandleDestructorDetour));
-            SchedulerTimelineLoadResourcesHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, IntonerSignatures.SchedulerTimelineLoadResources, schedulerTimelineLoadResourcesDetour));
-            GetCachedScheduleResourceHook = _hooks.Add(InteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, IntonerSignatures.CachedScheduleResource, getCachedScheduleResourceDetour));
+            SharedGroupLayoutResourceLoadHook = _sharedGroupHooks.Add(InteropHookUtility.CreateHook<ResourceEventListener.Delegates.Load>(
+                logger, interop, scanner, IntonerSignatures.SharedGroupLayoutResourceLoadHook, loader.SharedGroupLayoutResourceLoadDetour));
         }
-        catch
+
+        lock (_hooks.RegistrationLock)
         {
-            Dispose();
-            throw;
+            GetResourceSyncHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<GetResourceSyncDelegate>(
+                logger, interop, IntonerSignatures.ResourceSync, loader.GetResourceSyncDetour));
+            GetResourceAsyncHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<GetResourceAsyncDelegate>(
+                logger, interop, IntonerSignatures.ResourceAsync, loader.GetResourceAsyncDetour));
+            ModelResourceLoadHook = _hooks.Add(InteropHookUtility.CreateHook<ResourceHandle.Delegates.Load>(
+                logger, interop, scanner, IntonerSignatures.ModelLoad, loader.ModelResourceLoadDetour));
+            ModelResourceLoadMaterialsHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<ModelResourceHandle.Delegates.LoadMaterials>(
+                logger, interop, IntonerSignatures.ModelResourceLoadMaterials, loader.ModelResourceLoadMaterialsDetour));
+            MaterialResourceLoadTexFilesHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<MaterialResourceHandle.Delegates.LoadTexFiles>(
+                logger, interop, IntonerSignatures.MaterialTextureLoad, loader.MaterialResourceLoadTexFilesDetour));
+            MaterialResourceLoadShpkFilesHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<MaterialResourceHandle.Delegates.LoadShpkFiles>(
+                logger, interop, IntonerSignatures.MaterialShaderLoad, loader.MaterialResourceLoadShpkFilesDetour));
+            ApricotResourceLoadHook = _hooks.Add(InteropHookUtility.CreateHook<ResourceHandle.Delegates.Load>(
+                logger, interop, scanner, IntonerSignatures.ApricotLoad, loader.ApricotResourceLoadDetour));
+            BgObjectLoadAnimationDataHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<SceneBgObject.Delegates.LoadAnimationData>(
+                logger, interop, IntonerSignatures.BgObjectAnimationLoad, loader.BgObjectLoadAnimationDataDetour));
+            LayoutSharedGroupInsertObjectHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<LayoutSharedGroupObject.Delegates.InsertObject>(
+                logger, interop, IntonerSignatures.LayoutSharedGroupInsertObject, loader.LayoutSharedGroupInsertObjectDetour));
+            ResourceHandleIncRefHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<ResourceHandle.Delegates.IncRef>(
+                logger, interop, IntonerSignatures.ResourceHandleIncRef, loader.ResourceHandleIncRefDetour));
+            ResourceHandleDestructorHook = _hooks.Add(InteropHookUtility.CreateHook<ResourceHandleDestructorDelegate>(
+                logger, interop, scanner, IntonerSignatures.ResourceHandleDestructor, loader.ResourceHandleDestructorDetour));
+            SchedulerTimelineLoadResourcesHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<SchedulerTimeline.Delegates.LoadTimelineResources>(
+                logger, interop, IntonerSignatures.SchedulerTimelineLoadResources, loader.SchedulerTimelineLoadResourcesDetour));
+            GetCachedScheduleResourceHook = _hooks.Add(InteropHookUtility.CreateHook<GetCachedScheduleResourceDelegate>(
+                logger, interop, scanner, IntonerSignatures.CachedScheduleResource, loader.GetCachedScheduleResourceDetour));
         }
     }
 
@@ -142,9 +135,6 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
         => GetResourceSyncHook != null
         && GetResourceAsyncHook != null
         && ResourceHandleDestructorHook != null;
-
-    public bool IsDisposed
-        => _sharedGroupHooks.IsDisposed && _hooks.IsDisposed;
 
     public bool EnableSharedGroupLoads()
         => SharedGroupLayoutResourceLoadHook != null && _sharedGroupHooks.Enable();

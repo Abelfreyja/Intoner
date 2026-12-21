@@ -8,6 +8,15 @@ namespace Intoner.Scene;
 /// <summary> world and data center names resolved from the game sheets </summary>
 internal sealed record SceneWorldInfo(ushort Id, string Name, uint DataCenterId, string DataCenterName);
 
+/// <summary> localized weather name and game icon </summary>
+internal sealed record SceneWeatherInfo(byte Id, string Name, uint IconId);
+
+/// <summary> a territory and its display name resolved from the game sheets </summary>
+internal sealed record SceneTerritoryInfo(uint Id, string Name)
+{
+    public string ChoiceLabel { get; } = FormattableString.Invariant($"{Name} (#{Id})");
+}
+
 [StructLayout(LayoutKind.Auto)]
 internal readonly record struct SceneLocationAddress(uint TerritoryId, uint DivisionId, uint WardId, uint HouseId, uint RoomId);
 
@@ -20,8 +29,16 @@ internal readonly record struct SceneLocationScope(
     uint HouseId,
     uint RoomId)
 {
+    [JsonIgnore]
     public bool IsValid => WorldId != 0 && TerritoryId != 0;
+    [JsonIgnore]
     public SceneLocationAddress Address => ObjectHousingAddress.Normalize(new(TerritoryId, DivisionId, WardId, HouseId, RoomId));
+
+    public SceneLocationScope Normalize()
+    {
+        SceneLocationAddress address = Address;
+        return new SceneLocationScope(WorldId, address.TerritoryId, address.DivisionId, address.WardId, address.HouseId, address.RoomId);
+    }
 }
 
 internal sealed record SceneCreationContext
@@ -55,8 +72,11 @@ internal sealed record SceneCreationContext
             RoomId = scope.RoomId,
         };
 
+    [JsonIgnore]
+    public (ObjectWorldSelection? Worlds, SceneLocationAddress Address) LocationKey => (Worlds, Address);
+
     public bool HasSameLocation(SceneCreationContext other)
-        => Address == other.Address && Worlds == other.Worlds;
+        => LocationKey == other.LocationKey;
 
     public bool MatchesLocation(SceneLocationScope current, uint dataCenterId)
         => !HasLocation || current.IsValid && Address == current.Address && Worlds?.Matches(current.WorldId, dataCenterId) == true;

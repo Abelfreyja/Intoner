@@ -1,7 +1,6 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using Intoner.Logging;
 using Intoner.Services.Interop;
 using Microsoft.Extensions.Logging;
@@ -34,8 +33,8 @@ namespace Intoner.Objects.Interop
         private readonly nint _snapVariantOneAddress;
 
         private readonly Lock _trackedInstancesLock = new();
-        private readonly Dictionary<nint, HashSet<nint>> _trackedInstanceGroups = [];
-        private readonly HashSet<nint> _trackedInstances = [];
+        private readonly Dictionary<FurnitureNativeInstance, nint[]> _trackedInstanceGroups = [];
+        private readonly Dictionary<nint, FurnitureNativeInstance> _trackedInstances = [];
 
         private Hook<EmoteManager.Delegates.ExecuteEmote>? _executeEmoteHook;
         private Hook<ResolveSnapDelegate>?  _snapVariantZeroHook;
@@ -83,38 +82,42 @@ namespace Intoner.Objects.Interop
             }
         }
 
-        public void RegisterInstanceTree(nint instance, IReadOnlyList<nint> instances)
+        public void RegisterInstanceTree(FurnitureNativeInstance owner, IReadOnlyList<nint> instances)
         {
-            if (instance == 0)
-            {
-                return;
-            }
-
-            HashSet<nint> trackedAddresses = new(instances);
-
             lock (_trackedInstancesLock)
             {
-                if (IsDisposing)
+                if (IsDisposing || owner.Instance == null)
                 {
                     return;
                 }
 
-                RemoveTrackedGroup(instance);
-                _trackedInstanceGroups[instance] = trackedAddresses;
-                _trackedInstances.UnionWith(trackedAddresses);
+                RemoveTrackedGroup(owner);
+                nint[] addresses = instances.ToArray();
+                _trackedInstanceGroups.Add(owner, addresses);
+                owner.EmoteTargetsDirty = false;
+                foreach (nint address in addresses)
+                {
+                    _trackedInstances[address] = owner;
+                }
             }
         }
 
-        public void UnregisterInstanceTree(SharedGroupLayoutInstance* instance)
+        public void UnregisterInstanceTree(FurnitureNativeInstance owner)
         {
-            if (instance == null)
-            {
-                return;
-            }
-
             lock (_trackedInstancesLock)
             {
-                RemoveTrackedGroup((nint)instance);
+                RemoveTrackedGroup(owner);
+            }
+        }
+
+        public void ForgetInstance(nint address)
+        {
+            lock (_trackedInstancesLock)
+            {
+                if (_trackedInstances.Remove(address, out var owner))
+                {
+                    owner.EmoteTargetsDirty = true;
+                }
             }
         }
 
@@ -140,12 +143,12 @@ namespace Intoner.Objects.Interop
         }
 
         private bool ResolveSnapVariantZeroDetour(nint actor, SnapResult* result)
-            => ResolveSnapDetour(_snapVariantZeroHook, actor, result);
+            => ResolveSnapDetour(in _snapVariantZeroHook, actor, result);
 
         private bool ResolveSnapVariantOneDetour(nint actor, SnapResult* result)
-            => ResolveSnapDetour(_snapVariantOneHook, actor, result);
+            => ResolveSnapDetour(in _snapVariantOneHook, actor, result);
 
-        private bool ResolveSnapDetour(Hook<ResolveSnapDelegate>? hook, nint actor, SnapResult* result)
+        private bool ResolveSnapDetour(in Hook<ResolveSnapDelegate>? hook, nint actor, SnapResult* result)
         {
             using InteropHookCollection.CallbackScope callback = Hooks.EnterCallback();
 
@@ -172,18 +175,22 @@ namespace Intoner.Objects.Interop
         {
             lock (_trackedInstancesLock)
             {
-                return _trackedInstances.Contains(layoutInstance);
+                return _trackedInstances.TryGetValue(layoutInstance, out var owner) && owner.Instance != null;
             }
         }
 
-        private void RemoveTrackedGroup(nint rootInstance)
+        private void RemoveTrackedGroup(FurnitureNativeInstance owner)
         {
-            if (!_trackedInstanceGroups.Remove(rootInstance, out HashSet<nint>? trackedAddresses))
+            if (!_trackedInstanceGroups.Remove(owner, out nint[]? addresses))
             {
                 return;
             }
 
-            _trackedInstances.ExceptWith(trackedAddresses);
+            ICollection<KeyValuePair<nint, FurnitureNativeInstance>> registrations = _trackedInstances;
+            foreach (nint address in addresses)
+            {
+                registrations.Remove(new(address, owner));
+            }
         }
 
         protected override void DisposeCore()

@@ -30,13 +30,14 @@ internal sealed class ObjectLibraryStore : IObjectLibraryStore
 
     private static readonly TimeSpan WatchDebounceDelay = TimeSpan.FromMilliseconds(650);
 
-    private readonly ILogger<ObjectLibraryStore> _logger;
-    private readonly IPluginStoragePaths _paths;
-    private readonly IPluginFileSystem _files;
+    private readonly ILogger<ObjectLibraryStore>  _logger;
+    private readonly IPluginStoragePaths          _paths;
+    private readonly IPluginFileSystem            _files;
     private readonly IObjectFileWatchSubscription _watchSubscription;
     private readonly LocalObjectFileChangeTracker _localChanges;
+
     private readonly Lock _lock = new();
-    private readonly Dictionary<string, ObjectLibraryPrefabDocument> _validPrefabs =
+    private readonly Dictionary<string, ObjectLibraryPrefabFile> _validPrefabs =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _changedPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _unreadableDocuments = new(StringComparer.OrdinalIgnoreCase);
@@ -52,9 +53,9 @@ internal sealed class ObjectLibraryStore : IObjectLibraryStore
         IPluginFileSystem files,
         IObjectFileWatcherService fileWatcherService)
     {
-        _logger = logger;
-        _paths = paths;
-        _files = files;
+        _logger       = logger;
+        _paths        = paths;
+        _files        = files;
         _localChanges = new LocalObjectFileChangeTracker(files, IsLibraryJsonPath);
 
         _files.EnsureDirectory(_paths.ObjectLibraryRootPath);
@@ -260,10 +261,7 @@ internal sealed class ObjectLibraryStore : IObjectLibraryStore
             }
         }
 
-        return _validPrefabs
-            .OrderBy(static entry => entry.Key, StringComparer.OrdinalIgnoreCase)
-            .Select(static entry => new ObjectLibraryPrefabFile(entry.Key, entry.Value))
-            .ToArray();
+        return _validPrefabs.Values.OrderBy(static file => file.Path, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     private void ReloadAllPrefabs()
@@ -299,12 +297,11 @@ internal sealed class ObjectLibraryStore : IObjectLibraryStore
         string normalizedPath = ObjectFilePathUtility.NormalizeFullPath(path);
         if (TryReadDocument(
                 normalizedPath,
-                ObjectLibraryDocuments.DeserializePrefab,
-                document => IsCanonicalPrefabPath(normalizedPath, document.Id)
-                    && ObjectLibraryDocuments.IsValid(document),
-                out ObjectLibraryPrefabDocument? document))
+                json => ObjectLibraryDocuments.ReadPrefab(normalizedPath, ObjectLibraryDocuments.DeserializePrefab(json)),
+                file => IsCanonicalPrefabPath(normalizedPath, file.Prefab.Id),
+                out ObjectLibraryPrefabFile? prefab))
         {
-            _validPrefabs[normalizedPath] = document;
+            _validPrefabs[normalizedPath] = prefab;
             return;
         }
 

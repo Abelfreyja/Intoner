@@ -34,6 +34,38 @@ internal readonly record struct InspectorAxes(float? X, float? Y, float? Z)
     }
 }
 
+internal sealed record InspectorMultiSelection(
+    InspectorTransformTargets Transforms,
+    InspectorTransformTargets? Pivots,
+    InspectorSelection<ObjectSnapshot>? Objects,
+    InspectorSelection<ObjectSnapshot>[] Kinds,
+    EditorBadge[] Badges)
+{
+    public bool GroupsOnly => Objects is null;
+}
+
+internal static class InspectorSelection
+{
+    public static bool TryGet<TItem, T>(IReadOnlyList<TItem> items, Func<TItem, T> read, out T value, IEqualityComparer<T>? comparer = null)
+    {
+        if (items.Count == 0)
+        {
+            value = default!;
+            return false;
+        }
+
+        comparer ??= EqualityComparer<T>.Default;
+        value = read(items[0]);
+        for (int i = 1; i < items.Count; ++i)
+        {
+            if (!comparer.Equals(value, read(items[i])))
+                return false;
+        }
+
+        return true;
+    }
+}
+
 /// <summary> the snapshots represented by a field and its checked undoable edit </summary>
 internal sealed class InspectorSelection<TItem>(IReadOnlyList<TItem> items, IHistoryCoordinator history) where TItem : ObjectSceneItemSnapshot
 {
@@ -76,23 +108,7 @@ internal sealed class InspectorSelection<TItem>(IReadOnlyList<TItem> items, IHis
         => ReferenceEquals(this, other) || other is not null && Items.SequenceEqual(other.Items);
 
     public bool TryGet<T>(Func<TItem, T> read, out T value, IEqualityComparer<T>? comparer = null)
-    {
-        if (Items.Count == 0)
-        {
-            value = default!;
-            return false;
-        }
-
-        comparer ??= EqualityComparer<T>.Default;
-        value = read(Items[0]);
-        for (int i = 1; i < Items.Count; ++i)
-        {
-            if (!comparer.Equals(value, read(Items[i])))
-                return false;
-        }
-
-        return true;
-    }
+        => InspectorSelection.TryGet(Items, read, out value, comparer);
 
     public void Apply(string title, Func<TItem, TItem> update, SceneHistoryKind kind = SceneHistoryKind.Appearance)
         => history.TryApplySceneItemUpdate(kind, title, Items, update);

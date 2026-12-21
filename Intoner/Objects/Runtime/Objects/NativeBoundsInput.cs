@@ -1,3 +1,4 @@
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using Intoner.Objects.Interop;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -6,57 +7,73 @@ using SceneBgObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.BgObject;
 
 namespace Intoner.Objects.Runtime;
 
+internal enum NativeBoundsChange
+{
+    None,
+    Geometry,
+    Resource,
+}
+
 [StructLayout(LayoutKind.Auto)]
 internal struct NativeBoundsInput
 {
-    public readonly nint Graphics;
-    public readonly nint ModelResourceHandle;
-    private readonly Vector3 _position;
-    private readonly Quaternion _rotation;
-    private readonly Vector3 _scale;
-    private readonly Vector3 _min;
-    private readonly Vector3 _max;
+    private nint _graphics;
+    private nint _model;
+    private Vector3 _position;
+    private Quaternion _rotation;
+    private Vector3 _scale;
+    private Vector3 _min;
+    private Vector3 _max;
 
-    private NativeBoundsInput(nint graphics, nint modelResourceHandle, Vector3 position, Quaternion rotation, Vector3 scale, Vector3 min, Vector3 max)
-    {
-        Graphics = graphics;
-        ModelResourceHandle = modelResourceHandle;
-        _position = position;
-        _rotation = rotation;
-        _scale = scale;
-        _min = min;
-        _max = max;
-    }
+    public bool ObserveTransform(in Transform transform)
+        => UpdateTransform(transform.Translation, transform.Rotation, transform.Scale);
 
-    public bool ObserveTransform(Vector3 position, Quaternion rotation, Vector3 scale)
+    public unsafe bool TryObserve(SceneBgObject* graphics, out NativeBoundsChange change)
     {
-        bool changed = Graphics != 0 || ModelResourceHandle != 0
-            || !_position.Equals(position) || !_rotation.Equals(rotation) || !_scale.Equals(scale);
-        if (changed)
+        AxisAlignedBounds* bounds = BgObjectSceneInterop.GetModelBounds(graphics);
+
+        if (bounds == null)
         {
-            this = new NativeBoundsInput(0, 0, position, rotation, scale, default, default);
-        }
-        return changed;
-    }
+            change = _graphics == 0 ? NativeBoundsChange.None : NativeBoundsChange.Resource;
 
-    public unsafe bool TryObserve(SceneBgObject* graphics, out bool changed)
-    {
-        if (!BgObjectSceneInterop.IsModelLoaded(graphics) || graphics->ModelResourceHandle->AxisAlignedBounds == null)
-        {
-            this = default;
-            changed = true;
+            if (change == NativeBoundsChange.Resource)
+                this = default;
+
             return false;
         }
 
-        AxisAlignedBounds* bounds = graphics->ModelResourceHandle->AxisAlignedBounds;
-        changed = Graphics != (nint)graphics || ModelResourceHandle != (nint)graphics->ModelResourceHandle
-            || !_position.Equals(graphics->Position) || !_rotation.Equals(graphics->Rotation)
-            || !_scale.Equals(graphics->Scale) || !_min.Equals(bounds->Min) || !_max.Equals(bounds->Max);
-        if (changed)
+        nint model = (nint)graphics->ModelResourceHandle;
+        bool moved = UpdateTransform(graphics->Position, graphics->Rotation, graphics->Scale);
+
+        if (_graphics != (nint)graphics || _model != model)
         {
-            this = new NativeBoundsInput((nint)graphics, (nint)graphics->ModelResourceHandle,
-                graphics->Position, graphics->Rotation, graphics->Scale, bounds->Min, bounds->Max);
+            _graphics = (nint)graphics;
+            _model = model;
+            change = NativeBoundsChange.Resource;
         }
+        else if (moved || _min != (Vector3)bounds->Min || _max != (Vector3)bounds->Max)
+        {
+            change = NativeBoundsChange.Geometry;
+        }
+        else
+        {
+            change = NativeBoundsChange.None;
+            return true;
+        }
+
+        _min = bounds->Min;
+        _max = bounds->Max;
+        return true;
+    }
+
+    private bool UpdateTransform(Vector3 position, Quaternion rotation, Vector3 scale)
+    {
+        if (_position == position && _rotation == rotation && _scale == scale)
+            return false;
+
+        _position = position;
+        _rotation = rotation;
+        _scale = scale;
         return true;
     }
 }

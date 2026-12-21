@@ -50,18 +50,14 @@ internal sealed class EditorColumnPanel
         float gap = EditorLayout.Scaled(8f);
         float available = right - gap - layout.TextStartX;
         float titleWidth = ImGui.CalcTextSize(title).X;
-        float badgeWidth = badges.Sum(EditorBadgeRenderer.MeasureWidth);
+        var group = new EditorBadgeRenderer(badges);
 
-        if (compactBadges is not null && titleWidth + gap + badgeWidth > available)
-        {
-            badges = compactBadges;
-            badgeWidth = badges.Sum(EditorBadgeRenderer.MeasureWidth);
-        }
+        if (compactBadges is not null && titleWidth + gap + group.Width > available)
+            group = new(compactBadges);
 
-        float badgeLeft = layout.TextStartX + MathF.Min(titleWidth, MathF.Max(1f, available - gap - badgeWidth)) + gap;
-        EditorBadgeRenderer.DrawAt(ImGui.GetWindowDrawList(), badges, badgeLeft,
-            layout.Min.Y + (layout.Height - EditorBadgeRenderer.Height) * 0.5f,
-            maxRight: right - gap, panelSurface: true);
+        float badgeLeft = layout.TextStartX + MathF.Min(titleWidth, MathF.Max(1f, available - gap - group.Width)) + gap;
+        group.DrawAt(ImGui.GetWindowDrawList(), new(badgeLeft, layout.Min.Y + (layout.Height - EditorBadgeRenderer.Height) * 0.5f),
+            right - gap - badgeLeft, EditorBadgeRenderer.Frame.Panel);
         return badgeLeft;
     }
 

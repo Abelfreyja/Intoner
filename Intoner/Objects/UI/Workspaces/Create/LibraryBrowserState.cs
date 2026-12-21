@@ -6,7 +6,7 @@ namespace Intoner.Objects.UI;
 
 internal sealed class LibraryBrowserState
 {
-    public EditorSelectionService Selection { get; } = new();
+    public OrderedSelection<Guid> Selection { get; } = new();
     public string Filter = string.Empty;
     public string KindFilter = string.Empty;
     private readonly HashSet<Guid> _expandedGroups = [];
@@ -48,7 +48,7 @@ internal sealed class LibraryBrowserState
         }
 
         _revision = library.Revision;
-        _ = Selection.TryPrune(library.Entries.Select(static entry => entry.Id).ToHashSet());
+        Selection.TryPrune(library, static (snapshot, id) => ObjectLibraryQuery.FindEntry(snapshot, id) is not null);
         HashSet<Guid> groupIds = library.Folders.Select(static folder => folder.Id)
             .Concat(library.Prefabs.Select(static prefab => prefab.Id))
             .ToHashSet();
@@ -77,16 +77,14 @@ internal sealed class LibraryBrowserState
             groupId = group.ParentFolderId;
         }
 
-        _ = Selection.TrySelect(entry.Id, toggleSelection: false);
+        Selection.TrySelect(entry.Id);
     }
 
     public void RevealPastedGroup(ObjectLibraryPasteResult result)
     {
         ClearFilters();
         SetExpanded(result.Group.Id, true);
-        _ = result.EntryIds.Count > 0
-            ? Selection.TryReplaceSelection(result.EntryIds)
-            : Selection.TryClear();
+        Selection.TryReplace(result.EntryIds);
     }
 
     private void ClearFilters()

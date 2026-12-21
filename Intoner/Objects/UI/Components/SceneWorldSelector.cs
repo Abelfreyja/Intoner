@@ -288,8 +288,8 @@ namespace Intoner.Objects.UI.Components
 
             bool? allDataCenters = AllDataCentersState;
 
-            if (EditorContextMenu.DrawChoice("allDataCenters", "All data centers", allDataCenters,
-                    ThemeColors.AccentPrimary, closeOnActivation: false))
+            if (EditorContextMenu.DrawCheckbox("allDataCenters", "All data centers", allDataCenters,
+                    ThemeColors.AccentPrimary))
             {
                 SelectAllDataCenters(allDataCenters != true);
                 changed = true;
@@ -325,8 +325,8 @@ namespace Intoner.Objects.UI.Components
                 {
                     bool? included = GetWorldState(world);
 
-                    if (EditorContextMenu.DrawChoice(world.Name, world.Name, included,
-                            ThemeColors.AccentPrimary, closeOnActivation: false))
+                    if (EditorContextMenu.DrawCheckbox(world.Name, world.Name, included,
+                            ThemeColors.AccentPrimary))
                     {
                         SelectWorld(world.Id, included != true);
                         changed = true;

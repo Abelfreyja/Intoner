@@ -1,5 +1,6 @@
-using Intoner.Scene;
 using Intoner.Objects.Models;
+using Intoner.Objects.Runtime;
+using Intoner.Scene;
 
 namespace Intoner.Objects.UI.Services;
 
@@ -10,361 +11,170 @@ internal enum EditorSelectionRole
     Primary,
 }
 
+internal readonly record struct SelectionRestoreContext(ISceneItemService Items, IObjectSceneView Scene);
+
+/// <summary> connects an ordered selection to editor history </summary>
+internal interface IEditorSelection
+{
+    /// <summary> raised after the selection changes </summary>
+    event Action? Changed;
+
+    /// <summary> number of selected entries </summary>
+    int Count { get; }
+
+    /// <summary> clears the current selection and publishes the change </summary>
+    bool TryClear();
+
+    /// <summary> clears the previous selection when another one becomes active </summary>
+    void ClearSilently();
+
+    /// <summary> captures the selected ids in order </summary>
+    SceneSelectionSnapshot Capture();
+
+    /// <summary> selects the entries of this kind in a paste or prefab placement, if any </summary>
+    SceneSelectionSnapshot ForPlacement(Guid? layoutId, ObjectSceneContent content);
+
+    /// <summary> restores a matching snapshot, filtering unavailable entries during history replay </summary>
+    bool TryRestore(SceneSelectionSnapshot snapshot, SelectionRestoreContext? context);
+}
+
 internal sealed class EditorSelectionService
 {
-    private readonly HashSet<Guid> _selectedIds = [];
-    private readonly List<Guid> _selectionOrder = [];
-    private readonly Dictionary<Guid, Guid[]> _groupMembers = [];
-    private readonly Dictionary<Guid, Guid> _memberGroups = [];
-    private Guid? _rangeAnchorId;
-    private int _revision = 1;
+    private readonly IEditorSelection[] _selections;
+    private IEditorSelection? _active;
 
-    /// <summary> gets the selected item ids in selection order </summary>
-    public IReadOnlyList<Guid> SelectedItemIds => _selectionOrder;
+    public SceneItemSelection Items { get; } = new();
+    public SceneEnvironmentSelection Environments { get; } = new();
+    public int Revision { get; private set; } = 1;
 
-    /// <summary> gets the primary selected item id </summary>
-    public Guid? PrimaryItemId => _selectionOrder.Count > 0
-        ? _selectionOrder[^1]
-        : null;
+    public event Action? Changed;
 
-    /// <summary> gets the selected item count </summary>
-    public int Count => _selectionOrder.Count;
-
-    /// <summary> gets whether any item is selected </summary>
-    public bool HasSelection => _selectionOrder.Count > 0;
-
-    /// <summary> gets the current selection revision </summary>
-    public int Revision => _revision;
-
-    /// <summary> checks whether the item itself was selected </summary>
-    public bool IsExplicitlySelected(Guid id) => _selectedIds.Contains(id);
-
-    /// <summary> checks whether one item id is selected </summary>
-    /// <param name="id">the item id to check</param>
-    /// <returns>true when the item is selected</returns>
-    public bool Contains(Guid id)
-        => _selectedIds.Contains(id)
-        || _memberGroups.TryGetValue(id, out Guid groupId) && _selectedIds.Contains(groupId);
-
-    /// <summary> updates selection membership from the current persistent scene </summary>
-    public void UpdateGroups(IReadOnlyList<SceneItemSnapshot> items)
+    public EditorSelectionService()
     {
-        _groupMembers.Clear();
-        _memberGroups.Clear();
-        ILookup<Guid?, ObjectSnapshot> members = items.OfType<ObjectSnapshot>()
-            .Where(static snapshot => snapshot.GroupId.HasValue)
-            .ToLookup(static snapshot => snapshot.GroupId);
-        foreach (Guid groupId in items.OfType<SceneGroupSnapshot>().Select(static group => group.Id))
-        {
-            Guid[] ids = members[groupId].Select(static snapshot => snapshot.Id).ToArray();
-            _groupMembers.Add(groupId, ids);
-            foreach (Guid id in ids)
-                _memberGroups.Add(id, groupId);
-        }
-
-        Guid[] normalized = _selectionOrder.Where(id => !_memberGroups.TryGetValue(id, out Guid groupId)
-            || !_selectedIds.Contains(groupId)).ToArray();
-        TryApplySelection(normalized);
+        _selections = [Items, Environments];
+        foreach (var selection in _selections)
+            selection.Changed += () => OnChanged(selection);
     }
 
-    /// <summary> resolves a world selection hit to its editing group while list children remain individually selectable </summary>
+    public SceneSelectionSnapshot Capture()
+        => _active is { Count: > 0 } ? _active.Capture() : SceneSelectionSnapshot.Empty;
+
+    public SceneSelectionSnapshot ForPlacement(Guid? layoutId, ObjectSceneContent content)
+    {
+        foreach (var selection in _selections)
+        {
+            var snapshot = selection.ForPlacement(layoutId, content);
+
+            if (snapshot != SceneSelectionSnapshot.Empty)
+                return snapshot;
+        }
+
+        return SceneSelectionSnapshot.Empty;
+    }
+
+    public bool TryClear()
+        => _active?.TryClear() == true;
+
+    public void Apply(SceneSelectionSnapshot snapshot, SelectionRestoreContext? context = null)
+    {
+        foreach (var selection in _selections)
+        {
+            if (!selection.TryRestore(snapshot, context))
+                continue;
+
+            if (selection.Count == 0)
+                TryClear();
+
+            return;
+        }
+
+        TryClear();
+    }
+
+    private void OnChanged(IEditorSelection selection)
+    {
+        if (!ReferenceEquals(selection, _active))
+            _active?.ClearSilently();
+
+        _active = selection;
+        ++Revision;
+        Changed?.Invoke();
+    }
+}
+
+internal sealed class SceneItemSelection : OrderedSelection<Guid>, IEditorSelection
+{
+    private EditorSceneGroups _groups = EditorSceneGroups.Empty;
+
+    public SceneSelectionSnapshot Capture()
+        => SceneSelectionSnapshot.ForItems(Ids);
+
+    public SceneSelectionSnapshot ForPlacement(Guid? layoutId, ObjectSceneContent content)
+        => content.Objects.Count == 0 && content.Groups.Count == 0 ? SceneSelectionSnapshot.Empty
+            : SceneSelectionSnapshot.ForItems(content.Objects.Where(static item => !item.Locked && item.GroupId is null)
+                .Select(static item => item.Id).Concat(content.Groups.Where(static group => !group.Locked).Select(static group => group.Id)));
+
+    public bool TryRestore(SceneSelectionSnapshot snapshot, SelectionRestoreContext? context)
+    {
+        if (snapshot is not SceneSelectionSnapshot.Items { Ids: var ids })
+            return false;
+
+        if (context is { } history)
+        {
+            var items = history.Items.GetPlacedItemsById();
+            TryReplace(ids.Where(id => IsSelectable(items, id)));
+        }
+        else
+        {
+            TryReplace(ids);
+        }
+
+        return true;
+    }
+
+    public static bool IsSelectable(IReadOnlyDictionary<Guid, SceneItemSnapshot> items, Guid id)
+        => items.TryGetValue(id, out var item) && !item.Locked;
+
+    public void UpdateGroups(EditorSceneGroups groups)
+    {
+        _groups = groups;
+        TryPrune(this, static (selection, id) => !selection._groups.TryGetOwner(id, out Guid owner) || !selection.Contains(owner));
+    }
+
     public Guid ResolveWorldSelectionId(Guid id)
-        => _memberGroups.GetValueOrDefault(id, id);
+        => _groups.TryGetOwner(id, out Guid owner) ? owner : id;
+
+    public override bool Includes(Guid id) => GetRole(id) != EditorSelectionRole.None;
 
     public EditorSelectionRole GetRole(Guid id)
     {
-        if (id == PrimaryItemId || _memberGroups.TryGetValue(id, out Guid groupId) && groupId == PrimaryItemId)
+        if (Count == 0)
+            return EditorSelectionRole.None;
+
+        if (!Contains(id))
         {
-            return EditorSelectionRole.Primary;
+            if (!_groups.TryGetOwner(id, out Guid owner) || !Contains(owner))
+                return EditorSelectionRole.None;
+
+            id = owner;
         }
 
-        return Contains(id) ? EditorSelectionRole.Secondary : EditorSelectionRole.None;
+        return id == Primary ? EditorSelectionRole.Primary : EditorSelectionRole.Secondary;
     }
 
-    /// <summary> selects one item or toggles it into the current selection </summary>
-    /// <param name="id">the item id to select</param>
-    /// <param name="toggleSelection">whether to toggle instead of replacing the selection</param>
-    /// <returns>true when the selection changed</returns>
-    public bool TrySelect(Guid id, bool toggleSelection)
+    private protected override void RemoveConflicts(Guid id)
     {
-        _rangeAnchorId = id;
-        return toggleSelection
-            ? TryToggleSelection(id)
-            : TrySelectOnly(id);
-    }
+        if (_groups.Items.Count == 0)
+            return;
 
-    /// <summary> selects the visible range between the anchor and one item </summary>
-    /// <param name="id">the range endpoint to select</param>
-    /// <param name="orderedItemIds">the selectable item ids in visible row order</param>
-    /// <param name="preserveSelection">whether to add the range to the current selection</param>
-    /// <returns>true when the selection changed</returns>
-    public bool TrySelectRange(Guid id, IReadOnlyList<Guid> orderedItemIds, bool preserveSelection)
-    {
-        var targetIndex = IndexOf(orderedItemIds, id);
-        var anchorIndex = _rangeAnchorId.HasValue
-            ? IndexOf(orderedItemIds, _rangeAnchorId.Value)
-            : -1;
-        if (targetIndex < 0)
+        if (_groups.TryGetOwner(id, out Guid owner))
         {
-            return false;
+            Exclude(owner);
+            return;
         }
 
-        if (anchorIndex < 0)
-        {
-            _rangeAnchorId = id;
-            return TrySelectOnly(id);
-        }
-
-        return TryApplySelection(BuildRangeSelectionOrder(orderedItemIds, anchorIndex, targetIndex, id, preserveSelection));
-    }
-
-    /// <summary> focuses an unselected item without collapsing an existing selection that contains it </summary>
-    /// <param name="id">the item that opened the context menu</param>
-    /// <returns>true when the selection changed</returns>
-    public bool TrySelectForContextMenu(Guid id)
-    {
-        if (Contains(id))
-        {
-            return false;
-        }
-
-        _rangeAnchorId = id;
-        return TrySelectOnly(id);
-    }
-
-    /// <summary> replaces the current selection with the given ids </summary>
-    /// <param name="itemIds">the ids to select</param>
-    /// <returns>true when the selection changed</returns>
-    public bool TryReplaceSelection(IEnumerable<Guid> itemIds)
-    {
-        List<Guid> ids = itemIds.Distinct().ToList();
-        _rangeAnchorId = ids.Count > 0 ? ids[^1] : null;
-        return TryApplySelection(ids);
-    }
-
-    /// <summary> toggles distinct ids in one selection update while retaining the order of unaffected items </summary>
-    /// <param name="itemIds"> the ids to toggle, in selection order </param>
-    /// <returns> true when the selection changed </returns>
-    public bool TryToggleSelection(IEnumerable<Guid> itemIds)
-    {
-        List<Guid> toggledIds = itemIds.Distinct().ToList();
-        if (toggledIds.Count == 0)
-        {
-            return false;
-        }
-
-        HashSet<Guid> toggledSet = new(toggledIds);
-        List<Guid> nextIds = new(_selectionOrder.Count + toggledIds.Count);
-        nextIds.AddRange(_selectionOrder.Where(id => !toggledSet.Contains(id)));
-        nextIds.AddRange(toggledIds.Where(id => !_selectedIds.Contains(id)));
-
-        _rangeAnchorId = nextIds.Count > 0 ? nextIds[^1] : null;
-        return TryApplySelection(nextIds);
-    }
-
-    /// <summary> clears the current selection </summary>
-    /// <returns>true when the selection changed</returns>
-    public bool TryClear()
-    {
-        _rangeAnchorId = null;
-        if (_selectionOrder.Count == 0)
-        {
-            return false;
-        }
-
-        return ApplySelection([]);
-    }
-
-    /// <summary> removes selected ids that are no longer valid </summary>
-    /// <param name="validItemIds">the ids that can remain selected</param>
-    /// <returns>true when the selection changed</returns>
-    public bool TryPrune(IReadOnlySet<Guid> validItemIds)
-    {
-        if (_rangeAnchorId.HasValue && !validItemIds.Contains(_rangeAnchorId.Value))
-        {
-            _rangeAnchorId = null;
-        }
-
-        var changed = false;
-        for (var index = _selectionOrder.Count - 1; index >= 0; --index)
-        {
-            var id = _selectionOrder[index];
-            if (validItemIds.Contains(id))
-            {
-                continue;
-            }
-
-            _selectionOrder.RemoveAt(index);
-            _selectedIds.Remove(id);
-            changed = true;
-        }
-
-        if (changed)
-        {
-            IncrementRevision();
-        }
-
-        return changed;
-    }
-
-    /// <summary> resolves selected snapshots in order, including all members of each group </summary>
-    /// <param name="itemLookup">the snapshot lookup keyed by id</param>
-    /// <param name="activeItems">current snapshots to prefer for items present in the lookup</param>
-    /// <returns>the resolved selected snapshots in selection order</returns>
-    public List<SceneItemSnapshot> ResolveSelectedItems(IReadOnlyDictionary<Guid, SceneItemSnapshot> itemLookup,
-        IReadOnlyDictionary<Guid, SceneItemSnapshot>? activeItems = null)
-    {
-        var selectedItems = new List<SceneItemSnapshot>(Count);
-        foreach (Guid id in _selectionOrder)
-        {
-            if (!itemLookup.TryGetValue(id, out SceneItemSnapshot? snapshot))
-            {
-                continue;
-            }
-            if (_groupMembers.TryGetValue(id, out Guid[]? members))
-            {
-                int start = selectedItems.Count;
-                foreach (Guid member in members)
-                {
-                    if (!itemLookup.TryGetValue(member, out SceneItemSnapshot? memberSnapshot))
-                        break;
-                    selectedItems.Add(Current(memberSnapshot));
-                }
-                if (selectedItems.Count - start != members.Length)
-                {
-                    selectedItems.RemoveRange(start, selectedItems.Count - start);
-                    continue;
-                }
-            }
-            selectedItems.Add(Current(snapshot));
-        }
-
-        return selectedItems;
-
-        SceneItemSnapshot Current(SceneItemSnapshot placed) => activeItems?.GetValueOrDefault(placed.Id) ?? placed;
-    }
-
-    private bool TrySelectOnly(Guid id)
-        => !HasSingleSelection(id) && ApplySelection([id]);
-
-    private bool TryToggleSelection(Guid id)
-        => _selectedIds.Contains(id)
-            ? TryRemoveSelectedId(id)
-            : TryAddSelectedId(id);
-
-    private bool TryAddSelectedId(Guid id)
-    {
-        RemoveOverlappingSelection(id, _selectedIds, _selectionOrder);
-        if (!_selectedIds.Add(id))
-        {
-            return false;
-        }
-
-        _selectionOrder.Add(id);
-        IncrementRevision();
-        return true;
-    }
-
-    private bool TryRemoveSelectedId(Guid id)
-    {
-        if (!_selectedIds.Remove(id))
-        {
-            return false;
-        }
-
-        _selectionOrder.Remove(id);
-        IncrementRevision();
-        return true;
-    }
-
-    private bool TryApplySelection(IReadOnlyList<Guid> ids)
-    {
-        List<Guid> normalized = new(ids.Count);
-        HashSet<Guid> selected = [];
-        foreach (Guid id in ids)
-        {
-            RemoveOverlappingSelection(id, selected, normalized);
-            if (selected.Add(id))
-                normalized.Add(id);
-        }
-
-        return !_selectionOrder.SequenceEqual(normalized) && ApplySelection(normalized);
-    }
-
-    private bool ApplySelection(IReadOnlyList<Guid> ids)
-    {
-        _selectedIds.Clear();
-        _selectionOrder.Clear();
-        for (var index = 0; index < ids.Count; ++index)
-        {
-            var id = ids[index];
-            _selectedIds.Add(id);
-            _selectionOrder.Add(id);
-        }
-
-        IncrementRevision();
-        return true;
-    }
-
-    private void RemoveOverlappingSelection(Guid id, HashSet<Guid> selected, List<Guid> order)
-    {
-        if (_memberGroups.TryGetValue(id, out Guid groupId) && selected.Remove(groupId))
-        {
-            order.Remove(groupId);
-        }
-        if (_groupMembers.TryGetValue(id, out Guid[]? members))
-        {
-            bool removed = false;
-            foreach (Guid member in members)
-                removed |= selected.Remove(member);
-            if (removed)
-                order.RemoveAll(member => _memberGroups.TryGetValue(member, out Guid owner) && owner == id);
-        }
-    }
-
-    private void IncrementRevision()
-        => _revision++;
-
-    private bool HasSingleSelection(Guid id)
-        => _selectionOrder.Count == 1 && _selectionOrder[0] == id;
-
-    private List<Guid> BuildRangeSelectionOrder(
-        IReadOnlyList<Guid> orderedItemIds,
-        int anchorIndex,
-        int targetIndex,
-        Guid targetId,
-        bool preserveSelection)
-    {
-        var nextIds = preserveSelection
-            ? new List<Guid>(_selectionOrder)
-            : [];
-        var nextSet = new HashSet<Guid>(nextIds);
-        var startIndex = Math.Min(anchorIndex, targetIndex);
-        var endIndex = Math.Max(anchorIndex, targetIndex);
-        for (var index = startIndex; index <= endIndex; ++index)
-        {
-            var id = orderedItemIds[index];
-            if (nextSet.Add(id))
-            {
-                nextIds.Add(id);
-            }
-        }
-
-        nextIds.Remove(targetId);
-        nextIds.Add(targetId);
-        return nextIds;
-    }
-
-    private static int IndexOf(IReadOnlyList<Guid> ids, Guid id)
-    {
-        for (var index = 0; index < ids.Count; ++index)
-        {
-            if (ids[index] == id)
-            {
-                return index;
-            }
-        }
-
-        return -1;
+        var members = _groups.Members(id);
+        for (int i = 0; i < members.Count; ++i)
+            Exclude(members[i].Id);
     }
 }

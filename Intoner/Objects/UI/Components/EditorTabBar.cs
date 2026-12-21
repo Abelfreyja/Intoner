@@ -50,14 +50,20 @@ namespace Intoner.Objects.UI.Components
                 _startIndex = selectedIndex - capacity + 1;
 
             float tabWidth = MathF.Max(1f, (tabSpace - gap * (capacity - 1)) / capacity);
-            int segmentCount = capacity + (overflow ? 1 : 0);
+            var segments = new EditorSegmentedControl(capacity + (overflow ? 1 : 0), EditorSegmentStyle.Emphasized) { Rounding = 4f };
+
             for (int index = 0; index < capacity; ++index)
             {
                 Tab tab = tabs[_startIndex + index];
                 ImGui.SetCursorScreenPos(new Vector2(start.X + index * (tabWidth + gap), start.Y));
-                if (EditorSegmentedControl.DrawSegment(tab.Id, tab.Icon, tab.Label, tab.Count,
-                        string.Equals(tab.Id, selectedId, StringComparison.Ordinal), tab.Enabled, tab.Label, tab.Accent ?? accent,
-                        new Vector2(tabWidth, Height), index, segmentCount, rounding: 4f, showSelectionIndicator: false, background: EditorSegmentBackground.Emphasized))
+                if (segments.Draw(index, new(tabWidth, Height), new(tab.Id, tab.Accent ?? accent, tab.Label)
+                    {
+                        Icon = tab.Icon,
+                        Count = tab.Count,
+                        Selected = string.Equals(tab.Id, selectedId, StringComparison.Ordinal),
+                        Enabled = tab.Enabled,
+                        Tooltip = tab.Label,
+                    }))
                     selectedId = tab.Id;
             }
 
@@ -72,15 +78,18 @@ namespace Intoner.Objects.UI.Components
                 }
 
                 ImGui.SetCursorScreenPos(new Vector2(start.X + width - pickerWidth, start.Y));
-                bool open = EditorSegmentedControl.DrawSegment("overflow", FontAwesomeIcon.ChevronDown,
-                    _overflowLabel, null, ImGui.IsPopupOpen("overflowMenu"), true,
-                    "All tabs", accent, new Vector2(pickerWidth, Height), capacity, segmentCount,
-                    rounding: 4f, showSelectionIndicator: false, background: EditorSegmentBackground.Emphasized);
+                bool open = segments.Draw(capacity, new(pickerWidth, Height), new("overflow", accent, _overflowLabel)
+                {
+                    Icon = FontAwesomeIcon.ChevronDown,
+                    Selected = ImGui.IsPopupOpen("overflowMenu"),
+                    Tooltip = "All tabs",
+                });
                 selectedId = _overflowMenu.Draw("overflowMenu", tabs, selectedId, open, start, start + new Vector2(width, Height),
-                    accent, searchHint, static (tab, selected, rowAccent, rowHeight) => EditorContextMenu.DrawItem(
-                        tab.Icon, tab.Label, selected, tab.Enabled, tab.Id,
-                        selected && !tab.Accent.HasValue ? rowAccent : null, constrainWidth: true,
-                        badges: tab.Badges, accent: tab.Accent, height: rowHeight));
+                    accent, searchHint, static (tab, selected, rowAccent, rowHeight) => new EditorContextMenu.Item(tab.Icon, tab.Label)
+                    {
+                        Id = tab.Id, Selected = selected, Enabled = tab.Enabled, Height = rowHeight,
+                        Color = selected && !tab.Accent.HasValue ? rowAccent : null, Badges = tab.Badges, Accent = tab.Accent,
+                    }.DrawInList(closeOnActivation: true));
             }
 
             ImGui.SetCursorScreenPos(start + new Vector2(0f, Height));

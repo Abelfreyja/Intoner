@@ -49,10 +49,11 @@ internal readonly ref struct ModelPropertyEditor<TModel>(ref TModel model, Edito
     private readonly ref TModel _model = ref model;
     public TModel Model => _model;
 
-    public void Apply<TValue>(ModelProperty<TModel, TValue> property, TValue value, bool immediate = false)
+    public void Apply<TValue>(ModelProperty<TModel, TValue> property, TValue value, bool immediate = false, uint controlId = 0)
     {
         _model = property.Write(_model, value);
-        onChanged?.Invoke(property.EditId, property.IndividualHistoryTitle?.Invoke(value) ?? property.HistoryTitle, _model, immediate);
+        onChanged?.Invoke(controlId == 0 ? property.EditId : $"{property.EditId}:{controlId}",
+            property.IndividualHistoryTitle?.Invoke(value) ?? property.HistoryTitle, _model, immediate);
     }
 
     public void Path(ModelProperty<TModel, string> property)
@@ -102,8 +103,8 @@ internal readonly ref struct ModelPropertyEditor<TModel>(ref TModel model, Edito
     {
         var property = row.Property;
         Vector4 value = property.Read(_model);
-        if (colors.Draw(property.EditId, property.Label, ref value, out bool applied, row.Alpha, row.MaxComponent))
-            Apply(property, value, applied);
+        if (colors.Draw(property.EditId, property.Label, ref value, out uint pickerEditId, row.Alpha, row.MaxComponent))
+            Apply(property, value, controlId: pickerEditId);
     }
 }
 

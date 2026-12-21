@@ -17,6 +17,8 @@ namespace Intoner.Services.Interop
         protected InteropHookCollection Hooks { get; }
         protected bool IsDisposing => Volatile.Read(ref _disposing) != 0;
         protected virtual bool RequiresFrameworkDisposal => true;
+        protected virtual bool HooksDisposed => Hooks.IsDisposed;
+        private bool NeedsFrameworkDisposal => _startupTask is not null && RequiresFrameworkDisposal && !HooksDisposed;
 
         protected FrameworkNativeService(IFramework framework, ILogger logger)
         {
@@ -63,7 +65,7 @@ namespace Intoner.Services.Interop
 
             lock (_lifecycleLock)
             {
-                if (_startupTask is not null && !Hooks.IsDisposed && RequiresFrameworkDisposal && !_framework.IsInFrameworkUpdateThread)
+                if (NeedsFrameworkDisposal && !_framework.IsInFrameworkUpdateThread)
                 {
                     throw new InvalidOperationException("use DisposeAsync to release native hooks off the framework thread");
                 }
@@ -80,11 +82,9 @@ namespace Intoner.Services.Interop
             {
                 Volatile.Write(ref _disposing, 1);
 
-                if (_disposalTask is null || (_disposalTask.IsCompleted && (_disposalTask.IsFaulted || !Hooks.IsDisposed)))
+                if (_disposalTask is null || (_disposalTask.IsCompleted && (_disposalTask.IsFaulted || !HooksDisposed)))
                 {
-                    _disposalTask = _startupTask is null || Hooks.IsDisposed || !RequiresFrameworkDisposal
-                        ? Invoke(DisposeService)
-                        : RunOnFrameworkThread(DisposeService);
+                    _disposalTask = NeedsFrameworkDisposal ? RunOnFrameworkThread(DisposeService) : Invoke(DisposeService);
                 }
 
                 disposalTask = _disposalTask;
@@ -113,7 +113,10 @@ namespace Intoner.Services.Interop
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    InitializeCore();
+                    lock (Hooks.RegistrationLock)
+                    {
+                        InitializeCore();
+                    }
                 }
                 catch
                 {

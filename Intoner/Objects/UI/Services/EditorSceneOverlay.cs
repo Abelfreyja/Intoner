@@ -17,16 +17,17 @@ namespace Intoner.Objects.UI;
 
 internal sealed class EditorSceneOverlay
 {
-    private readonly EditorWorldPicker _worldPicker;
-    private readonly EditorSceneSelection _sceneSelection;
+    private readonly EditorWorldPicker          _worldPicker;
+    private readonly EditorSceneSelection       _sceneSelection;
     private readonly IViewportMouseInputService _viewportMouseInput;
-    private readonly ISceneInputService _sceneInputService;
-    private readonly DrawManager _drawManager;
-    private readonly Gizmo _gizmo;
-    private readonly EditorInteraction _interaction;
-    private readonly EditorSceneState _sceneState;
-    private readonly IObjectSceneView _sceneView;
-    private readonly ISceneItemService _sceneItemService;
+    private readonly ISceneInputService         _sceneInputService;
+    private readonly DrawManager                _drawManager;
+    private readonly Gizmo                      _gizmo;
+    private readonly EditorSelectionService     _selection;
+    private readonly EditorSceneState           _sceneState;
+    private readonly IObjectSceneView           _sceneView;
+    private readonly ISceneItemService          _sceneItemService;
+
     private readonly PlacementBoundsAnnotationProvider _placementBoundsAnnotationProvider = new();
     private readonly BoundsAnnotationRenderer _boundsAnnotationRenderer = new();
     private readonly List<BoundsAnnotation> _boundsAnnotations = [];
@@ -42,22 +43,22 @@ internal sealed class EditorSceneOverlay
         ISceneInputService sceneInputService,
         DrawManager drawManager,
         Gizmo gizmo,
-        EditorInteraction interaction,
+        EditorSelectionService selection,
         EditorSceneState sceneState,
         IObjectSceneView sceneView,
         ISceneItemService sceneItemService,
         EditorWorldPicker worldPicker)
     {
-        _worldPicker           = worldPicker;
-        _sceneSelection        = new EditorSceneSelection(sceneSelectionService, interaction);
-        _viewportMouseInput    = viewportMouseInput;
-        _sceneInputService     = sceneInputService;
-        _drawManager           = drawManager;
-        _gizmo                 = gizmo;
-        _interaction           = interaction;
-        _sceneState            = sceneState;
-        _sceneView             = sceneView;
-        _sceneItemService      = sceneItemService;
+        _worldPicker        = worldPicker;
+        _sceneSelection     = new EditorSceneSelection(sceneSelectionService, selection);
+        _viewportMouseInput = viewportMouseInput;
+        _sceneInputService  = sceneInputService;
+        _drawManager        = drawManager;
+        _gizmo              = gizmo;
+        _selection          = selection;
+        _sceneState         = sceneState;
+        _sceneView          = sceneView;
+        _sceneItemService   = sceneItemService;
     }
 
     private IReadOnlyList<SceneItemBoundsSnapshot> GetEditorBoundsSnapshots(
@@ -134,7 +135,6 @@ internal sealed class EditorSceneOverlay
 
         float thickness = MathF.Max(1.5f * ImGuiHelpers.GlobalScale, 1f);
         DrawBatch batch = _drawManager.BeginPass(DrawPassKind.Bounds, "Bounds", DrawLayer.CurrentWindow);
-        var selection = _interaction.Selection;
         DrawRole(EditorSelectionRole.None);
         DrawRole(EditorSelectionRole.Secondary);
         DrawRole(EditorSelectionRole.Primary);
@@ -145,14 +145,14 @@ internal sealed class EditorSceneOverlay
             float opacity = selected ? settings.SelectedBoundsOpacity : settings.InactiveBoundsOpacity;
             foreach (SceneItemBoundsSnapshot bounds in boundsSnapshots)
             {
-                if (selection.GetRole(bounds.Id) != role || !settings.ShouldDraw(bounds.Category, selected))
+                if (_selection.Items.GetRole(bounds.Id) != role || !settings.ShouldDraw(bounds.Category, selected))
                     continue;
 
-                Guid owner = selection.ResolveWorldSelectionId(bounds.Id);
-                if (owner != bounds.Id && _boundsGroupIds.Contains(owner) && !selection.IsExplicitlySelected(bounds.Id))
+                Guid owner = _selection.Items.ResolveWorldSelectionId(bounds.Id);
+                if (owner != bounds.Id && _boundsGroupIds.Contains(owner) && !_selection.Items.Contains(bounds.Id))
                     continue;
 
-                if (selected && bounds is ObjectBoundsSnapshot { Kind: ObjectKind.Light } && selection.IsExplicitlySelected(bounds.Id))
+                if (selected && bounds is ObjectBoundsSnapshot { Kind: ObjectKind.Light } && _selection.Items.Contains(bounds.Id))
                     continue;
 
                 Vector4 color = _boundsGroupIds.Contains(bounds.Id) && role != EditorSelectionRole.Primary
@@ -181,8 +181,7 @@ internal sealed class EditorSceneOverlay
 
     private void SubmitSelectedLights(IReadOnlyDictionary<Guid, SceneItemSnapshot> active)
     {
-        var selection = _interaction.Selection;
-        var ids = selection.SelectedItemIds;
+        var ids = _selection.Items.Ids;
         for (int last = ids.Count - 1; last >= 0; --last)
         {
             if (active.GetValueOrDefault(ids[last]) is not ObjectSnapshot { Model: LightModel model } light)
@@ -195,7 +194,7 @@ internal sealed class EditorSceneOverlay
             {
                 if (active.GetValueOrDefault(ids[i]) is ObjectSnapshot { Model: LightModel } selected)
                 {
-                    Vector4 color = EditorColors.BoundsOverlay(SceneBoundsCategory.Light, 0.95f, selection.GetRole(selected.Id));
+                    Vector4 color = EditorColors.BoundsOverlay(SceneBoundsCategory.Light, 0.95f, _selection.Items.GetRole(selected.Id));
                     LightOverlay.DrawOrigin(batch, selected.Transform, color, 2f * scale);
                 }
             }
@@ -311,12 +310,12 @@ internal sealed class EditorSceneOverlay
         EditorSceneState.EditorSceneData scene = _sceneState.GetEditorSceneData();
         IReadOnlyList<ObjectBoundsSnapshot> objectBounds = _sceneView.GetObjectBoundsSnapshots();
         IReadOnlyList<SceneItemBoundsSnapshot> sceneBounds = GetEditorBoundsSnapshots(_sceneItemService.GetBoundsSnapshots(), scene);
-        if (previous is { } frame && ReferenceEquals(frame.Scene, scene) && frame.SelectionRevision == _interaction.Selection.Revision
+        if (previous is { } frame && ReferenceEquals(frame.Scene, scene) && frame.SelectionRevision == _selection.Revision
             && ReferenceEquals(frame.ObjectBounds, objectBounds) && ReferenceEquals(frame.SceneBounds, sceneBounds))
             return frame;
 
         _sceneState.EvaluatePlacement(scene.CurrentObjects, objectBounds);
-        _interaction.SelectionChanged(_interaction.Selection.TryPrune(scene.SelectableItemIds));
+        _selection.Items.TryPrune(scene.ItemLookup, SceneItemSelection.IsSelectable);
         IReadOnlyList<SceneItemSnapshot> activeSelection = _sceneState.ResolveSelectedCurrentItems(scene, activeOnly: true);
 
         if (SceneSelectionTransformMath.HasLockedItems(activeSelection)
@@ -326,7 +325,7 @@ internal sealed class EditorSceneOverlay
         }
 
         _gizmo.NormalizeMode(activeSelection);
-        return new EditorSceneFrame(scene, objectBounds, sceneBounds, activeSelection, _interaction.Selection.Revision);
+        return new EditorSceneFrame(scene, objectBounds, sceneBounds, activeSelection, _selection.Revision);
     }
 
     public void DrawFrame(EditorSceneFrame frame, EditorScreenArea? obscuredArea, bool drawGizmo)
@@ -488,7 +487,6 @@ internal sealed class EditorSceneOverlay
     private static bool IsSceneInputBlockedByUi()
         => ImGui.IsAnyItemActive()
            || ImGui.IsWindowHovered(ImGuiHoveredFlags.AnyWindow);
-
 }
 
 internal readonly record struct EditorSceneFrame(

@@ -1,7 +1,6 @@
 using Intoner.Objects.Library;
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
-using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Numerics;
 
@@ -9,96 +8,61 @@ namespace Intoner.Objects.UI;
 
 internal sealed partial class ObjectCreateActions
 {
+    internal bool CanPlaceEnvironment => _sceneView.GetCurrentLocationContext().IsAssigned;
+
+    internal bool TryPlaceEnvironment(SceneEnvironment environment)
+        => _sceneCommands.TryPlaceEnvironment(environment, ResolvePlacementDestination());
+
     // library snapshots validate prefab relationships before publication
-    internal bool CanPlaceLibraryPrefab(IReadOnlyList<ObjectLibraryEntry> entries)
+    internal bool CanPlaceLibraryPrefab(ObjectLibraryPrefab prefab, IReadOnlyList<ObjectLibraryEntry> entries)
     {
-        if (entries.Count == 0)
-        {
+        if (entries.Count == 0 || entries.Count != prefab.EntryIds.Count)
             return false;
-        }
 
         ObjectHousingModeState housing = _housingModePolicy.GetState();
+        int objects = 0;
         for (int index = 0; index < entries.Count; ++index)
         {
-            ObjectLibraryPreset preset = entries[index].Preset;
-            if (!_objectKindService.CanCreate(preset.Kind) || !housing.TryValidateModel(preset.Model, out _))
-            {
+            ObjectLibraryEntry entry = entries[index];
+
+            if (entry.Id != prefab.EntryIds[index])
                 return false;
-            }
+
+            if (entry.Environment is not null)
+                continue;
+
+            if (entry.Preset is not { } preset || !_objectKindService.CanCreate(preset.Kind) || !housing.TryValidateModel(preset.Model, out _))
+                return false;
+
+            ++objects;
         }
 
-        return HasHousingFurnitureCapacity(housing, entries.Count);
+        return (objects == entries.Count || CanPlaceEnvironment) && (objects == 0 || HasHousingFurnitureCapacity(housing, objects));
     }
 
     internal bool TryPlaceLibraryPrefab(ObjectLibraryPrefab prefab, IReadOnlyList<ObjectLibraryEntry> entries,
         bool atPlayer, PrefabPlacementContainer container)
     {
-        if (!TryResolvePrefabPlacements(entries, atPlayer, out IReadOnlyList<ObjectLibraryPrefabPlacement> placements))
-        {
+        if (!CanPlaceLibraryPrefab(prefab, entries))
             return false;
-        }
 
-        (Guid? layoutId, string parentFolder) = ResolvePlacementDestination();
-        IReadOnlyList<ObjectSnapshot> snapshots = BuildPrefabSnapshots(placements, parentFolder, layoutId);
-        return _sceneCommands.TryPlacePrefab(prefab.Name, snapshots, container, prefab.Color);
-    }
-
-    private bool TryResolvePrefabPlacements(
-        IReadOnlyList<ObjectLibraryEntry> entries,
-        bool atPlayer,
-        out IReadOnlyList<ObjectLibraryPrefabPlacement> placements)
-    {
-        if (!CanPlaceLibraryPrefab(entries))
-        {
-            placements = [];
-            return false;
-        }
-
-        Vector3? targetAnchor = null;
-
+        Vector3? anchor = null;
         if (atPlayer)
         {
-            if (!_scenePlacementService.TryResolveFromPlayer(out SceneTransform playerPlacement))
-            {
-                placements = [];
+            if (!_scenePlacementService.TryResolveFromPlayer(out SceneTransform player))
                 return false;
-            }
 
-            targetAnchor = playerPlacement.Position;
+            anchor = player.Position;
         }
 
-        return ObjectLibraryPrefabPlacementResolver.TryResolve(entries, targetAnchor, out placements);
-    }
+        if (!ObjectLibraryPrefabPlacementResolver.TryResolve(entries, anchor, out IReadOnlyList<ObjectSnapshot> snapshots))
+            return false;
 
-    private static IReadOnlyList<ObjectSnapshot> BuildPrefabSnapshots(
-        IReadOnlyList<ObjectLibraryPrefabPlacement> placements,
-        string folderPath,
-        Guid? layoutId)
-    {
-        Dictionary<Guid, Guid> objectIds = new(placements.Count);
-        ObjectSnapshot[] result = new ObjectSnapshot[placements.Count];
-        for (int index = 0; index < placements.Count; ++index)
+        ObjectLibraryPrefabSource source = new(prefab.CapturedIn, snapshots)
         {
-            ObjectLibraryPrefabPlacement placement = placements[index];
-            ObjectLibraryEntry entry = placement.Entry;
-            Guid id = Guid.NewGuid();
-            objectIds.Add(entry.Id, id);
-            ObjectData model = entry.Preset.Model is FurnitureModel furniture
-                ? ObjectSnapshotUtility.RemapFurnitureAttachment(furniture, entry.AttachmentParentEntryId, objectIds)
-                : entry.Preset.Model;
-
-            result[index] = new ObjectSnapshot
-            {
-                Id = id,
-                Name = entry.Name,
-                Visible = entry.Preset.Visible,
-                FolderPath = folderPath,
-                LayoutId = layoutId,
-                Transform = placement.Transform,
-                Model = model,
-            };
-        }
-
-        return result;
+            Color = prefab.Color,
+            Environments = entries.Select(static entry => entry.Environment).OfType<SceneEnvironment>().ToArray(),
+        };
+        return _sceneCommands.TryPlacePrefab(prefab.Name, source, ResolvePlacementDestination(), container);
     }
 }

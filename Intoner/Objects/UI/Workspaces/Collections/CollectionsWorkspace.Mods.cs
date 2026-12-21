@@ -14,6 +14,8 @@ namespace Intoner.Objects.UI;
 
 internal sealed partial class CollectionsWorkspace
 {
+    private readonly EditorIntegerStepper _modPriority = new();
+
     private void DrawObjectCollectionModsSection(ObjectCollectionSnapshot collection, float width, float height)
     {
         DependencyStatus penumbraStatus = _penumbra.Status;
@@ -274,30 +276,23 @@ internal sealed partial class CollectionsWorkspace
             IntonerTooltip.DrawText(entry.ModDirectory, accent, 35f);
         }
 
-        int priority = entry.Priority;
         bool changed = false;
-        if (DrawObjectCollectionModPriority(
-                $"objectCollectionModPriority:{rowKey}",
-                ref priority,
-                priorityPos,
-                new Vector2(priorityWidth, buttonSize),
-                entry.Enabled))
+        if (DrawObjectCollectionModPriority($"objectCollectionModPriority:{rowKey}", entry.Priority,
+                priorityPos, new Vector2(priorityWidth, buttonSize), entry.Enabled) is { } change)
         {
-            _modSettings.UpdateObjectCollectionEntry(collection, index, entry with { Priority = priority });
+            _modSettings.UpdateObjectCollectionEntry(collection, index, entry with { Priority = change.Apply(entry.Priority) });
             changed = true;
         }
 
+        var actions = new EditorSegmentedControl(2, EditorSegmentStyle.CompactAction);
+        var actionSize = new Vector2(buttonSize);
         using var afterPriority = ImRaii.Disabled(changed);
         ImGui.SetCursorScreenPos(enabledPos);
-        if (EditorSegmentedControl.DrawCompactActionSegment(
-                $"objectCollectionModEnabled:{rowKey}",
-                entry.Enabled ? FontAwesomeIcon.Check : FontAwesomeIcon.Ban,
-                enabled: true,
-                entry.Enabled ? "Disable mod for this collection" : "Enable mod for this collection",
-                entry.Enabled ? ThemeColors.AccentGreen : ThemeColors.AccentGrey,
-                new Vector2(buttonSize),
-                0,
-                2))
+        if (actions.Draw(0, actionSize, new($"objectCollectionModEnabled:{rowKey}", entry.Enabled ? ThemeColors.AccentGreen : ThemeColors.AccentGrey)
+            {
+                Icon = entry.Enabled ? FontAwesomeIcon.Check : FontAwesomeIcon.Ban,
+                Tooltip = entry.Enabled ? "Disable mod for this collection" : "Enable mod for this collection",
+            }))
         {
             _modSettings.UpdateObjectCollectionEntry(collection, index, entry with { Enabled = !entry.Enabled });
             changed = true;
@@ -307,18 +302,15 @@ internal sealed partial class CollectionsWorkspace
         const KeyboardModifiers removeModifier = KeyboardModifiers.Control;
         bool removeEnabled = UiKeyboard.AreModifiersDown(removeModifier);
         ImGui.SetCursorScreenPos(removePos);
-        bool remove = EditorSegmentedControl.DrawCompactActionSegment(
-                $"objectCollectionModRemove:{rowKey}",
-                FontAwesomeIcon.Trash,
-                removeEnabled,
-                removeEnabled
-                    ? "Remove mod from this collection"
-                    : $"Hold {KeyboardGestureFormatter.Format(removeModifier)} to remove mod from this collection",
-                ThemeColors.DimRed,
-                new Vector2(buttonSize),
-                1,
-                2,
-                disabledIconColor: ThemeColors.DimRed with { W = 0.62f });
+        bool remove = actions.Draw(1, actionSize, new($"objectCollectionModRemove:{rowKey}", ThemeColors.DimRed)
+        {
+            Icon = FontAwesomeIcon.Trash,
+            Enabled = removeEnabled,
+            DisabledIconColor = ThemeColors.DimRed with { W = 0.62f },
+            Tooltip = removeEnabled
+                ? "Remove mod from this collection"
+                : $"Hold {KeyboardGestureFormatter.Format(removeModifier)} to remove mod from this collection",
+        });
         changed |= remove;
 
         if (!changed && interaction.Clicked && !MouseInAnyObjectCollectionModRowControl(
@@ -390,20 +382,13 @@ internal sealed partial class CollectionsWorkspace
             _collectionModBadgeBuffer.Add(EditorBadge.Label($"{changedCount} changed", color: accent));
         }
 
-        return EditorBadgeRenderer.DrawRightAligned(
-            drawList,
-            _collectionModBadgeBuffer,
-            null,
-            right,
-            top,
-            selected: false,
-            contentAlpha: enabled ? 1f : 0.58f,
-            panelSurface: true);
+        return new EditorBadgeRenderer(_collectionModBadgeBuffer)
+            .DrawRightAligned(drawList, new(right, top), new(false, enabled ? 1f : 0.58f, PanelSurface: true));
     }
 
-    private static bool DrawObjectCollectionModPriority(
+    private EditorIntegerStepper.Change? DrawObjectCollectionModPriority(
         string id,
-        ref int priority,
+        int priority,
         Vector2 position,
         Vector2 size,
         bool enabled)
@@ -421,9 +406,9 @@ internal sealed partial class CollectionsWorkspace
             "Priority");
 
         ImGui.SetCursorScreenPos(new Vector2(position.X + scaledLabelWidth + gap, position.Y));
-        return EditorIntegerStepper.Draw(
+        return _modPriority.Draw(
             id,
-            ref priority,
+            priority,
             new Vector2(controlWidth, size.Y),
             ThemeColors.AccentPrimary,
             enabled);

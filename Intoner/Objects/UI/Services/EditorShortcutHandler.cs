@@ -24,7 +24,6 @@ internal sealed class EditorShortcutHandler
 
     public EditorShortcutHandler(
         ISceneHistoryManager sceneHistoryManager,
-        IObjectClipboardService objectClipboard,
         IShortcutService shortcuts,
         EditorSceneState sceneState,
         SceneEditorCommands sceneCommands,
@@ -37,8 +36,8 @@ internal sealed class EditorShortcutHandler
         [
             new(EditorShortcuts.Undo, _ => sceneHistoryManager.UndoActionKind is not null, _ => history.TryUndoHistory()),
             new(EditorShortcuts.Redo, _ => sceneHistoryManager.RedoActionKind is not null, _ => history.TryRedoHistory()),
-            new(EditorShortcuts.Copy, static context => context.HasCopyableSelection, context => objectClipboard.CopyObjects(context.Items)),
-            new(EditorShortcuts.Cut, static context => context.HasCopyableSelection, context => sceneCommands.CutObjectsToClipboard(context.Items)),
+            new(EditorShortcuts.Copy, static context => context.HasCopyableSelection, context => sceneCommands.CopySelection(context.Items, cut: false)),
+            new(EditorShortcuts.Cut, static context => context.HasCopyableSelection, context => sceneCommands.CopySelection(context.Items, cut: true)),
             new(EditorShortcuts.Paste, static _ => true, _ => sceneCommands.PasteObjectsFromClipboard(ObjectPasteDestination.KeepOrganization)),
             new(EditorShortcuts.Group,
                 static context => context.HasCopyableSelection && SceneEditorCommands.CanGroupItems(context.Items),
@@ -68,7 +67,7 @@ internal sealed class EditorShortcutHandler
 
         bool hasCopyableSelection = _sceneState.HasSelectedClipboardObjects();
         IReadOnlyList<SceneItemSnapshot> items = _sceneState.ResolveSelectedCurrentItems();
-        ShortcutContext context = new(items, hasCopyableSelection && items.Count > 0);
+        ShortcutContext context = new(items, hasCopyableSelection);
         foreach (Command command in _commands)
         {
             _shortcuts.SetActive(command.Shortcut, command.CanExecute(context));

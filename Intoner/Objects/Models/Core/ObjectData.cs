@@ -1,4 +1,4 @@
-using System.Diagnostics.CodeAnalysis;
+using Intoner.Objects.Resources;
 using System.Text.Json.Serialization;
 
 namespace Intoner.Objects.Models;
@@ -32,8 +32,20 @@ internal static class ObjectKindExtensions
     JsonDerivedType(typeof(FurnitureModel), typeDiscriminator: "furniture"),
     JsonDerivedType(typeof(VfxModel), typeDiscriminator: "vfx"),
 ]
-[SuppressMessage("Minor Code Smell", "S1694", Justification = "object models share record equality and a polymorphic JSON contract")]
 internal abstract record ObjectData
 {
     internal abstract ObjectKind Kind { get; }
+    internal abstract string RootResourcePath { get; init; }
+
+    internal abstract ObjectData? Sanitize();
+
+    internal ObjectData? NormalizeRootResourcePath()
+    {
+        string path = ObjectResolvedPath.FromGamePath(RootResourcePath).Path;
+
+        if (path.Length == 0 && !string.IsNullOrWhiteSpace(RootResourcePath))
+            return null;
+
+        return string.Equals(path, RootResourcePath, StringComparison.Ordinal) ? this : this with { RootResourcePath = path };
+    }
 }

@@ -5,11 +5,8 @@ using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Node;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using InteropGenerator.Runtime;
 using Intoner.Objects.Models;
-using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Numerics;
-using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
-using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
 using SceneObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
 
 namespace Intoner.Objects.Interop;
@@ -136,95 +133,6 @@ internal static unsafe class ObjectLayoutInterop
 
         worldTransform = transform.Compose();
         return true;
-    }
-
-    /// <summary>
-    /// Tries to resolve world bounds for one layout instance.
-    /// </summary>
-    /// <param name="instance">The layout instance to inspect.</param>
-    /// <param name="bounds">The resolved bounds when available, or default when the query fails.</param>
-    /// <returns>true when the layout instance reported usable world bounds.</returns>
-    public static bool TryGetBounds(ILayoutInstance* instance, out AxisAlignedBounds bounds)
-    {
-        bounds = default;
-
-        if (instance == null || instance->VirtualTable == null
-            || instance->VirtualTable->GetAxisAlignedBoundsImpl == null)
-        {
-            return false;
-        }
-
-        AxisAlignedBounds result = default;
-
-        if (instance->GetAxisAlignedBoundsImpl(&result) == null || !ObjectShapeMath.IsValidBounds(result))
-        {
-            return false;
-        }
-
-        bounds = result;
-        return true;
-    }
-
-    /// <summary>
-    /// Tries to resolve oriented local bounds for one shared group layout instance.
-    /// </summary>
-    /// <param name="instance">The shared group layout instance to inspect.</param>
-    /// <param name="bounds">The resolved oriented bounds when available.</param>
-    /// <returns>true when bounds were resolved from the shared group children.</returns>
-    public static bool TryGetSharedGroupOrientedBounds(SharedGroupLayoutInstance* instance, out OrientedBounds bounds)
-    {
-        bounds = default;
-        if (instance == null)
-        {
-            return false;
-        }
-
-        var rootTransform = ObjectShapeMath.CreateRigidTransform(instance->Transform.Translation, instance->Transform.Rotation);
-        if (!Matrix4x4.Invert(rootTransform, out var inverseRootTransform))
-        {
-            return false;
-        }
-
-        var hasLocalBounds = false;
-        var localMin = Vector3.Zero;
-        var localMax = Vector3.Zero;
-        AccumulateSharedGroupLocalBounds(&instance->Instances, inverseRootTransform, ref hasLocalBounds, ref localMin, ref localMax);
-        if (!hasLocalBounds)
-        {
-            return false;
-        }
-
-        var localCenter = (localMin + localMax) * 0.5f;
-        OrientedBounds result = new()
-        {
-            Transform = ObjectShapeMath.CreateRigidTransform(Vector3.Transform(localCenter, rootTransform), instance->Transform.Rotation),
-            HalfExtents = (localMax - localMin) * 0.5f,
-        };
-
-        if (!ObjectShapeMath.IsValidBounds(result))
-        {
-            return false;
-        }
-
-        bounds = result;
-        return true;
-    }
-
-    /// <summary>
-    /// Tries to resolve the native floor placement clearance for a sgb.
-    /// </summary>
-    /// <param name="instance">the sgb layout instance to inspect.</param>
-    /// <param name="clearance">the resolved placement clearance when available.</param>
-    /// <returns>true when placement clearance was resolved.</returns>
-    public static bool TryGetSharedGroupPlacementClearance(SharedGroupLayoutInstance* instance, out ObjectPlacementClearance clearance)
-    {
-        clearance = default;
-        if (instance == null)
-        {
-            return false;
-        }
-
-        return TryGetPlacementClearance(ResolveSharedGroupPlacementInstance(instance), out clearance);
     }
 
     /// <summary>
@@ -399,7 +307,9 @@ internal static unsafe class ObjectLayoutInterop
 
     private static void ApplyGraphicsVisibility(SceneObject* graphics, bool visible)
     {
-        if (ObjectSceneInterop.TryGetDrawObject(graphics, out var drawObject))
+        var drawObject = ObjectSceneInterop.GetDrawObject(graphics, out _);
+
+        if (drawObject != null)
         {
             drawObject->Flags = (byte)(visible ? drawObject->Flags | 1 : drawObject->Flags & ~1);
         }
@@ -438,58 +348,6 @@ internal static unsafe class ObjectLayoutInterop
 
             RefreshControlledChildren(group);
         }
-    }
-
-    private static bool TryFindImmediateChild(
-        ChildNodeContainer* container,
-        InstanceType type,
-        out ILayoutInstance* instance)
-    {
-        instance = null;
-        foreach (var child in container->Instances)
-        {
-            var node = child.Value;
-            if (node == null || node->Instance == null || node->Instance->Id.Type != type)
-            {
-                continue;
-            }
-
-            instance = node->Instance;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static ILayoutInstance* ResolveSharedGroupPlacementInstance(SharedGroupLayoutInstance* instance)
-    {
-        if (TryFindImmediateChild(&instance->Instances, InstanceType.SphereCastRange, out ILayoutInstance* placementInstance)
-            || TryFindImmediateChild(&instance->Instances, InstanceType.BgPart, out placementInstance))
-        {
-            return placementInstance;
-        }
-
-        return (ILayoutInstance*)instance;
-    }
-
-    private static bool TryGetPlacementClearance(ILayoutInstance* instance, out ObjectPlacementClearance clearance)
-    {
-        clearance = default;
-
-        if (instance == null || instance->VirtualTable == null
-            || instance->VirtualTable->GetOrientedBoundsImpl == null)
-        {
-            return false;
-        }
-
-        OrientedBounds bounds = default;
-
-        if (instance->GetOrientedBoundsImpl(&bounds) == null)
-        {
-            return false;
-        }
-
-        return ObjectPlacementClearance.TryCreate(MathF.Min(bounds.HalfExtents.X, bounds.HalfExtents.Z), out clearance);
     }
 
     private static bool InstanceTreeContainsCollider(ILayoutInstance* instance, Collider* collider)
@@ -599,93 +457,4 @@ internal static unsafe class ObjectLayoutInterop
 
         return false;
     }
-
-    private static void AccumulateSharedGroupLocalBounds(
-        ChildNodeContainer* container,
-        Matrix4x4 inverseRootTransform,
-        ref bool hasLocalBounds,
-        ref Vector3 localMin,
-        ref Vector3 localMax)
-    {
-        foreach (var child in container->Instances)
-        {
-            var node = child.Value;
-            if (node == null || node->Instance == null)
-            {
-                continue;
-            }
-
-            AccumulateInstanceLocalBounds(node->Instance, inverseRootTransform, ref hasLocalBounds, ref localMin, ref localMax);
-        }
-    }
-
-    private static void AccumulateInstanceLocalBounds(
-        ILayoutInstance* instance,
-        Matrix4x4 inverseRootTransform,
-        ref bool hasLocalBounds,
-        ref Vector3 localMin,
-        ref Vector3 localMax)
-    {
-        if (ShouldSkipSharedGroupBoundsInstance(instance->Id.Type))
-        {
-            return;
-        }
-
-        var primaryGraphics = instance->GetGraphics();
-        AccumulateGraphicsLocalBounds(primaryGraphics, inverseRootTransform, ref hasLocalBounds, ref localMin, ref localMax);
-
-        var secondaryGraphics = instance->GetGraphics2();
-        if (secondaryGraphics != null && secondaryGraphics != primaryGraphics)
-        {
-            AccumulateGraphicsLocalBounds(secondaryGraphics, inverseRootTransform, ref hasLocalBounds, ref localMin, ref localMax);
-        }
-
-        if (IsSharedGroup(instance->Id.Type))
-        {
-            var childGroup = (SharedGroupLayoutInstance*)instance;
-            AccumulateSharedGroupLocalBounds(&childGroup->Instances, inverseRootTransform, ref hasLocalBounds, ref localMin, ref localMax);
-        }
-    }
-
-    private static void AccumulateGraphicsLocalBounds(
-        SceneObject* graphics,
-        Matrix4x4 inverseRootTransform,
-        ref bool hasLocalBounds,
-        ref Vector3 localMin,
-        ref Vector3 localMax)
-    {
-        if (!ObjectSceneInterop.TryGetDrawObject(graphics, out var drawObject)
-            || !ObjectSceneInterop.TryGetDrawObjectOrientedBounds(drawObject, out var bounds))
-        {
-            return;
-        }
-
-        Span<Vector3> worldCorners = stackalloc Vector3[8];
-        ObjectShapeMath.CopyOrientedBoxCorners(bounds, worldCorners);
-        foreach (var worldCorner in worldCorners)
-        {
-            ExpandBounds(Vector3.Transform(worldCorner, inverseRootTransform), ref hasLocalBounds, ref localMin, ref localMax);
-        }
-    }
-
-    private static void ExpandBounds(Vector3 point, ref bool hasBounds, ref Vector3 min, ref Vector3 max)
-    {
-        if (!hasBounds)
-        {
-            min = point;
-            max = point;
-            hasBounds = true;
-            return;
-        }
-
-        min = Vector3.Min(min, point);
-        max = Vector3.Max(max, point);
-    }
-
-    private static bool ShouldSkipSharedGroupBoundsInstance(InstanceType type)
-        => type is InstanceType.Light
-            or InstanceType.Sound
-            or InstanceType.TargetMarker
-            or InstanceType.ChairMarker
-            or InstanceType.SphereCastRange;
 }

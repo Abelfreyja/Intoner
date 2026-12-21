@@ -1,25 +1,44 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using System.Numerics;
+using static Intoner.Objects.UI.EditorLayout;
 
 namespace Intoner.Objects.UI.Components;
 
-internal enum EditorSegmentBackground
+internal enum EditorSegmentStyle
 {
-    Default,
+    Standard,
     Emphasized,
+    Action,
+    Compact,
+    CompactAction,
+    Input,
+    Filter,
 }
 
-internal static class EditorSegmentedControl
+internal readonly record struct EditorSegment(string Id, Vector4 Accent, string Label = "")
 {
-    private enum SegmentStyle
+    public FontAwesomeIcon? Icon { get; init; }
+    public string? Count { get; init; }
+    public string? Tooltip { get; init; }
+    public bool Selected { get; init; }
+    public bool Enabled { get; init; } = true;
+    public Vector4? DisabledIconColor { get; init; }
+}
+
+internal readonly struct EditorSegmentedControl(int segmentCount, EditorSegmentStyle style = EditorSegmentStyle.Standard)
+{
+    public bool ShowSelectionIndicator { get; init; } = style == EditorSegmentStyle.Standard;
+    public float Rounding { get; init; } = style switch
     {
-        Standard,
-        Compact,
-        Filter,
-    }
+        EditorSegmentStyle.Standard => 7f,
+        EditorSegmentStyle.Compact or EditorSegmentStyle.CompactAction => 4f,
+        _ => 5f,
+    };
+
+    private bool Compact => style is EditorSegmentStyle.Compact or EditorSegmentStyle.CompactAction or EditorSegmentStyle.Input;
+    private bool ShowIconInTooltip => style is EditorSegmentStyle.Standard or EditorSegmentStyle.Emphasized or EditorSegmentStyle.Action;
 
     private const float SegmentSpacing = 2f;
     private const float FilterPadding = 7f;
@@ -35,190 +54,85 @@ internal static class EditorSegmentedControl
         return iconWidth + gap + ImGui.CalcTextSize(label).X + Scaled(16f);
     }
 
-    public static float ResolveSegmentWidth(float totalWidth, int count)
-        => count <= 0
+    public float SegmentWidth(float totalWidth)
+        => segmentCount <= 0
             ? 0f
-            : MathF.Max(1f, (totalWidth - (Spacing * (count - 1))) / count);
-
-    public static bool DrawSegment(
-        string id,
-        FontAwesomeIcon? icon,
-        string label,
-        string? count,
-        bool selected,
-        bool enabled,
-        string tooltip,
-        Vector4 accent,
-        Vector2 size,
-        int index,
-        int segmentCount,
-        float rounding = 7f,
-        bool showSelectionIndicator = true,
-        EditorSegmentBackground background = EditorSegmentBackground.Default)
-        => DrawSegmentCore(id, icon, label, count, selected, enabled, tooltip, accent, size, index, segmentCount,
-            action: false, style: SegmentStyle.Standard, rounding: rounding,
-            showSelectionIndicator: showSelectionIndicator, disabledIconColor: null, background: background);
-
-    public static bool DrawCompactSegment(
-        string id,
-        string label,
-        string? count,
-        bool selected,
-        bool enabled,
-        string tooltip,
-        Vector4 accent,
-        Vector2 size,
-        int index,
-        int segmentCount)
-        => DrawSegmentCore(id, null, label, count, selected, enabled, tooltip, accent, size, index, segmentCount,
-            action: false, style: SegmentStyle.Compact, rounding: 4f,
-            showSelectionIndicator: false, disabledIconColor: null);
-
-    public static bool DrawCompactActionSegment(
-        string id,
-        FontAwesomeIcon icon,
-        bool enabled,
-        string tooltip,
-        Vector4 accent,
-        Vector2 size,
-        int index,
-        int segmentCount,
-        bool emphasized = true,
-        Vector4? disabledIconColor = null)
-        => DrawSegmentCore(id, icon, string.Empty, null, emphasized, enabled, tooltip, accent, size, index, segmentCount,
-            action: true, style: SegmentStyle.Compact, rounding: 4f,
-            showSelectionIndicator: false, disabledIconColor: disabledIconColor);
-
-    public static bool DrawActionSegment(
-        string id,
-        FontAwesomeIcon icon,
-        string label,
-        bool enabled,
-        string tooltip,
-        Vector4 accent,
-        Vector2 size,
-        int index,
-        int segmentCount,
-        float rounding = 5f)
-        => DrawSegmentCore(id, icon, label, null, false, enabled, tooltip, accent, size, index, segmentCount,
-            action: true, style: SegmentStyle.Standard, rounding: rounding,
-            showSelectionIndicator: false, disabledIconColor: null);
+            : MathF.Max(1f, (totalWidth - (Spacing * (segmentCount - 1))) / segmentCount);
 
     public static float MeasureFilterWidth(string label, string? count = null)
         => string.IsNullOrEmpty(count)
             ? ImGui.CalcTextSize(label).X + Scaled(FilterPadding * 2f)
             : EditorBadgeRenderer.MeasureWidth(EditorBadge.Label(label)) + EditorBadgeRenderer.MeasureWidth(new EditorBadge(count, EditorBadgeStyle.Muted));
 
-    public static bool DrawFilterSegment(string id, string label, string? count, bool selected, Vector4 accent, Vector2 size)
-        => DrawSegmentCore(id, null, label, count, selected, true, label, accent, size, 0, 1,
-            action: false, style: SegmentStyle.Filter, rounding: 5f, showSelectionIndicator: false, disabledIconColor: null);
-
-    public static bool DrawFilterAction(string id, FontAwesomeIcon icon, bool selected, string tooltip, Vector4 accent, Vector2 size)
-        => DrawSegmentCore(id, icon, string.Empty, null, selected, true, tooltip, accent, size, 0, 1,
-            action: true, style: SegmentStyle.Filter, rounding: 5f, showSelectionIndicator: false, disabledIconColor: null);
-
-    private static bool DrawSegmentCore(
-        string id,
-        FontAwesomeIcon? icon,
-        string label,
-        string? count,
-        bool selected,
-        bool enabled,
-        string tooltip,
-        Vector4 accent,
-        Vector2 size,
-        int index,
-        int segmentCount,
-        bool action,
-        SegmentStyle style,
-        float rounding,
-        bool showSelectionIndicator,
-        Vector4? disabledIconColor,
-        EditorSegmentBackground background = EditorSegmentBackground.Default)
+    public bool Draw(int index, Vector2 size, in EditorSegment segment)
     {
         bool clicked;
-        using (ImRaii.Disabled(!enabled))
+        using (ImRaii.Disabled(!segment.Enabled))
         {
-            if (style == SegmentStyle.Filter)
+            if (style == EditorSegmentStyle.Filter)
             {
-                using ImRaii.IdDisposable itemId = ImRaii.PushId(id);
-                using ImRaii.ColorDisposable colors = ImRaii.PushColor(ImGuiCol.Button, Vector4.Zero)
-                    .Push(ImGuiCol.ButtonHovered, Vector4.Zero)
-                    .Push(ImGuiCol.ButtonActive, Vector4.Zero);
-                using ImRaii.StyleDisposable border = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 0f);
-                clicked = ImGui.Button("##filter", size);
+                using var itemId = ImRaii.PushId(segment.Id);
+                clicked = EditorButton.DrawTransparent("##filter", size);
             }
             else
             {
-                clicked = ImGui.InvisibleButton(id, size);
+                clicked = ImGui.InvisibleButton(segment.Id, size);
             }
         }
 
-        bool hovered = enabled && (ImGui.IsItemHovered()
-            || style == SegmentStyle.Filter && ImGui.GetIO().NavVisible && ImGui.IsItemFocused());
+        bool hovered = segment.Enabled && (ImGui.IsItemHovered()
+            || style == EditorSegmentStyle.Filter && ImGui.GetIO().NavVisible && ImGui.IsItemFocused());
         Vector2 min = ImGui.GetItemRectMin();
         Vector2 max = ImGui.GetItemRectMax();
 
         if (!ImGui.IsItemVisible())
         {
-            return clicked && enabled;
+            return clicked && segment.Enabled;
         }
 
         ImDrawListPtr drawList = ImGui.GetWindowDrawList();
-
-        DrawFrame(drawList, min, max, selected, enabled, hovered, ImGui.IsItemActive(), accent,
-            ResolveRoundingFlags(index, segmentCount), action, style, rounding, background);
+        DrawFrame(drawList, min, max, segment, hovered, ResolveRoundingFlags(index, segmentCount));
         drawList.PushClipRect(min, max, true);
         try
         {
-            DrawContent(drawList, min, max, icon, label, count, selected || action, enabled, hovered,
-                accent, style, disabledIconColor);
+            DrawContent(drawList, min, max, segment, hovered);
         }
         finally
         {
             drawList.PopClipRect();
         }
 
-        if (selected && style == SegmentStyle.Standard && showSelectionIndicator)
+        if (segment.Selected && ShowSelectionIndicator)
         {
-            DrawSelectionIndicator(drawList, min, max, accent, enabled);
+            DrawSelectionIndicator(drawList, min, max, segment.Accent, segment.Enabled);
         }
 
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && !string.IsNullOrWhiteSpace(tooltip))
+        if (!string.IsNullOrWhiteSpace(segment.Tooltip) && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
-            if (style == SegmentStyle.Standard && icon is { } tooltipIcon)
+            if (ShowIconInTooltip && segment.Icon is { } icon)
             {
-                IntonerTooltip.Attach(tooltipIcon, tooltip, options: new IntonerTooltipOptions { Accent = accent });
+                IntonerTooltip.Attach(icon, segment.Tooltip, options: new IntonerTooltipOptions { Accent = segment.Accent });
             }
             else
             {
-                IntonerTooltip.Attach(tooltip);
+                IntonerTooltip.Attach(segment.Tooltip);
             }
         }
 
-        return clicked && enabled;
+        return clicked && segment.Enabled;
     }
 
-    private static void DrawFrame(
-        ImDrawListPtr drawList,
-        Vector2 min,
-        Vector2 max,
-        bool selected,
-        bool enabled,
-        bool hovered,
-        bool active,
-        Vector4 accent,
-        ImDrawFlags roundingFlags,
-        bool action,
-        SegmentStyle style,
-        float rounding,
-        EditorSegmentBackground background)
+    private void DrawFrame(ImDrawListPtr drawList, Vector2 min, Vector2 max, in EditorSegment segment, bool hovered, ImDrawFlags roundingFlags)
     {
-        rounding = Scaled(rounding);
+        bool active = ImGui.IsItemActive();
+        bool input = style == EditorSegmentStyle.Input;
+        float rounding = input ? EditorFieldFrame.InsetRounding : Scaled(Rounding);
+        Vector4 accent = segment.Accent;
+        bool selected = segment.Selected || style == EditorSegmentStyle.CompactAction;
         Vector4 fill;
         Vector4 border;
 
-        if (style == SegmentStyle.Filter)
+        if (style == EditorSegmentStyle.Filter)
         {
             fill = ThemeColors.ButtonDefault with { W = 0.50f };
             border = ThemeColors.Border with { W = 0.38f };
@@ -241,95 +155,97 @@ internal static class EditorSegmentedControl
                 border.W = 0.76f;
             }
         }
-        else if (style == SegmentStyle.Compact)
+        else if (Compact)
         {
-            Vector4 baseFill = ThemeColors.ButtonDefault with { W = 0.44f };
-
             if (selected)
             {
                 fill = accent with { W = hovered ? 0.28f : 0.20f };
                 border = accent with { W = hovered ? 0.66f : 0.48f };
             }
+            else if (input)
+            {
+                fill = ThemeColors.Style(active ? ImGuiCol.FrameBgActive : ImGuiCol.FrameBg);
+                border = EditorFieldFrame.NeutralFormBorder;
+                if (hovered && !active)
+                    fill = Vector4.Lerp(fill, accent, 0.10f) with { W = fill.W };
+            }
             else
             {
+                Vector4 baseFill = ThemeColors.ButtonDefault with { W = 0.44f };
                 fill = hovered
                     ? Vector4.Lerp(baseFill, accent, 0.10f) with { W = 0.52f }
                     : baseFill;
                 border = ThemeColors.Border with { W = hovered ? 0.46f : 0.32f };
             }
 
-            if (!enabled)
+            if (!segment.Enabled)
             {
                 fill.W *= 0.48f;
                 border.W *= 0.50f;
             }
         }
-        else if (!enabled)
+        else if (!segment.Enabled)
         {
             fill = ThemeColors.ButtonDefault with { W = 0.18f };
             border = ThemeColors.Border with { W = 0.14f };
         }
+        else if (style == EditorSegmentStyle.Action)
+        {
+            fill = ResolveActionFillColor(hovered, active, accent);
+            border = accent with { W = hovered ? 0.68f : 0.46f };
+        }
         else
         {
-            fill = action
-                ? ResolveActionFillColor(hovered, active, accent)
-                : ResolveFillColor(selected, hovered, active, accent, background);
-            border = action
-                ? ResolveActionBorderColor(hovered, accent)
-                : ResolveBorderColor(selected, hovered, accent);
+            fill = ResolveFillColor(selected, hovered, active, accent);
+            border = ResolveBorderColor(selected, hovered, accent);
         }
 
         drawList.AddRectFilled(min, max, ImGui.GetColorU32(fill), rounding, roundingFlags);
-        drawList.AddRect(min, max, ImGui.GetColorU32(border), rounding, roundingFlags, Scaled(1f));
+        if (input)
+            EditorFieldFrame.DrawInsetBorder(drawList, min, max, ImGui.GetColorU32(border), roundingFlags);
+        else
+            drawList.AddRect(min, max, ImGui.GetColorU32(border), rounding, roundingFlags, Scaled(1f));
     }
 
-    private static void DrawContent(
-        ImDrawListPtr drawList,
-        Vector2 min,
-        Vector2 max,
-        FontAwesomeIcon? icon,
-        string label,
-        string? count,
-        bool selected,
-        bool enabled,
-        bool hovered,
-        Vector4 accent,
-        SegmentStyle style,
-        Vector4? disabledIconColor)
+    private void DrawContent(ImDrawListPtr drawList, Vector2 min, Vector2 max, in EditorSegment segment, bool hovered)
     {
-        label ??= string.Empty;
+        string label = segment.Label ?? string.Empty;
+        string? count = segment.Count;
+        bool enabled = segment.Enabled;
+        Vector4 accent = segment.Accent;
+        bool highlighted = segment.Selected || style is EditorSegmentStyle.Action or EditorSegmentStyle.CompactAction or EditorSegmentStyle.Input;
 
-        if (style == SegmentStyle.Filter && !string.IsNullOrEmpty(count))
+        if (style == EditorSegmentStyle.Filter && !string.IsNullOrEmpty(count))
         {
             EditorBadgeRenderer.DrawPairContents(drawList,
                 EditorBadge.Label(label), new EditorBadge(count, EditorBadgeStyle.Muted, Color: ThemeColors.TextDisabled), min, max);
             return;
         }
 
-        if (icon is { } iconOnly && label.Length == 0 && string.IsNullOrEmpty(count))
+        if (segment.Icon is { } iconOnly && label.Length == 0 && string.IsNullOrEmpty(count))
         {
             float iconAlpha = hovered ? 1f : 0.88f;
             Vector4 enabledIconColor = accent;
 
-            if (style == SegmentStyle.Filter)
+            if (style == EditorSegmentStyle.Filter)
             {
                 enabledIconColor = hovered ? ThemeColors.Text : ThemeColors.TextDisabled;
             }
 
             Vector4 iconColor = enabled
                 ? enabledIconColor with { W = iconAlpha }
-                : disabledIconColor ?? (ThemeColors.TextDisabled with { W = 0.42f });
+                : segment.DisabledIconColor ?? (ThemeColors.TextDisabled with { W = 0.42f });
             EditorIcon.DrawCentered(drawList, iconOnly, min, max, iconColor, 0.82f);
             return;
         }
 
         string countText = count ?? string.Empty;
-        EditorIcon.Metrics iconMetrics = icon is { } value
+        EditorIcon.Metrics iconMetrics = segment.Icon is { } value
             ? EditorIcon.Measure(value, 0.88f)
             : default;
         Vector2 countTextSize = countText.Length == 0 ? Vector2.Zero : ImGui.CalcTextSize(countText);
         float countWidth = countTextSize.X;
-        float gap = Scaled(style == SegmentStyle.Compact ? 4f : ContentGap);
+        float gap = Scaled(Compact ? 4f : ContentGap);
         bool gapAfterIcon = iconMetrics.Size.X > 0f && (label.Length > 0 || countWidth > 0f);
         bool gapBeforeCount = label.Length > 0 && countWidth > 0f;
         float fixedWidth = iconMetrics.Size.X + countWidth;
@@ -345,30 +261,28 @@ internal static class EditorSegmentedControl
 
         float padding = Scaled(style switch
         {
-            SegmentStyle.Compact => 6f,
-            SegmentStyle.Filter => FilterPadding,
+            _ when Compact => 6f,
+            EditorSegmentStyle.Filter => FilterPadding,
             _ => 8f,
         });
         float availableLabelWidth = MathF.Max(1f, max.X - min.X - fixedWidth - padding * 2f);
         string visibleLabel = EditorTextUtility.ClipTextToWidth(label, availableLabelWidth);
         Vector2 labelSize = ImGui.CalcTextSize(visibleLabel);
         float contentWidth = fixedWidth + labelSize.X;
-        float contentX = min.X + MathF.Max(style == SegmentStyle.Filter ? padding : Scaled(8f), ((max.X - min.X) - contentWidth) * 0.5f);
-        Vector4 textColor = enabled && style == SegmentStyle.Standard
-            ? ThemeColors.Text
-            : ResolveTextColor(selected, enabled, hovered);
-
-        if (style == SegmentStyle.Filter)
+        float contentX = min.X + MathF.Max(style == EditorSegmentStyle.Filter ? padding : Scaled(8f), ((max.X - min.X) - contentWidth) * 0.5f);
+        Vector4 textColor = style switch
         {
-            textColor = ThemeColors.Text with { W = selected || hovered ? 0.98f : 0.90f };
-        }
+            EditorSegmentStyle.Filter => ThemeColors.Text with { W = highlighted || hovered ? 0.98f : 0.90f },
+            _ when enabled && !Compact => ThemeColors.Text,
+            _ => ResolveTextColor(highlighted, enabled, hovered),
+        };
 
-        if (icon is { } segmentIcon)
+        if (segment.Icon is { } segmentIcon)
         {
             Vector4 iconColor = ThemeColors.TextDisabled with { W = 0.42f };
             if (enabled)
             {
-                iconColor = accent with { W = selected ? 1f : 0.82f };
+                iconColor = accent with { W = highlighted ? 1f : 0.82f };
             }
 
             EditorIcon.Draw(
@@ -398,7 +312,7 @@ internal static class EditorSegmentedControl
         Vector4 countColor = ThemeColors.TextDisabled with { W = 0.42f };
         if (enabled)
         {
-            countColor = selected
+            countColor = highlighted
                 ? ThemeColors.Text with { W = 0.78f }
                 : ThemeColors.TextDisabled with { W = 0.72f };
         }
@@ -444,9 +358,9 @@ internal static class EditorSegmentedControl
         };
     }
 
-    private static Vector4 ResolveFillColor(bool selected, bool hovered, bool active, Vector4 accent, EditorSegmentBackground background)
+    private Vector4 ResolveFillColor(bool selected, bool hovered, bool active, Vector4 accent)
     {
-        bool emphasized = background == EditorSegmentBackground.Emphasized;
+        bool emphasized = style == EditorSegmentStyle.Emphasized;
 
         if (selected)
         {
@@ -499,9 +413,6 @@ internal static class EditorSegmentedControl
         return Vector4.Lerp(ThemeColors.ButtonDefault, accent, alpha) with { W = 0.88f };
     }
 
-    private static Vector4 ResolveActionBorderColor(bool hovered, Vector4 accent)
-        => accent with { W = hovered ? 0.68f : 0.46f };
-
     private static Vector4 ResolveTextColor(bool selected, bool enabled, bool hovered)
     {
         if (!enabled)
@@ -518,7 +429,4 @@ internal static class EditorSegmentedControl
             ? ThemeColors.Text with { W = 0.88f }
             : ThemeColors.TextDisabled with { W = 0.82f };
     }
-
-    private static float Scaled(float value)
-        => value * ImGuiHelpers.GlobalScale;
 }

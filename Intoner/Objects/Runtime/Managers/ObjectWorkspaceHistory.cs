@@ -97,15 +97,12 @@ internal sealed class ObjectWorkspaceHistory : IObjectWorkspaceHistory
     }
 }
 
-internal sealed class ObjectWorkspaceHistoryAction : SceneHistoryActionBase
+internal sealed class ObjectWorkspaceHistoryAction : RevisionCheckedHistoryAction<ObjectWorkspaceHistoryVersion>
 {
     private readonly IObjectWorkspaceHistoryReplay _replay;
     private readonly ObjectWorkspaceHistoryChange _forward;
     private readonly ObjectWorkspaceHistoryChange _reverse;
     private readonly Dictionary<Guid, long> _revisionFloors;
-    private ObjectWorkspaceHistoryVersion? _validatedVersion;
-    private bool _validatedApply;
-    private SceneHistoryResult _validation;
 
     public ObjectWorkspaceHistoryAction(IObjectWorkspaceHistoryReplay replay, string title, ObjectWorkspaceHistoryChange change)
         : base(title, SceneHistoryKind.Layout)
@@ -117,19 +114,10 @@ internal sealed class ObjectWorkspaceHistoryAction : SceneHistoryActionBase
             static layout => Math.Max(layout.Before?.Revision ?? 0, layout.After?.Revision ?? 0));
     }
 
-    public override SceneHistoryResult Validate(bool apply)
-    {
-        ObjectWorkspaceHistoryVersion version = _replay.GetVersion();
+    protected override ObjectWorkspaceHistoryVersion Revision => _replay.GetVersion();
 
-        if (version != _validatedVersion || apply != _validatedApply)
-        {
-            _validation = _replay.Check(apply ? _forward : _reverse).WithActionContext(Title, apply);
-            _validatedVersion = version;
-            _validatedApply = apply;
-        }
-
-        return _validation;
-    }
+    protected override SceneHistoryResult Check(bool apply)
+        => _replay.Check(apply ? _forward : _reverse).WithActionContext(Title, apply);
 
     protected override SceneHistoryResult ApplyCore() => Replay(apply: true);
     protected override SceneHistoryResult RevertCore() => Replay(apply: false);

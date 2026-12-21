@@ -30,17 +30,17 @@ internal sealed class EditorColorField
             return new(first, items.Count, mixedAlpha, colors);
         }
 
-        public InspectorAxes SharedRgb => Colors is { Length: > 1 } colors ? InspectorAxes.Read(colors, static entry => entry.Color)
+        public InspectorAxes SharedRgb { get; } = Colors is { Length: > 1 } colors ? InspectorAxes.Read(colors, static entry => entry.Color)
             : new(First.X, First.Y, First.Z);
         public int Count => Colors?.Length ?? 1;
         public Vector3 RgbAt(int index) => Colors is null ? new(First.X, First.Y, First.Z) : Colors[index].Color;
     }
 
     [StructLayout(LayoutKind.Auto)]
-    internal readonly record struct Edit(Vector3? Rgb, float? Alpha)
+    internal readonly record struct Edit(InspectorAxes Rgb, float? Alpha)
     {
         public Vector4 ApplyTo(Vector4 color)
-            => new(Rgb ?? new Vector3(color.X, color.Y, color.Z), Alpha ?? color.W);
+            => new(Rgb.X ?? color.X, Rgb.Y ?? color.Y, Rgb.Z ?? color.Z, Alpha ?? color.W);
     }
 
     private static readonly (string Id, string Format, Vector4 Color)[] RgbChannels =
@@ -52,6 +52,9 @@ internal sealed class EditorColorField
         ("H", "H:%d", ThemeColors.AccentRose), ("S", "S:%d", ThemeColors.AccentCyan), ("V", "V:%d", ThemeColors.AccentYellow),
     ];
 
+    private static uint PaletteId => ImGui.GetID("##colors");
+
+    private Dictionary<uint, (List<Vector4> Values, Palette Palette)>? _livePalettes;
     private uint _openId;
     private Palette _start;
     private Vector3 _palette;
@@ -59,38 +62,140 @@ internal sealed class EditorColorField
     private float _alpha;
     private bool _rgbEdited;
     private bool _alphaEdited;
+    private uint _liveEditId;
 
     public void Reset()
     {
         _openId = 0;
         _start = default;
+        _livePalettes?.Clear();
     }
 
-    public bool Draw(string id, string label, ref Vector4 value, out bool applied, bool alpha = false, float maxComponent = 1f)
+    internal Palette? GetLivePalette<T>(IReadOnlyList<T> items, Func<T, Vector4?> read)
+    {
+        if (items.Count == 1)
+            return read(items[0]) is { } single ? new Palette(single) : null;
+
+        _livePalettes ??= [];
+        ref var cached = ref CollectionsMarshal.GetValueRefOrAddDefault(_livePalettes, PaletteId, out _);
+        var values = cached.Values ??= new(items.Count);
+        bool changed = false;
+        int count = 0;
+        for (int i = 0; i < items.Count; ++i)
+        {
+            if (read(items[i]) is not { } value)
+                continue;
+
+            if (count == values.Count)
+                values.Add(value);
+            else if (values[count] != value)
+            {
+                values[count] = value;
+                changed = true;
+            }
+
+            ++count;
+        }
+
+        if (count == 0)
+            return null;
+
+        if (count < values.Count)
+            values.RemoveRange(count, values.Count - count);
+
+        if (changed || count != cached.Palette.ObjectCount)
+            cached.Palette = Palette.FromSelection(values, static color => color);
+
+        return cached.Palette;
+    }
+
+    public bool Draw(string id, string label, ref Vector4 value, out uint pickerEditId, bool alpha = false, float maxComponent = 1f)
     {
         using var scope = ImRaii.PushId(id);
+        EditorPropertyTable.NextRow(label);
+        bool changed = DrawValue(id, ref value, out pickerEditId, alpha, maxComponent);
+
+        if (alpha && EditorPropertyTable.FloatRow("alpha", "Alpha", ref value.W, 0f, 1f, "%.3f"))
+        {
+            pickerEditId = 0;
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    public bool DrawValue(string id, ref Vector4 value, bool alpha, float maxComponent = 1f)
+        => DrawValue(id, ref value, out _, alpha, maxComponent);
+
+    public static void DrawEmptyValue(string id)
+    {
+        ImGui.SetNextItemWidth(MeasureSwatch(1, 0f, out _).X);
+        EditorFieldFrame.EmptyInput("##colors");
+        ImGui.SameLine();
+        EditorPropertyTable.DrawAxisInputs(EditorPropertyTable.ColorLabels, 0.90f, axis =>
+        {
+            char suffix = char.ToLowerInvariant(EditorPropertyTable.ColorLabels[axis][0]);
+            EditorFieldFrame.EmptyInput($"##{id}_{suffix}", drawInsetBorder: false);
+        });
+    }
+
+    private bool DrawValue(string id, ref Vector4 value, out uint pickerEditId, bool alpha, float maxComponent)
+    {
         Vector4 original = value;
-        Edit? change = DrawSwatch(label, new Palette(value), alpha, maxComponent);
-        applied = change.HasValue;
-        if (change is { } edit)
+        pickerEditId = 0;
+
+        if (DrawSwatch(new Palette(value), alpha, maxComponent) is { } edit)
+        {
             value = edit.ApplyTo(value);
+            uint activeId = ImGuiP.GetActiveID();
+
+            if (activeId != 0)
+                _liveEditId = activeId;
+
+            pickerEditId = _liveEditId;
+        }
 
         Vector3 rgb = new(value.X, value.Y, value.Z);
         FloatDragSettings drag = ChannelDrag(maxComponent);
 
         if (EditorPropertyTable.DrawDragFloat3Inputs(id, ref rgb, drag, EditorPropertyTable.ColorLabels))
+        {
             value = new(drag.Clamp(rgb), value.W);
+            pickerEditId = 0;
+        }
 
-        if (alpha)
-            EditorPropertyTable.FloatRow("alpha", "Alpha", ref value.W, 0f, 1f, "%.3f");
         return value != original;
     }
 
-    internal Edit? DrawSwatch(EditorPropertyLabel label, Palette palette, bool alpha, float maxComponent)
+    internal Edit? DrawSelection(Palette palette, bool alpha)
     {
-        EditorPropertyTable.NextRow(label);
+        Edit? edit = DrawSwatch(palette, alpha, 1f, requireConfirmation: true);
+        var drag = ChannelDrag(1f);
+        EditorPropertyTable.DrawAxisInputs(EditorPropertyTable.ColorLabels, 0.90f, axis =>
+        {
+            float? shared = palette.SharedRgb[axis];
+            float value = shared ?? palette.First[axis];
+            string id = axis switch { 0 => "color_r", 1 => "color_g", _ => "color_b" };
+
+            if (EditorPropertyTable.DrawDragFloatInput(id, ref value, drag, shared.HasValue ? "%.3f" : ""))
+            {
+                value = drag.Clamp(value);
+                edit = new(new(axis == 0 ? value : null, axis == 1 ? value : null, axis == 2 ? value : null), null);
+            }
+
+            if (!shared.HasValue)
+                EditorFieldFrame.DrawMixedInput();
+
+            EditorFieldFrame.DrawDisabledEdges();
+        });
+
+        return edit;
+    }
+
+    internal Edit? DrawSwatch(Palette palette, bool alpha, float maxComponent, bool requireConfirmation = false)
+    {
         Edit? edit = null;
-        uint key = ImGui.GetID("##colors");
+        uint key = PaletteId;
         if (DrawPaletteButton(palette, out EditorScreenArea swatch))
         {
             _openId = key;
@@ -100,6 +205,7 @@ internal sealed class EditorColorField
             UpdateHsv();
             _alpha = palette.First.W;
             _alphaEdited = _rgbEdited = false;
+            _liveEditId = 0;
             ImGui.OpenPopup("##palette");
         }
 
@@ -115,12 +221,33 @@ internal sealed class EditorColorField
 
             if (popup)
             {
-                if (_openId != key || _start != palette)
-                    ImGui.CloseCurrentPopup();
-                else if (DrawPalette(palette, alpha, maxComponent))
+                if (_openId != key || requireConfirmation && _start != palette)
                 {
-                    Vector3? rgb = _rgbEdited || !_alphaEdited ? Vector3.Clamp(_palette, Vector3.Zero, new Vector3(maxComponent)) : null;
-                    edit = new(rgb, _alphaEdited ? _alpha : null);
+                    ImGui.CloseCurrentPopup();
+                }
+                else
+                {
+                    if (!requireConfirmation)
+                    {
+                        Vector3 current = palette.RgbAt(0);
+
+                        if (_palette != current)
+                        {
+                            _palette = current;
+                            UpdateHsv();
+                        }
+
+                        _alpha = palette.First.W;
+                        _alphaEdited = _rgbEdited = false;
+                    }
+
+                    if (DrawPalette(palette, alpha, maxComponent, requireConfirmation))
+                    {
+                        Vector3? rgb = _rgbEdited || requireConfirmation && !_alphaEdited
+                            ? Vector3.Clamp(_palette, Vector3.Zero, new Vector3(maxComponent))
+                            : null;
+                        edit = new(new(rgb?.X, rgb?.Y, rgb?.Z), _alphaEdited ? _alpha : null);
+                    }
                 }
             }
         }
@@ -131,22 +258,33 @@ internal sealed class EditorColorField
         return edit;
     }
 
+    private static Vector2 MeasureSwatch(int shown, float extraWidth, out EditorScreenArea swatch)
+    {
+        Vector2 cursor = ImGui.GetCursorScreenPos();
+        float height = ImGui.GetFrameHeight();
+        Vector2 limit = cursor + new Vector2(ImGui.GetContentRegionAvail().X, height);
+        float? joinedStart = EditorFieldFrame.InputJoin.ContentStartX(cursor, limit);
+        float left = joinedStart ?? cursor.X;
+        float width = height * (shown == 1 ? 1f : 2.2f) + extraWidth;
+
+        if (joinedStart is null || shown > 1)
+            width = Math.Clamp(width, 1f, MathF.Max(1f, (limit.X - left) * .32f));
+
+        swatch = new(new(left, cursor.Y), new(left + width, limit.Y));
+        return swatch.Max - cursor;
+    }
+
     private static bool DrawPaletteButton(Palette palette, out EditorScreenArea swatch)
     {
         int shown = Math.Min(3, palette.Count);
         string extra = palette.Count > shown ? $"+{palette.Count - shown}" : string.Empty;
-        float height = ImGui.GetFrameHeight();
         float extraWidth = extra.Length == 0 ? 0 : ImGui.CalcTextSize(extra).X + EditorLayout.Scaled(8);
-        float width = Math.Max(1, Math.Min(height * (shown == 1 ? 1 : 2.2f) + extraWidth, ImGui.GetContentRegionAvail().X * .32f));
-        Vector2 pos = ImGui.GetCursorScreenPos();
-
-        Vector2 size = new(width, height);
-        swatch = new(pos, pos + size);
+        Vector2 size = MeasureSwatch(shown, extraWidth, out swatch);
         if (shown == 1)
         {
             bool clicked = ImGui.ColorButton("##colors", new Vector4(palette.RgbAt(0), 1f),
                 ImGuiColorEditFlags.NoTooltip | ImGuiColorEditFlags.NoDragDrop | ImGuiColorEditFlags.NoBorder, size);
-            EditorFieldFrame.DrawInsetBorder(ImGui.IsItemHovered() ? ThemeColors.TextDisabled : EditorFieldFrame.NeutralFormBorder);
+            EditorFieldFrame.DrawInsetBorder(EditorFieldFrame.NeutralFormBorder, ThemeColors.TextDisabled);
             return clicked;
         }
 
@@ -159,20 +297,20 @@ internal sealed class EditorColorField
         float pad = EditorLayout.Scaled(3);
         var draw = ImGui.GetWindowDrawList();
         float gap = EditorLayout.Scaled(1f);
-        float segment = MathF.Max(1f, (width - extraWidth - 2 * pad - (shown - 1) * gap) / shown);
+        float segment = MathF.Max(1f, (swatch.Max.X - swatch.Min.X - extraWidth - 2 * pad - (shown - 1) * gap) / shown);
         for (int i = 0; i < shown; ++i)
         {
-            Vector2 from = pos + new Vector2(pad + i * (segment + gap), pad);
-            draw.AddRectFilled(from, from + new Vector2(segment, height - 2 * pad),
+            Vector2 from = swatch.Min + new Vector2(pad + i * (segment + gap), pad);
+            draw.AddRectFilled(from, from + new Vector2(segment, size.Y - 2 * pad),
                 ImGui.GetColorU32(new Vector4(palette.RgbAt(i), 1)), pad * .5f);
         }
 
         if (extra.Length > 0)
-            draw.AddText(pos + new Vector2(width - extraWidth + pad, (height - ImGui.GetTextLineHeight()) / 2), ImGui.GetColorU32(ImGuiCol.Text), extra);
+            draw.AddText(new Vector2(swatch.Max.X - extraWidth + pad, swatch.Min.Y + (size.Y - ImGui.GetTextLineHeight()) / 2), ImGui.GetColorU32(ImGuiCol.Text), extra);
         return open;
     }
 
-    private bool DrawPalette(Palette palette, bool alpha, float maxComponent)
+    private bool DrawPalette(Palette palette, bool alpha, float maxComponent, bool requireConfirmation)
     {
         var cancel = new EditorBadgeRenderer.InlineAction("cancelPalette",
             EditorBadge.IconOnly(FontAwesomeIcon.Times, color: ThemeColors.AccentGrey));
@@ -209,18 +347,25 @@ internal sealed class EditorColorField
                 _alphaEdited = true;
         }
 
-        float applyWidth = EditorButton.MeasureWidth(FontAwesomeIcon.Check, "Apply");
-        float hexWidth = width - applyWidth - ImGui.GetStyle().ItemSpacing.X;
-        bool inline = hexWidth >= ImGui.CalcTextSize("#FFFFFF").X + 2f * ImGui.GetStyle().FramePadding.X;
+        var applyButton = new EditorButton("apply", FontAwesomeIcon.Check, "Apply", ThemeColors.AccentPrimary, EditorButton.Style.FormAction);
+        float hexWidth = requireConfirmation
+            ? width - applyButton.MeasureWidth() - ImGui.GetStyle().ItemSpacing.X
+            : width;
+        bool inline = requireConfirmation && hexWidth >= ImGui.CalcTextSize("#FFFFFF").X + 2f * ImGui.GetStyle().FramePadding.X;
         ImGui.SetNextItemWidth(inline ? hexWidth : width);
-        if (EditorFieldFrame.FinishInput(ImGui.ColorEdit3("##hex", ref _palette, ImGuiColorEditFlags.InputRgb | ImGuiColorEditFlags.DisplayHex
-            | ImGuiColorEditFlags.NoSmallPreview | ImGuiColorEditFlags.NoPicker | ImGuiColorEditFlags.NoOptions)))
+        bool hexChanged = EditorFieldFrame.FinishInput(ImGui.ColorEdit3("##hex", ref _palette, ImGuiColorEditFlags.InputRgb | ImGuiColorEditFlags.DisplayHex
+            | ImGuiColorEditFlags.NoSmallPreview | ImGuiColorEditFlags.NoPicker | ImGuiColorEditFlags.NoOptions));
+
+        if (hexChanged)
             UpdateHsv(rgbEdited: true);
+
+        if (!requireConfirmation)
+            return _rgbEdited || _alphaEdited;
 
         if (inline)
             ImGui.SameLine();
         Vector2 size = new(ImGui.GetContentRegionAvail().X, ImGui.GetFrameHeight());
-        bool apply = EditorButton.DrawFormAction("apply", FontAwesomeIcon.Check, "Apply", ThemeColors.AccentPrimary, size);
+        bool apply = applyButton.Draw(size);
         if (apply)
             ImGui.CloseCurrentPopup();
 

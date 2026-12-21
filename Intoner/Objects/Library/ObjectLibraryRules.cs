@@ -3,7 +3,6 @@ using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Diagnostics.CodeAnalysis;
-using System.Numerics;
 
 namespace Intoner.Objects.Library;
 
@@ -23,18 +22,6 @@ internal static class ObjectLibraryRules
         => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
     public static string ResolveAvailableGroupName(
-        ObjectLibrarySnapshot library,
-        string preferredName,
-        Guid? parentFolderId)
-    {
-        ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(library);
-        HashSet<string> siblingNames = hierarchy.GetChildren(parentFolderId)
-            .Select(static group => group.Name)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return ResolveAvailableGroupName(preferredName, siblingNames);
-    }
-
-    public static string ResolveAvailableGroupName(
         string preferredName,
         IReadOnlySet<string> unavailableNames)
         => TextUtility.ResolveAvailableName(NormalizeName(preferredName), unavailableNames, MaximumNameLength);
@@ -43,24 +30,15 @@ internal static class ObjectLibraryRules
         ObjectLibraryPreset? preset,
         [NotNullWhen(true)] out ObjectLibraryPreset? normalizedPreset)
     {
-        if (preset is null || !IsFinite(preset.Scale))
+        if (preset is null || !NumericsUtility.IsFinite(preset.Scale))
         {
             normalizedPreset = null;
             return false;
         }
 
-        ObjectData? model = preset.Model switch
-        {
-            BgObjectModel bgObject when preset.Kind == ObjectKind.BgObject => bgObject,
-            FurnitureModel furniture when preset.Kind == ObjectKind.Furniture
-                => furniture.AttachmentParentId is null ? furniture : furniture with { AttachmentParentId = null },
-            VfxModel vfx when preset.Kind == ObjectKind.Vfx => vfx,
-            LightModel light when preset.Kind == ObjectKind.Light => light,
-            _ => null,
-        };
-        if (model is null
-         || !ObjectSnapshotUtility.TryNormalizeRootResourcePath(model, out ObjectData normalizedModel)
-         || !HasRequiredAsset(normalizedModel)
+        if (preset.Model is not { } model || model.Kind != preset.Kind
+         || model.NormalizeRootResourcePath() is not { } normalizedModel
+         || normalizedModel is not LightModel && normalizedModel.RootResourcePath.Length == 0
          || normalizedModel is BgObjectModel { ColliderDefinition: { } definition } bg
             && !BgColliderDefinitionUtility.IsValid(definition, bg.ModelPath))
         {
@@ -68,52 +46,29 @@ internal static class ObjectLibraryRules
             return false;
         }
 
+        if (normalizedModel is FurnitureModel { AttachmentParentId: not null } furniture)
+            normalizedModel = furniture with { AttachmentParentId = null };
+
         normalizedPreset = ReferenceEquals(preset.Model, normalizedModel) ? preset : preset with { Model = normalizedModel };
         return true;
     }
 
     public static bool HasSameSource(ObjectLibraryPreset left, ObjectLibraryPreset right)
-        => left.Kind == right.Kind
+        => left.Kind == right.Kind && left.Model is not null && right.Model is not null
+        && left.Model.Kind == right.Model.Kind
+        && string.Equals(left.Model.RootResourcePath, right.Model.RootResourcePath, StringComparison.OrdinalIgnoreCase)
         && (left.Model, right.Model) switch
         {
-            (BgObjectModel leftModel, BgObjectModel rightModel)
-                => PathsMatch(leftModel.ModelPath, rightModel.ModelPath)
-                && leftModel.ColliderDefinition == rightModel.ColliderDefinition,
-            (FurnitureModel leftModel, FurnitureModel rightModel)
-                => leftModel.HousingRowId == rightModel.HousingRowId
-                && leftModel.ItemRowId == rightModel.ItemRowId
-                && PathsMatch(leftModel.SharedGroupPath, rightModel.SharedGroupPath),
-            (VfxModel leftModel, VfxModel rightModel)
-                => PathsMatch(leftModel.VfxPath, rightModel.VfxPath),
-            (LightModel leftModel, LightModel rightModel)
-                => leftModel.LightType == rightModel.LightType
-                && PathsMatch(leftModel.ProjectionTexturePath, rightModel.ProjectionTexturePath),
-            _ => false,
+            (BgObjectModel a, BgObjectModel b) => a.ColliderDefinition == b.ColliderDefinition,
+            (FurnitureModel a, FurnitureModel b) => a.HousingRowId == b.HousingRowId && a.ItemRowId == b.ItemRowId,
+            (LightModel a, LightModel b) => a.LightType == b.LightType,
+            _ => true,
         };
 
-    public static bool CanReceiveEntries(IReadOnlyList<ObjectLibraryFolder> folders, Guid? folderId)
-        => !folderId.HasValue || folders.Any(folder => folder.Id == folderId.Value);
-
     public static ObjectLibraryEntry MoveEntry(ObjectLibraryEntry entry, Guid? folderId)
-        => ClearPrefabPlacement(entry with { FolderId = folderId });
-
-    public static bool TryNormalizeWorldTransform(
-        SceneTransform? transform,
-        Vector3 scale,
-        [NotNullWhen(true)] out SceneTransform? normalizedTransform)
-    {
-        if (transform is null
-         || !IsFinite(transform.Position)
-         || !IsFinite(transform.RotationDegrees)
-         || !IsFinite(scale))
-        {
-            normalizedTransform = null;
-            return false;
-        }
-
-        normalizedTransform = transform with { Scale = scale };
-        return true;
-    }
+        => entry.FolderId == folderId && entry.WorldTransform is null && entry.AttachmentParentEntryId is null
+            ? entry
+            : entry with { FolderId = folderId, WorldTransform = null, AttachmentParentEntryId = null };
 
     public static ObjectLibraryContent Normalize(
         IEnumerable<ObjectLibraryEntry> entries,
@@ -126,55 +81,21 @@ internal static class ObjectLibraryRules
             .Select(static (entry, index) => (entry.Id, Index: index))
             .ToDictionary(static entry => entry.Id, static entry => entry.Index);
         HashSet<Guid> assignedEntryIds = [];
-        HashSet<Guid> groupIds = normalizedFolders.Select(static folder => folder.Id).ToHashSet();
-        Dictionary<Guid, HashSet<string>> groupNames = CreateSiblingNameSets(normalizedFolders);
         HashSet<Guid> folderIds = normalizedFolders.Select(static folder => folder.Id).ToHashSet();
+        HashSet<Guid> groupIds = new(folderIds);
+        Dictionary<Guid, HashSet<string>> groupNames = CreateSiblingNameSets(normalizedFolders);
         List<ObjectLibraryPrefab> normalizedPrefabs = [];
 
         foreach (ObjectLibraryPrefab prefab in prefabs)
         {
-            string name = NormalizeName(prefab.Name);
-            Guid? parentFolderId = NormalizeParentFolderId(prefab.ParentFolderId);
-            HashSet<string> siblingNames = GetSiblingNameSet(groupNames, parentFolderId);
             Guid[] memberIds = prefab.EntryIds.Distinct().ToArray();
-            if (prefab.Id == Guid.Empty
-             || name.Length == 0
-             || prefab.CreatedAtUtc == default
-             || !prefab.CapturedIn.IsAssigned
-             || memberIds.Length == 0
-             || groupIds.Contains(prefab.Id)
-             || parentFolderId is { } parentId && !folderIds.Contains(parentId)
-             || siblingNames.Contains(name)
-             || memberIds.Any(id => !entryIndices.ContainsKey(id) || assignedEntryIds.Contains(id)))
-            {
+            if (groupIds.Contains(prefab.Id) || memberIds.Any(id => !entryIndices.ContainsKey(id) || assignedEntryIds.Contains(id)))
                 continue;
-            }
 
-            ObjectLibraryEntry[] members = new ObjectLibraryEntry[memberIds.Length];
-            bool valid = true;
-            for (int index = 0; index < memberIds.Length; ++index)
-            {
-                ObjectLibraryEntry entry = normalizedEntries[entryIndices[memberIds[index]]];
-                if (!TryNormalizeWorldTransform(entry.WorldTransform, entry.Preset.Scale, out SceneTransform? transform))
-                {
-                    valid = false;
-                    break;
-                }
-
-                members[index] = entry with
-                {
-                    FolderId = null,
-                    WorldTransform = transform,
-                };
-            }
-
-            if (!valid)
-            {
-                continue;
-            }
-
-            NormalizePrefabRelationships(members);
-            if (!ObjectLibraryPrefabPlacementResolver.CanResolve(members))
+            ObjectLibraryEntry[] members = memberIds.Select(id => normalizedEntries[entryIndices[id]]).ToArray();
+            if (!TryNormalizePrefab(prefab, members, out ObjectLibraryPrefab normalized)
+                || normalized.ParentFolderId is { } parent && !folderIds.Contains(parent)
+                || !GetSiblingNameSet(groupNames, normalized.ParentFolderId).Add(normalized.Name))
             {
                 continue;
             }
@@ -186,14 +107,7 @@ internal static class ObjectLibraryRules
             }
 
             _ = groupIds.Add(prefab.Id);
-            _ = siblingNames.Add(name);
-            normalizedPrefabs.Add(prefab with
-            {
-                Name = name,
-                ParentFolderId = parentFolderId,
-                Color = ObjectFolderUtility.SanitizeFolderColorValue(prefab.Color),
-                EntryIds = memberIds,
-            });
+            normalizedPrefabs.Add(normalized);
         }
 
         for (int index = 0; index < normalizedEntries.Length; ++index)
@@ -213,18 +127,59 @@ internal static class ObjectLibraryRules
         return new ObjectLibraryContent(normalizedEntries, normalizedFolders, normalizedPrefabs.ToArray());
     }
 
-    public static bool ContentEquals(ObjectLibrarySnapshot snapshot, ObjectLibraryContent content)
+    public static bool IsValidPrefab(ObjectLibraryPrefab prefab, IReadOnlyList<ObjectLibraryEntry> entries)
     {
-        if (!snapshot.Entries.SequenceEqual(content.Entries)
-         || !snapshot.Folders.SequenceEqual(content.Folders)
-         || snapshot.Prefabs.Count != content.Prefabs.Length)
+        ObjectLibraryEntry[] members = NormalizeEntries(entries);
+        return members.Length == entries.Count
+            && TryNormalizePrefab(prefab, members, out ObjectLibraryPrefab normalized)
+            && members.SequenceEqual(entries)
+            && PrefabEquals(normalized, prefab);
+    }
+
+    private static bool TryNormalizePrefab(ObjectLibraryPrefab prefab, ObjectLibraryEntry[] members, out ObjectLibraryPrefab normalized)
+    {
+        normalized = null!;
+        string name = NormalizeName(prefab.Name);
+        if (prefab.Id == Guid.Empty || prefab.ParentFolderId == prefab.Id || name.Length == 0
+            || prefab.CreatedAtUtc == default || prefab.CapturedIn is not { IsAssigned: true }
+            || members.Length == 0)
         {
             return false;
         }
 
-        for (int index = 0; index < snapshot.Prefabs.Count; ++index)
+        NormalizePrefabRelationships(members);
+        if (!ObjectLibraryPrefabPlacementResolver.CanResolve(members))
+            return false;
+
+        normalized = prefab with
         {
-            if (!PrefabEquals(snapshot.Prefabs[index], content.Prefabs[index]))
+            Name = name,
+            ParentFolderId = NormalizeParentFolderId(prefab.ParentFolderId),
+            Color = ObjectFolderUtility.SanitizeFolderColorValue(prefab.Color),
+            EntryIds = members.Select(static entry => entry.Id).ToArray(),
+        };
+        return true;
+    }
+
+    public static bool ContentEquals(ObjectLibrarySnapshot snapshot, ObjectLibraryContent content)
+        => ContentEquals(content, snapshot.Entries, snapshot.Folders, snapshot.Prefabs);
+
+    public static bool ContentEquals(
+        ObjectLibraryContent content,
+        IReadOnlyList<ObjectLibraryEntry> entries,
+        IReadOnlyList<ObjectLibraryFolder> folders,
+        IReadOnlyList<ObjectLibraryPrefab> prefabs)
+    {
+        if (!content.Entries.SequenceEqual(entries)
+         || !content.Folders.SequenceEqual(folders)
+         || content.Prefabs.Length != prefabs.Count)
+        {
+            return false;
+        }
+
+        for (int index = 0; index < prefabs.Count; ++index)
+        {
+            if (!PrefabEquals(content.Prefabs[index], prefabs[index]))
             {
                 return false;
             }
@@ -267,20 +222,18 @@ internal static class ObjectLibraryRules
 
         RemoveInvalidHierarchyNodes(normalized);
         Dictionary<Guid, HashSet<string>> siblingNames = [];
-        normalized.RemoveAll(folder => !GetSiblingNameSet(siblingNames, folder.ParentFolderId).Add(folder.Name));
-        RemoveInvalidHierarchyNodes(normalized);
+
+        if (normalized.RemoveAll(folder => !GetSiblingNameSet(siblingNames, folder.ParentFolderId).Add(folder.Name)) > 0)
+            RemoveInvalidHierarchyNodes(normalized);
+
         return normalized.ToArray();
     }
 
     private static void RemoveInvalidHierarchyNodes(List<ObjectLibraryFolder> folders)
     {
-        while (!ObjectLibraryHierarchy.TryCreate(folders, [], out _, out IReadOnlySet<Guid> invalidIds))
+        if (folders.Count > 0 && !ObjectLibraryHierarchy.TryIndex(folders, out _, out var invalidIds))
         {
-            if (folders.RemoveAll(folder => invalidIds.Contains(folder.Id)) == 0)
-            {
-                folders.Clear();
-                return;
-            }
+            folders.RemoveAll(folder => invalidIds.Contains(folder.Id));
         }
     }
 
@@ -319,67 +272,70 @@ internal static class ObjectLibraryRules
         HashSet<Guid> ids = [];
         foreach (ObjectLibraryEntry entry in entries)
         {
-            string name = NormalizeName(entry.Name);
-            if (entry.Id == Guid.Empty
-             || name.Length == 0
-             || entry.CreatedAtUtc == default
-             || !ids.Add(entry.Id)
-             || !TryNormalizePreset(entry.Preset, out ObjectLibraryPreset? preset))
-            {
-                continue;
-            }
-
-            normalized.Add(entry with
-            {
-                Name = name,
-                Preset = preset,
-            });
+            if (ids.Add(entry.Id) && TryNormalizeEntry(entry, out ObjectLibraryEntry member))
+                normalized.Add(member);
         }
 
         return normalized.ToArray();
     }
 
+    public static bool TryNormalizeEntry(ObjectLibraryEntry entry, out ObjectLibraryEntry normalized)
+    {
+        normalized = entry;
+        if (entry.Id == Guid.Empty || entry.CreatedAtUtc == default)
+            return false;
+
+        if (entry.Environment is { } environment)
+        {
+            if (entry.Preset is not null || entry.WorldTransform is not null || entry.AttachmentParentEntryId.HasValue
+                || environment.Id != entry.Id || !string.Equals(environment.Name, entry.Name, StringComparison.Ordinal)
+                || !environment.TryNormalize(out var preset))
+                return false;
+
+            if (!ReferenceEquals(environment, preset))
+                normalized = entry with { Name = preset.Name, Environment = preset };
+
+            return true;
+        }
+
+        string name = NormalizeName(entry.Name);
+        if (name.Length == 0 || !TryNormalizePreset(entry.Preset, out ObjectLibraryPreset? normalizedPreset))
+            return false;
+
+        SceneTransform? transform = entry.WorldTransform;
+        if (transform is not null)
+        {
+            if (!NumericsUtility.IsFinite(transform.Position) || !NumericsUtility.IsFinite(transform.RotationDegrees))
+                return false;
+
+            if (transform.Scale != normalizedPreset.Scale)
+                transform = transform with { Scale = normalizedPreset.Scale };
+        }
+
+        if (!string.Equals(name, entry.Name, StringComparison.Ordinal)
+            || !ReferenceEquals(normalizedPreset, entry.Preset) || !ReferenceEquals(transform, entry.WorldTransform))
+            normalized = entry with { Name = name, Preset = normalizedPreset, WorldTransform = transform };
+
+        return true;
+    }
+
     private static void NormalizePrefabRelationships(ObjectLibraryEntry[] entries)
     {
-        Dictionary<Guid, ObjectLibraryEntry> byId = entries.ToDictionary(static entry => entry.Id);
+        HashSet<Guid>? furniture = null;
         for (int index = 0; index < entries.Length; ++index)
         {
             ObjectLibraryEntry entry = entries[index];
-            if (entry.AttachmentParentEntryId is not { } parentId)
+            Guid? parent = entry.AttachmentParentEntryId;
+            if (parent is { } parentId)
             {
-                continue;
+                furniture ??= entries.Where(static member => member.Preset?.Model is FurnitureModel)
+                    .Select(static member => member.Id).ToHashSet();
+                if (parentId == entry.Id || !furniture.Contains(entry.Id) || !furniture.Contains(parentId))
+                    parent = null;
             }
 
-            if (entry.Preset.Model is not FurnitureModel
-             || parentId == entry.Id
-             || !byId.TryGetValue(parentId, out ObjectLibraryEntry? parent)
-             || parent.Preset.Model is not FurnitureModel)
-            {
-                entries[index] = entry with { AttachmentParentEntryId = null };
-            }
+            if (entry.FolderId.HasValue || entry.AttachmentParentEntryId != parent)
+                entries[index] = entry with { FolderId = null, AttachmentParentEntryId = parent };
         }
     }
-
-    private static ObjectLibraryEntry ClearPrefabPlacement(ObjectLibraryEntry entry)
-        => entry with
-        {
-            AttachmentParentEntryId = null,
-            WorldTransform = null,
-        };
-
-    private static bool HasRequiredAsset(ObjectData model)
-        => model switch
-        {
-            BgObjectModel bgObject => bgObject.ModelPath.Length > 0,
-            FurnitureModel furniture => furniture.SharedGroupPath.Length > 0,
-            VfxModel vfx => vfx.VfxPath.Length > 0,
-            LightModel => true,
-            _ => false,
-        };
-
-    private static bool PathsMatch(string left, string right)
-        => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsFinite(Vector3 value)
-        => float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 }

@@ -31,6 +31,9 @@ internal sealed class HierarchyIndex<TId, TNode>
     public IReadOnlyList<TNode> Roots
         => GetChildren(RootId);
 
+    public TId GetId(TNode node)
+        => _getId(node);
+
     public bool Contains(TId id)
         => _nodes.ContainsKey(id);
 
@@ -41,23 +44,10 @@ internal sealed class HierarchyIndex<TId, TNode>
         => _children.GetValueOrDefault(parentId) ?? [];
 
     public IReadOnlyList<TNode> GetDescendants(TId parentId)
-    {
-        List<TNode> descendants = [];
-        AddDescendants(parentId, descendants);
-        return descendants;
-    }
+        => EnumerateDescendants(parentId).ToArray();
 
     public IReadOnlyList<TNode> GetSubtree(TId id)
-    {
-        if (!_nodes.TryGetValue(id, out TNode? node))
-        {
-            return [];
-        }
-
-        List<TNode> subtree = [node];
-        AddDescendants(id, subtree);
-        return subtree;
-    }
+        => _nodes.TryGetValue(id, out TNode? node) ? [node, .. EnumerateDescendants(id)] : [];
 
     public bool IsDescendantOf(TId candidateId, TId ancestorId)
     {
@@ -79,27 +69,26 @@ internal sealed class HierarchyIndex<TId, TNode>
         return false;
     }
 
-    public IReadOnlyDictionary<TId, IReadOnlyList<TValue>> CollectSubtreeValues<TValue>(
-        Func<TNode, IEnumerable<TValue>> getDirectValues)
+    /// <summary> builds each node once from its children, preserving sibling and root order </summary>
+    public IReadOnlyList<TResult> BuildTree<TResult>(Func<TNode, IReadOnlyList<TResult>, TResult> build)
     {
-        ArgumentNullException.ThrowIfNull(getDirectValues);
-        List<TNode> traversal = [];
-        AddDescendants(RootId, traversal);
-        Dictionary<TId, IReadOnlyList<TValue>> values = new(_comparer);
-        for (int index = traversal.Count - 1; index >= 0; --index)
-        {
-            TNode node = traversal[index];
-            TId id = _getId(node);
-            List<TValue> subtreeValues = [.. getDirectValues(node)];
-            foreach (TNode child in GetChildren(id))
-            {
-                subtreeValues.AddRange(values[_getId(child)]);
-            }
+        ArgumentNullException.ThrowIfNull(build);
+        var traversal = GetDescendants(RootId);
+        Stack<TResult> pending = [];
 
-            values.Add(id, subtreeValues.ToArray());
+        // reverse traversal leaves the first child on top when we reach its parent
+        for (int i = traversal.Count - 1; i >= 0; --i)
+        {
+            TNode node = traversal[i];
+            int count = GetChildren(GetId(node)).Count;
+            TResult[] children = count == 0 ? [] : new TResult[count];
+            for (int child = 0; child < count; ++child)
+                children[child] = pending.Pop();
+
+            pending.Push(build(node, children));
         }
 
-        return values;
+        return pending.ToArray();
     }
 
     public static bool TryCreate(
@@ -116,7 +105,7 @@ internal sealed class HierarchyIndex<TId, TNode>
         ArgumentNullException.ThrowIfNull(getParentId);
 
         comparer ??= EqualityComparer<TId>.Default;
-        TNode[] orderedNodes = nodes.ToArray();
+        IReadOnlyList<TNode> orderedNodes = nodes as IReadOnlyList<TNode> ?? nodes.ToArray();
         Dictionary<TId, TNode> byId = new(comparer);
         Dictionary<TId, List<TNode>> children = new(comparer);
         Dictionary<TId, TId> parents = new(comparer);
@@ -140,12 +129,6 @@ internal sealed class HierarchyIndex<TId, TNode>
             }
 
             TId parentId = getParentId(node);
-            if (!comparer.Equals(parentId, rootId) && !byId.ContainsKey(parentId))
-            {
-                _ = invalid.Add(id);
-                continue;
-            }
-
             if (!children.TryGetValue(parentId, out List<TNode>? siblings))
             {
                 siblings = [];
@@ -156,78 +139,40 @@ internal sealed class HierarchyIndex<TId, TNode>
             parents.Add(id, parentId);
         }
 
-        HashSet<TId> reachable = new(comparer);
-        AddReachable(rootId, children, getId, invalid, reachable);
-        invalid.UnionWith(byId.Keys.Where(id => !reachable.Contains(id)));
+        var childrenById = children.ToDictionary(
+            static pair => pair.Key,
+            static pair => (IReadOnlyList<TNode>)pair.Value.AsReadOnly(),
+            comparer);
+        var candidate = new HierarchyIndex<TId, TNode>(byId, childrenById, parents, getId, comparer, rootId);
+
+        if (candidate.EnumerateDescendants(rootId).Count() != byId.Count)
+        {
+            invalid.UnionWith(byId.Keys);
+            foreach (TNode node in candidate.EnumerateDescendants(rootId))
+                invalid.Remove(getId(node));
+        }
 
         invalidIds = invalid;
-        if (invalid.Count > 0)
-        {
-            index = null!;
-            return false;
-        }
-
-        Dictionary<TId, IReadOnlyList<TNode>> readOnlyChildren = children.ToDictionary(
-            static entry => entry.Key,
-            static entry => (IReadOnlyList<TNode>)Array.AsReadOnly(entry.Value.ToArray()),
-            comparer);
-        index = new HierarchyIndex<TId, TNode>(byId, readOnlyChildren, parents, getId, comparer, rootId);
-        return true;
+        index = invalid.Count == 0 ? candidate : null!;
+        return invalid.Count == 0;
     }
 
-    private void AddDescendants(TId parentId, ICollection<TNode> destination)
+    private IEnumerable<TNode> EnumerateDescendants(TId parentId)
     {
         Stack<TNode> pending = [];
-        IReadOnlyList<TNode> children = GetChildren(parentId);
-        for (int index = children.Count - 1; index >= 0; --index)
-        {
-            pending.Push(children[index]);
-        }
+        PushChildren(parentId);
 
         while (pending.TryPop(out TNode? node))
         {
-            destination.Add(node);
-            IReadOnlyList<TNode> descendants = GetChildren(_getId(node));
-            for (int index = descendants.Count - 1; index >= 0; --index)
-            {
-                pending.Push(descendants[index]);
-            }
-        }
-    }
-
-    private static void AddReachable(
-        TId parentId,
-        IReadOnlyDictionary<TId, List<TNode>> children,
-        Func<TNode, TId> getId,
-        IReadOnlySet<TId> invalid,
-        ISet<TId> reachable)
-    {
-        Stack<TNode> pending = [];
-        if (children.TryGetValue(parentId, out List<TNode>? childNodes))
-        {
-            for (int index = childNodes.Count - 1; index >= 0; --index)
-            {
-                pending.Push(childNodes[index]);
-            }
+            yield return node;
+            PushChildren(GetId(node));
         }
 
-        while (pending.TryPop(out TNode? child))
+        void PushChildren(TId id)
         {
-            TId childId = getId(child);
-            if (invalid.Contains(childId) || !reachable.Add(childId))
-            {
-                continue;
-            }
-
-            if (!children.TryGetValue(childId, out List<TNode>? descendants))
-            {
-                continue;
-            }
-
-            for (int index = descendants.Count - 1; index >= 0; --index)
-            {
-                pending.Push(descendants[index]);
-            }
+            IReadOnlyList<TNode> children = GetChildren(id);
+            for (int index = children.Count - 1; index >= 0; --index)
+                pending.Push(children[index]);
         }
     }
 }

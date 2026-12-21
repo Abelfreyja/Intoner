@@ -31,14 +31,17 @@ internal sealed unsafe class ObjectResourceCreateFileHook : IDisposable
         _hooks = new InteropHookCollection(logger);
         try
         {
-            _createFileHook = _hooks.Add(gameInteropProvider.HookFromImport<CreateFileWDelegate>(
-                null,
-                "KERNEL32.dll",
-                "CreateFileW",
-                0,
-                CreateFileWDetour));
+            lock (_hooks.RegistrationLock)
+            {
+                _createFileHook = _hooks.Add(gameInteropProvider.HookFromImport<CreateFileWDelegate>(
+                    null,
+                    "KERNEL32.dll",
+                    "CreateFileW",
+                    0,
+                    CreateFileWDetour));
 
-            _createFileOriginal = _createFileHook?.Original;
+                _createFileOriginal = _createFileHook?.Original;
+            }
         }
         catch
         {
@@ -48,26 +51,15 @@ internal sealed unsafe class ObjectResourceCreateFileHook : IDisposable
         }
     }
 
-    public bool IsDisposed
-        => _hooks.IsDisposed;
-
     public bool Enable()
         => !_disposeState.IsDisposing && _createFileHook is not null && _hooks.Enable();
 
     public void Dispose()
-    {
-        if (!_disposeState.TryBeginDispose() && _hooks.IsDisposed)
+        => _disposeState.DisposeOnce(() =>
         {
-            return;
-        }
-
-        _hooks.Dispose();
-
-        if (_hooks.IsDisposed)
-        {
+            _hooks.Dispose();
             _activePayload.Dispose();
-        }
-    }
+        });
 
     public ReadScope EnterRead(byte* address, int length)
     {

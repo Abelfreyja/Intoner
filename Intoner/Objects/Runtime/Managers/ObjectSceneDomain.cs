@@ -69,6 +69,12 @@ internal sealed class ObjectSceneDomain : ISceneItemDomain
     public SceneMutationStatus ApplyStoredChanges(IReadOnlyList<SceneItemSnapshotChange> changes)
         => _mutationService.ApplyStoredSnapshotChanges(changes);
 
+    public SceneMutationStatus ApplySceneEdit(IReadOnlyList<SceneItemSnapshotChange> changes, SceneLayoutEdits updates)
+        => _mutationService.ApplySnapshotChanges(changes, updates);
+
+    public SceneMutationStatus ApplyStoredSceneEdit(IReadOnlyList<SceneItemSnapshotChange> changes, SceneLayoutEdits updates)
+        => _mutationService.ApplyStoredSnapshotChanges(changes, updates);
+
     public void ReconcileStoredChanges()
     {
         if (!_sceneState.GetRefreshState().NeedsRefresh || !_scene.ShouldApplyChangesNow())

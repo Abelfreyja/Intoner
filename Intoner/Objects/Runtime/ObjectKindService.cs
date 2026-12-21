@@ -1,5 +1,3 @@
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
-using Intoner.Objects.Assets;
 using Intoner.Objects.Interop;
 using Intoner.Objects.Models;
 using Intoner.Objects.UI;
@@ -47,9 +45,13 @@ internal interface IObjectKindService
 
 internal sealed class ObjectKindService : IObjectKindService
 {
+    private static readonly ObjectData[] Defaults = [new LightModel(), new BgObjectModel(), new FurnitureModel(), new VfxModel()];
+
     private readonly ISceneLocationService _locationService;
     private readonly CameraCollisionService _cameraCollision;
     private readonly FurnitureEmoteGuard _emoteGuard;
+
+    private IReadOnlyList<ObjectKindInfo> _kindInfos = [];
 
     public ObjectKindService(CameraCollisionService cameraCollision, FurnitureEmoteGuard emoteGuard,
         ISceneLocationService locationService)
@@ -60,231 +62,80 @@ internal sealed class ObjectKindService : IObjectKindService
     }
 
     public IReadOnlyList<ObjectKindInfo> GetKindInfos()
-        => Enum.GetValues<ObjectKind>()
-            .Order()
-            .Select(kind => new ObjectKindInfo
-            {
-                Kind = kind,
-                DisplayName = kind.GetDisplayName(),
-                CanCreate = CanCreate(kind),
-            })
-            .ToList();
-
-    public bool CanCreate(ObjectKind kind)
-        => kind switch
-        {
-            ObjectKind.BgObject => true,
-            ObjectKind.Furniture => _cameraCollision.IsFurnitureAvailable && _emoteGuard.IsAvailable,
-            ObjectKind.Vfx => true,
-            ObjectKind.Light => true,
-            _ => false,
-        };
-
-    public ObjectSnapshot CreateDefaultSnapshot(ObjectKind kind, SceneTransform transform, string name)
-        => kind switch
-        {
-            ObjectKind.BgObject => CreateSnapshot(kind, transform, name, new BgObjectModel()),
-            ObjectKind.Furniture => CreateSnapshot(kind, transform, name, new FurnitureModel()),
-            ObjectKind.Vfx => CreateSnapshot(kind, transform, name, new VfxModel()),
-            ObjectKind.Light => CreateSnapshot(kind, transform, name, new LightModel()),
-            _ => throw new InvalidOperationException($"unsupported object kind {kind}"),
-        };
-
-    public bool TrySanitizeSnapshot(ObjectSnapshot snapshot, out ObjectSnapshot sanitizedSnapshot)
     {
-        if (!_locationService.IsValidWorldSelection(snapshot.CreatedIn.Worlds)
-         || snapshot.CreatedIn.HasLocation && !snapshot.CreatedIn.IsAssigned
-         || !IsValidSnapshot(snapshot)
-         || !ObjectSnapshotUtility.TryNormalizeRootResourcePath(snapshot.Model, out ObjectData normalizedModel))
+        var current = _kindInfos;
+        ObjectKindInfo[]? updated = null;
+        for (int i = 0; i < Defaults.Length; ++i)
         {
-            sanitizedSnapshot = null!;
-            return false;
+            var model = Defaults[i];
+            bool available = IsAvailable(model);
+
+            if (i < current.Count && current[i].CanCreate == available)
+                continue;
+
+            updated ??= current.Count == 0 ? new ObjectKindInfo[Defaults.Length] : current.ToArray();
+            updated[i] = new() { Kind = model.Kind, DisplayName = model.Kind.GetDisplayName(), CanCreate = available };
         }
 
-        if (!ReferenceEquals(snapshot.Model, normalizedModel))
-        {
-            snapshot = snapshot with { Model = normalizedModel };
-        }
+        if (updated is null)
+            return current;
 
-        sanitizedSnapshot = snapshot.Kind switch
-        {
-            ObjectKind.BgObject => SanitizeBgObjectSnapshot(snapshot),
-            ObjectKind.Furniture => SanitizeFurnitureSnapshot(snapshot),
-            ObjectKind.Vfx => SanitizeVfxSnapshot(snapshot),
-            ObjectKind.Light => SanitizeLightSnapshot(snapshot),
-            _ => default!,
-        };
-
-        sanitizedSnapshot = sanitizedSnapshot with
-        {
-            Name = TextUtility.TrimOrFallback(snapshot.Name, snapshot.Kind.GetDisplayName()),
-            FolderPath = ObjectFolderUtility.SanitizeFolderPath(snapshot.FolderPath),
-            CollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId),
-        };
-        return true;
+        return _kindInfos = Array.AsReadOnly(updated);
     }
 
-    private static bool IsValidSnapshot(ObjectSnapshot snapshot)
-        => snapshot.Transform is not null
-        && NumericsUtility.IsFinite(snapshot.Transform.Position)
-        && NumericsUtility.IsFinite(snapshot.Transform.RotationDegrees)
-        && NumericsUtility.IsFinite(snapshot.Transform.Scale)
-        && snapshot.Kind switch
-        {
-            ObjectKind.BgObject => snapshot.Model is BgObjectModel model
-                && float.IsFinite(model.Transparency)
-                && NumericsUtility.IsFinite(model.DyeColor)
-                && (model.ColliderDefinition is null || BgColliderDefinitionUtility.IsValid(model.ColliderDefinition, model.ModelPath)),
-            ObjectKind.Furniture => snapshot.Model is FurnitureModel { Color: not null } model
-                && float.IsFinite(model.Transparency)
-                && NumericsUtility.IsFinite(model.Color.CustomColor),
-            ObjectKind.Vfx => snapshot.Model is VfxModel model
-                && NumericsUtility.IsFinite(model.Color)
-                && float.IsFinite(model.Speed)
-                && float.IsFinite(model.FadeInSeconds),
-            ObjectKind.Light => snapshot.Model is LightModel { Flags: not null, Shape: not null, Shadow: not null } model
-                && Enum.IsDefined(model.LightType)
-                && Enum.IsDefined(model.FalloffType)
-                && (string.IsNullOrEmpty(model.ProjectionTexturePath)
-                    || (LightModel.GetProjectionTextureType(model.LightType).HasValue
-                        && GameAssetPathRules.IsFileKind(model.ProjectionTexturePath, GameAssetFileKind.Tex)))
-                && NumericsUtility.IsFinite(model.Color)
-                && float.IsFinite(model.Intensity)
-                && float.IsFinite(model.Shape.Range)
-                && float.IsFinite(model.Shape.Falloff)
-                && float.IsFinite(model.Shape.LightAngle)
-                && float.IsFinite(model.Shape.FalloffAngle)
-                && NumericsUtility.IsFinite(model.Shape.AngleDegrees)
-                && float.IsFinite(model.Shadow.CharacterShadowRange)
-                && float.IsFinite(model.Shadow.ShadowPlaneNear)
-                && float.IsFinite(model.Shadow.ShadowPlaneFar),
-            _ => false,
-        };
+    public bool CanCreate(ObjectKind kind)
+        => GetDefault(kind) is { } model && IsAvailable(model);
 
-    private static ObjectSnapshot CreateSnapshot(ObjectKind kind, SceneTransform transform, string name, ObjectData model)
+    private bool IsAvailable(ObjectData model)
+        => model is not FurnitureModel || _cameraCollision.IsFurnitureAvailable && _emoteGuard.IsAvailable;
+
+    private static ObjectData? GetDefault(ObjectKind kind)
+    {
+        foreach (var model in Defaults)
+        {
+            if (model.Kind == kind)
+                return model;
+        }
+
+        return null;
+    }
+
+    public ObjectSnapshot CreateDefaultSnapshot(ObjectKind kind, SceneTransform transform, string name)
         => new()
         {
             Id = Guid.NewGuid(),
             Name = TextUtility.TrimOrFallback(name, kind.ToString()),
             Transform = transform with { Scale = Vector3.One },
-            Model = model,
+            Model = GetDefault(kind) ?? throw new InvalidOperationException($"unsupported object kind {kind}"),
             CreatedAtUtc = DateTime.UtcNow,
         };
 
-    private static Vector3 ClampScale(Vector3 scale, float minScale = SceneTransformMath.MinimumScale)
-        => new(
-            MathF.Max(minScale, scale.X),
-            MathF.Max(minScale, scale.Y),
-            MathF.Max(minScale, scale.Z));
-
-    private static TModel RequireModel<TModel>(ObjectSnapshot snapshot, ObjectKind expectedKind)
-        where TModel : ObjectData
+    public bool TrySanitizeSnapshot(ObjectSnapshot snapshot, out ObjectSnapshot sanitizedSnapshot)
     {
-        if (snapshot.Kind != expectedKind)
+        sanitizedSnapshot = null!;
+
+        if (!_locationService.IsValidWorldSelection(snapshot.CreatedIn.Worlds)
+         || snapshot.CreatedIn.HasLocation && !snapshot.CreatedIn.IsAssigned
+         || snapshot.Transform is not { } transform || !transform.IsFinite()
+         || snapshot.Model?.Sanitize()?.NormalizeRootResourcePath() is not { } model)
+            return false;
+
+        if (model is not LightModel)
         {
-            throw new InvalidOperationException($"expected kind {expectedKind} but received {snapshot.Kind}");
+            Vector3 scale = Vector3.Max(transform.Scale, new Vector3(SceneTransformMath.MinimumScale));
+
+            if (scale != transform.Scale)
+                transform = transform with { Scale = scale };
         }
 
-        if (snapshot.Model is TModel typedModel)
+        sanitizedSnapshot = snapshot with
         {
-            return typedModel;
-        }
-
-        throw new InvalidOperationException($"expected model {typeof(TModel).Name} but received {snapshot.Model.GetType().Name}");
-    }
-
-    private static ObjectSnapshot SanitizeBgObjectSnapshot(ObjectSnapshot snapshot)
-    {
-        var bgObjectModel = RequireModel<BgObjectModel>(snapshot, ObjectKind.BgObject);
-        return snapshot with
-        {
-            Transform = snapshot.Transform with
-            {
-                Scale = ClampScale(snapshot.Transform.Scale),
-            },
-            Model = bgObjectModel with
-            {
-                Transparency = Math.Clamp(bgObjectModel.Transparency, 0f, 1f),
-                DyeColor = ColorUtility.ClampNormalizedColor(bgObjectModel.DyeColor),
-            },
+            Model = model,
+            Transform = transform,
+            Name = TextUtility.TrimOrFallback(snapshot.Name, snapshot.Kind.GetDisplayName()),
+            FolderPath = ObjectFolderUtility.SanitizeFolderPath(snapshot.FolderPath),
+            CollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId),
         };
-    }
-
-    private static ObjectSnapshot SanitizeFurnitureSnapshot(ObjectSnapshot snapshot)
-    {
-        var furnitureModel = RequireModel<FurnitureModel>(snapshot, ObjectKind.Furniture);
-        return snapshot with
-        {
-            Transform = snapshot.Transform with
-            {
-                Scale = ClampScale(snapshot.Transform.Scale),
-            },
-            Model = furnitureModel with
-            {
-                Color = furnitureModel.Color with
-                {
-                    StainId = Math.Min(furnitureModel.Color.StainId, (byte)(SharedGroupLayoutInstance.ObjectStainCount - 1)),
-                    CustomColor = ColorUtility.ClampOpaqueNormalizedColor(furnitureModel.Color.CustomColor),
-                },
-                Transparency = Math.Clamp(furnitureModel.Transparency, 0f, 1f),
-                OutlineColor = Enum.IsDefined(furnitureModel.OutlineColor)
-                    ? furnitureModel.OutlineColor
-                    : ObjectOutlineColor.None,
-            },
-        };
-    }
-
-    private static ObjectSnapshot SanitizeVfxSnapshot(ObjectSnapshot snapshot)
-    {
-        var vfxModel = RequireModel<VfxModel>(snapshot, ObjectKind.Vfx);
-        return snapshot with
-        {
-            Transform = snapshot.Transform with
-            {
-                Scale = ClampScale(snapshot.Transform.Scale),
-            },
-            Model = vfxModel with
-            {
-                Color = ColorUtility.ClampNormalizedColor(vfxModel.Color),
-                Speed = VfxModel.ClampSpeed(vfxModel.Speed),
-                FadeInSeconds = VfxModel.ClampFadeInSeconds(vfxModel.FadeInSeconds),
-                LoopIntervalSeconds = VfxModel.ClampLoopIntervalSeconds(vfxModel.LoopIntervalSeconds),
-            },
-        };
-    }
-
-    private static ObjectSnapshot SanitizeLightSnapshot(ObjectSnapshot snapshot)
-    {
-        var lightModel = RequireModel<LightModel>(snapshot, ObjectKind.Light);
-        var shape = lightModel.Shape;
-        var shadow = lightModel.Shadow;
-
-        return snapshot with
-        {
-            Model = lightModel with
-            {
-                Color = new Vector3(
-                    Math.Clamp(lightModel.Color.X, 0f, LightModel.MaxColorComponent),
-                    Math.Clamp(lightModel.Color.Y, 0f, LightModel.MaxColorComponent),
-                    Math.Clamp(lightModel.Color.Z, 0f, LightModel.MaxColorComponent)),
-                Intensity = Math.Clamp(lightModel.Intensity, 0f, 100f),
-                Shape = shape with
-                {
-                    Range = Math.Clamp(shape.Range, 0.01f, 900f),
-                    Falloff = Math.Clamp(shape.Falloff, 0f, 1000f),
-                    LightAngle = Math.Clamp(shape.LightAngle, 0f, 180f),
-                    FalloffAngle = Math.Clamp(shape.FalloffAngle, 0f, 180f),
-                    AngleDegrees = new Vector2(
-                        Math.Clamp(shape.AngleDegrees.X, -90f, 90f),
-                        Math.Clamp(shape.AngleDegrees.Y, -90f, 90f)),
-                },
-                Shadow = shadow with
-                {
-                    CharacterShadowRange = Math.Clamp(shadow.CharacterShadowRange, 0f, 1000f),
-                    ShadowPlaneNear = Math.Clamp(shadow.ShadowPlaneNear, 0.001f, 100f),
-                    ShadowPlaneFar = Math.Clamp(shadow.ShadowPlaneFar, 0.01f, 1000f),
-                },
-            },
-        };
+        return true;
     }
 }

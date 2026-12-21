@@ -29,17 +29,17 @@ internal sealed class ObjectLayoutImportService(
 
         lock (stateLock.Value)
         {
-            if (!housingModePolicy.TryValidateLayout(payload.Snapshots, out string housingModeError))
+            if (!housingModePolicy.TryValidateLayout(payload.Objects, out string housingModeError))
             {
                 return ObjectLayoutTransferResult.Failure(housingModeError);
             }
 
-            if (!objectIdentityService.TryValidateSavedLayoutAddition(payload.Snapshots, out Guid conflictingId, payload.Groups))
+            if (!objectIdentityService.TryValidateSavedLayoutAddition(payload.Objects, out Guid conflictingId, payload.Groups))
             {
                 return ObjectLayoutTransferResult.Failure($"The imported layout contains object id {conflictingId:D}, which is already owned by another scene source.");
             }
 
-            if (!layoutManager.TryCreateLayout(payload.Name, payload.Snapshots, payload.Folders, out ObjectLayoutSnapshot layout, payload.Groups))
+            if (!layoutManager.TryCreateLayout(payload, out ObjectLayoutSnapshot layout))
             {
                 return ObjectLayoutTransferResult.Failure("Failed to save the imported layout.");
             }

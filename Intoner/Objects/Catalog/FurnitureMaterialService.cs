@@ -69,7 +69,7 @@ internal sealed class FurnitureMaterialService(IObjectAssetSheets gameData)
         List<FurnitureMaterialOption> wallpapers = [];
         foreach (VaseFlower row in sheet)
         {
-            if (row.RowId <= 2000 || row.RowId >= 3000 || row.Unknown0 is 0 or > 9999
+            if (row.RowId <= 2000 || row.RowId >= 3000 || row.Unknown0 is 0 or > HousingMaterialUtility.MaxWallpaperVariant
                 || row.Item.ValueNullable is not { } item)
             {
                 continue;

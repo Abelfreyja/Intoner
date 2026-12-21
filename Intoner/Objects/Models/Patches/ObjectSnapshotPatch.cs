@@ -9,7 +9,7 @@ internal sealed record ObjectSnapshotPatch
     public bool? Visible { get; init; }
     public SceneTransform? Transform { get; init; }
     public ObjectKind? ModelKind { get; init; }
-    public ObjectDataPatch? Model { get; init; }
+    public IObjectDataPatch? Model { get; init; }
 
     public bool HasChanges
         => Name is not null

@@ -304,17 +304,19 @@ internal sealed class EditorDialog
     {
         ImGui.Separator();
 
-        float scale = ImGuiHelpers.GlobalScale;
-        float height = ButtonHeight * scale;
+        float height = EditorLayout.Scaled(ButtonHeight);
         float spacing = ImGui.GetStyle().ItemSpacing.X;
-        float cancelWidth = EditorButton.MeasureWidth(FontAwesomeIcon.Times, "Cancel", 80f);
-        float confirmWidth = EditorButton.MeasureWidth(request.ConfirmIcon, request.ConfirmLabel, 110f);
+        var cancel = new EditorButton("dialogCancel", FontAwesomeIcon.Times, "Cancel", ThemeColors.AccentGrey);
+        var confirm = new EditorButton("dialogConfirm", request.ConfirmIcon, request.ConfirmLabel, request.Accent);
+        float cancelWidth = cancel.MeasureWidth(80f);
+        float confirmWidth = confirm.MeasureWidth(110f);
         float rightWidth = cancelWidth + spacing + confirmWidth;
 
         if (request.Secondary is { } secondary)
         {
-            float secondaryWidth = EditorButton.MeasureWidth(secondary.Icon, secondary.Label, 90f);
-            if (EditorButton.Draw("dialogSecondary", secondary.Icon, secondary.Label, secondary.Accent, new Vector2(secondaryWidth, height)))
+            var button = new EditorButton("dialogSecondary", secondary.Icon, secondary.Label, secondary.Accent);
+
+            if (button.Draw(new(button.MeasureWidth(90f), height)))
             {
                 if (secondary.Execute())
                 {
@@ -330,20 +332,16 @@ internal sealed class EditorDialog
 
         float rightStart = ImGui.GetCursorPosX() + MathF.Max(0f, ImGui.GetContentRegionAvail().X - rightWidth);
         ImGui.SetCursorPosX(rightStart);
-        if (EditorButton.Draw("dialogCancel", FontAwesomeIcon.Times, "Cancel", ThemeColors.AccentGrey, new Vector2(cancelWidth, height)))
+
+        if (cancel.Draw(new(cancelWidth, height)))
         {
             Dismiss();
             return;
         }
 
         ImGui.SameLine();
-        if (EditorButton.Draw(
-                "dialogConfirm",
-                request.ConfirmIcon,
-                request.ConfirmLabel,
-                request.Accent,
-                new Vector2(confirmWidth, height),
-                canSubmit))
+
+        if (confirm.Draw(new(confirmWidth, height), canSubmit))
         {
             _ = TrySubmit(request);
         }
@@ -413,5 +411,4 @@ internal sealed class EditorDialog
         float maximumHeight = MathF.Max(1f, availableSize.Y - (margin * 2f));
         return new Vector2(width, MathF.Min(height, maximumHeight));
     }
-
 }

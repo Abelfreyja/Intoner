@@ -1,4 +1,3 @@
-using Intoner.Objects.Utils;
 using System.Collections.Frozen;
 using System.Runtime.CompilerServices;
 
@@ -7,6 +6,8 @@ namespace Intoner.Objects.Library;
 /// <summary> provides read-only queries over an object library snapshot </summary>
 internal static class ObjectLibraryQuery
 {
+    private static readonly ConditionalWeakTable<ObjectLibrarySnapshot, Dictionary<Guid, ObjectLibraryEntry>> EntriesById = new();
+    private static readonly ConditionalWeakTable<ObjectLibrarySnapshot, Dictionary<Guid, IReadOnlyList<ObjectLibraryEntry>>> EntriesByGroup = new();
     private static readonly ConditionalWeakTable<ObjectLibrarySnapshot, ExactPresetIndex> ExactPresets = new();
     private static readonly ConditionalWeakTable<ObjectLibrarySnapshot, FrozenDictionary<ObjectLibraryPreset, IReadOnlyList<ObjectLibraryEntry>>> Sources = new();
 
@@ -21,7 +22,7 @@ internal static class ObjectLibraryQuery
         {
             HashCode hash = new();
             hash.Add(preset.Kind);
-            hash.Add(ObjectSnapshotUtility.GetDeclaredRootResourcePath(preset.Model), StringComparer.OrdinalIgnoreCase);
+            hash.Add(preset.Model.RootResourcePath, StringComparer.OrdinalIgnoreCase);
             return hash.ToHashCode();
         }
     }
@@ -76,116 +77,70 @@ internal static class ObjectLibraryQuery
     private static FrozenDictionary<ObjectLibraryPreset, IReadOnlyList<ObjectLibraryEntry>> IndexPresets(
         ObjectLibrarySnapshot library,
         IEqualityComparer<ObjectLibraryPreset>? comparer = null)
-        => library.Entries.GroupBy(static entry => entry.Preset, comparer)
+        => library.Entries.Where(static entry => entry.Preset is not null).GroupBy(static entry => entry.Preset!, comparer)
             .ToFrozenDictionary(static entries => entries.Key,
                 static entries => (IReadOnlyList<ObjectLibraryEntry>)Array.AsReadOnly(entries.ToArray()),
                 comparer);
 
     public static ObjectLibraryEntry? FindEntry(ObjectLibrarySnapshot library, Guid entryId)
-        => library.Entries.FirstOrDefault(candidate => candidate.Id == entryId);
+        => GetEntriesById(library).GetValueOrDefault(entryId);
 
-    public static ObjectLibraryPrefab? FindPrefab(ObjectLibrarySnapshot library, Guid prefabId)
-        => library.Prefabs.FirstOrDefault(candidate => candidate.Id == prefabId);
+    private static Dictionary<Guid, ObjectLibraryEntry> GetEntriesById(ObjectLibrarySnapshot library)
+        => EntriesById.GetValue(library, static snapshot => snapshot.Entries.ToDictionary(static entry => entry.Id));
 
-    public static IReadOnlyList<ObjectLibraryEntry> GetPrefabEntries(
-        ObjectLibrarySnapshot library,
-        ObjectLibraryPrefab prefab)
-    {
-        Dictionary<Guid, ObjectLibraryEntry> entries = library.Entries.ToDictionary(static entry => entry.Id);
-        return GetPrefabEntries(prefab, entries);
-    }
+    public static IReadOnlyList<ObjectLibraryEntry> GetDirectEntries(ObjectLibrarySnapshot library, ObjectLibraryGroup? group)
+        => EntriesByGroup.GetValue(library, IndexGroupEntries).GetValueOrDefault(group?.Id ?? Guid.Empty) ?? [];
 
-    public static IReadOnlyList<ObjectLibraryEntry> GetPrefabEntries(
-        ObjectLibraryPrefab prefab,
-        IReadOnlyDictionary<Guid, ObjectLibraryEntry> entries)
-        => prefab.EntryIds
-            .Where(entries.ContainsKey)
-            .Select(id => entries[id])
-            .ToArray();
-
-    public static bool ContainsPrefabEntries(ObjectLibrarySnapshot library, IReadOnlySet<Guid> entryIds)
-        => entryIds.Count > 0
-        && library.Prefabs.Any(prefab => prefab.EntryIds.Any(entryIds.Contains));
-
-    public static bool ContainsGroupName(
-        ObjectLibrarySnapshot library,
-        string name,
-        Guid? parentFolderId,
-        Guid? excludedGroupId = null)
-        => ObjectLibraryHierarchy.Create(library).ContainsSiblingName(parentFolderId, name, excludedGroupId);
-
-    public static IReadOnlyList<ObjectLibraryEntry> GetGroupEntries(
-        ObjectLibrarySnapshot library,
-        ObjectLibraryGroup group,
-        bool includeDescendants)
+    private static Dictionary<Guid, IReadOnlyList<ObjectLibraryEntry>> IndexGroupEntries(ObjectLibrarySnapshot library)
     {
         ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(library);
-        HashSet<Guid> groupIds = includeDescendants
-            ? hierarchy.GetSubtree(group.Id).Select(static item => item.Id).ToHashSet()
-            : [group.Id];
-        return library.Entries
-            .Where(entry => hierarchy.GetEntryGroup(entry) is { } parent && groupIds.Contains(parent.Id))
-            .ToArray();
+        Dictionary<Guid, IReadOnlyList<ObjectLibraryEntry>> members = library.Entries
+            .Where(entry => !hierarchy.IsPrefabMember(entry.Id))
+            .GroupBy(static entry => entry.FolderId ?? Guid.Empty)
+            .ToDictionary(static group => group.Key, static group => (IReadOnlyList<ObjectLibraryEntry>)group.OrderBy(static entry => entry.CreatedAtUtc).ToArray());
+
+        if (library.Prefabs.Count > 0)
+        {
+            Dictionary<Guid, ObjectLibraryEntry> byId = GetEntriesById(library);
+            foreach (ObjectLibraryPrefab prefab in library.Prefabs)
+                members.Add(prefab.Id, prefab.EntryIds.Select(byId.GetValueOrDefault).OfType<ObjectLibraryEntry>().ToArray());
+        }
+
+        return members;
     }
 
-    public static bool ContainsAllEntries(ObjectLibrarySnapshot library, IReadOnlySet<Guid> entryIds)
+    public static IReadOnlyList<ObjectLibraryEntry> GetGroupEntries(ObjectLibrarySnapshot library, ObjectLibraryGroup group)
     {
-        if (entryIds.Count == 0)
-        {
-            return false;
-        }
-
-        int found = 0;
-        foreach (ObjectLibraryEntry entry in library.Entries)
-        {
-            if (entryIds.Contains(entry.Id) && ++found == entryIds.Count)
-            {
-                return true;
-            }
-        }
-
-        return false;
+        ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(library);
+        return hierarchy.GetChildren(group.Id).Count == 0
+            ? GetDirectEntries(library, group)
+            : hierarchy.GetSubtree(group.Id).SelectMany(child => GetDirectEntries(library, child)).ToArray();
     }
 
-    public static bool TryResolveCommonFolder(
-        ObjectLibrarySnapshot library,
-        IEnumerable<Guid> entryIds,
-        out Guid? folderId)
+    public readonly record struct EntrySelection(bool CanManage, bool HasCommonFolder, Guid? FolderId)
     {
-        HashSet<Guid> unresolved = entryIds.ToHashSet();
-        folderId = null;
-        if (unresolved.Count == 0
-         || ContainsPrefabEntries(library, unresolved))
+        public bool IsInFolder(Guid? folderId) => HasCommonFolder && FolderId == folderId;
+    }
+
+    public static EntrySelection GetSelection(ObjectLibrarySnapshot library, IReadOnlyCollection<Guid> ids)
+    {
+        if (ids.Count == 0)
+            return default;
+
+        ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(library);
+        var entries = GetEntriesById(library);
+        ObjectLibraryEntry? first = null;
+        bool common = true;
+        foreach (Guid id in ids)
         {
-            return false;
+            if (hierarchy.IsPrefabMember(id) || !entries.TryGetValue(id, out ObjectLibraryEntry? entry))
+                return default;
+
+            first ??= entry;
+            if (first.FolderId != entry.FolderId)
+                common = false;
         }
 
-        bool found = false;
-        foreach (ObjectLibraryEntry entry in library.Entries)
-        {
-            if (!unresolved.Remove(entry.Id))
-            {
-                continue;
-            }
-
-            if (!found)
-            {
-                folderId = entry.FolderId;
-                found = true;
-            }
-            else if (folderId != entry.FolderId)
-            {
-                folderId = null;
-                return false;
-            }
-
-            if (unresolved.Count == 0)
-            {
-                return true;
-            }
-        }
-
-        folderId = null;
-        return false;
+        return new(true, common, common ? first?.FolderId : null);
     }
 }

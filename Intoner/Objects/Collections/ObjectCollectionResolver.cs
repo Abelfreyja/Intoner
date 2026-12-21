@@ -137,33 +137,26 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
             };
         }
 
-        Dictionary<DependencySource, (AssetDependencyPaths Dependencies, string WallpaperModelPath)> dependenciesBySource = [];
+        Dictionary<DependencySource, AssetDependencyPaths> dependenciesBySource = [];
         Dictionary<string, HashSet<ushort>> variantsByModel = new(StringComparer.OrdinalIgnoreCase);
+
         foreach ((string path, HashSet<ushort> variants) in variantsByRoot)
         {
-            ObjectResolvedPath effectivePath = ResolvePath(path);
-            DependencySource source = new(GameAssetFileKind.Sgb, path, effectivePath);
-
-            if (!dependenciesBySource.TryGetValue(source, out (AssetDependencyPaths Dependencies, string WallpaperModelPath) sharedGroup))
-            {
-                sharedGroup = _dependencyResolver.GetWallpaperDependencies(path, effectivePath, cancellationToken);
-                dependenciesBySource.Add(source, sharedGroup);
-            }
-
+            AssetDependencyPaths sharedGroup = ReadDependencies(path);
             modResult.Redirects.ThrowIfChanged(cancellationToken);
 
-            if (!sharedGroup.Dependencies.IsComplete)
+            if (!sharedGroup.IsComplete)
             {
                 return ObjectCollectionResolveResult.Failed($"could not read dependencies for {path}", modResult.Warnings);
             }
 
-            if (sharedGroup.WallpaperModelPath.Length == 0)
+            if (sharedGroup.WallpaperModelPath is null)
             {
                 string message = $"could not resolve the wallpaper surface for {path}";
                 return ObjectCollectionResolveResult.Failed(message, modResult.Warnings);
             }
 
-            dependenciesByPath.Add(path, sharedGroup.Dependencies.Paths);
+            dependenciesByPath.Add(path, sharedGroup.Paths);
             foreach (ushort variant in variants)
             {
                 AddMaterialVariant(variantsByModel, sharedGroup.WallpaperModelPath, variant);
@@ -182,25 +175,8 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
             }
             else
             {
-                ObjectResolvedPath effectivePath = ResolvePath(requestedPath);
-                DependencySource source = new(GameAssetPathRules.ClassifyNormalizedFilePath(requestedPath), requestedPath, effectivePath);
-
-                variantsByModel.TryGetValue(requestedPath, out HashSet<ushort>? materialVariants);
-                AssetDependencyPaths dependencies;
-
-                if (materialVariants is not null)
-                {
-                    dependencies = _dependencyResolver.GetCollectionPathDependencies(requestedPath, effectivePath, cancellationToken, materialVariants);
-                }
-                else if (dependenciesBySource.TryGetValue(source, out (AssetDependencyPaths Dependencies, string WallpaperModelPath) cached))
-                {
-                    dependencies = cached.Dependencies;
-                }
-                else
-                {
-                    dependencies = _dependencyResolver.GetCollectionPathDependencies(requestedPath, effectivePath, cancellationToken);
-                    dependenciesBySource.Add(source, (dependencies, string.Empty));
-                }
+                variantsByModel.TryGetValue(requestedPath, out HashSet<ushort>? variants);
+                AssetDependencyPaths dependencies = ReadDependencies(requestedPath, variants);
 
                 if (!dependencies.IsComplete)
                 {
@@ -245,6 +221,26 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
             {
                 rootPaths.Add(normalized);
             }
+        }
+
+        AssetDependencyPaths ReadDependencies(string path, IReadOnlySet<ushort>? variants = null)
+        {
+            ObjectResolvedPath resolved = ResolvePath(path);
+
+            if (variants is not null)
+            {
+                return _dependencyResolver.GetCollectionPathDependencies(path, resolved, cancellationToken, variants);
+            }
+
+            DependencySource key = new(GameAssetPathRules.ClassifyNormalizedFilePath(path), path, resolved);
+
+            if (!dependenciesBySource.TryGetValue(key, out AssetDependencyPaths dependencies))
+            {
+                dependencies = _dependencyResolver.GetCollectionPathDependencies(path, resolved, cancellationToken);
+                dependenciesBySource.Add(key, dependencies);
+            }
+
+            return dependencies;
         }
 
         ObjectResolvedPath ResolvePath(string requestedPath)

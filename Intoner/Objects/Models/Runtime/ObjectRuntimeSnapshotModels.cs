@@ -21,13 +21,6 @@ internal sealed record ObjectBoundsSnapshot : SceneItemBoundsSnapshot
     public ObjectPlacementClearance? PlacementClearance { get; }
     public ObjectPlacementSurfaceSupport PlacementSurfaceSupport { get; }
 
-    public static ObjectBoundsSnapshot ReuseOrCreate(ObjectBoundsSnapshot? previous, ObjectSnapshot item, Vector3 min, Vector3 max,
-        SceneOrientedBounds? localBounds, ObjectPlacementClearance? clearance, ObjectPlacementSurfaceSupport surfaceSupport)
-        => previous is not null && previous.Id == item.Id && string.Equals(previous.Name, item.Name, StringComparison.Ordinal) && previous.Kind == item.Kind
-            && previous.Min == min && previous.Max == max && previous.OrientedBounds == localBounds
-            && previous.PlacementClearance == clearance && previous.PlacementSurfaceSupport == surfaceSupport
-                ? previous : new(item, min, max, localBounds, clearance, surfaceSupport);
-
     private static SceneBoundsCategory ResolveCategory(ObjectKind kind)
         => kind switch
         {

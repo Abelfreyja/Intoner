@@ -1,3 +1,4 @@
+using Intoner.Scene;
 using System.Collections.Immutable;
 
 namespace Intoner.Objects.Models;
@@ -8,13 +9,10 @@ internal enum ObjectLoadedLayoutKind
     Temporary = 2,
 }
 
-internal sealed record ObjectLayoutSnapshot
+internal record ObjectSceneContent
 {
-    public Guid Id { get; init; }
-    public string Name { get; init; } = string.Empty;
-    public long Revision { get; init; } = 1;
-    public DateTime CreatedAtUtc { get; init; } = DateTime.UtcNow;
-    public DateTime UpdatedAtUtc { get; init; } = DateTime.UtcNow;
+    public static readonly ObjectSceneContent Empty = new();
+
     public IReadOnlyList<ObjectFolderSnapshot> Folders
     {
         get;
@@ -25,6 +23,11 @@ internal sealed record ObjectLayoutSnapshot
         get;
         init => field = value.ToImmutableArray();
     } = ImmutableArray<SceneGroupSnapshot>.Empty;
+    public ImmutableArray<SceneEnvironment> Environments
+    {
+        get;
+        init => field = value.IsDefault ? [] : value;
+    } = [];
     public IReadOnlyList<ObjectSnapshot> Objects
     {
         get;
@@ -32,8 +35,22 @@ internal sealed record ObjectLayoutSnapshot
     } = ImmutableArray<ObjectSnapshot>.Empty;
 }
 
+internal record ObjectLayoutDefinition : ObjectSceneContent
+{
+    public string Name { get; init; } = string.Empty;
+}
+
+internal sealed record ObjectLayoutSnapshot : ObjectLayoutDefinition
+{
+    public Guid Id { get; init; }
+    public long Revision { get; init; } = 1;
+    public DateTime CreatedAtUtc { get; init; } = DateTime.UtcNow;
+    public DateTime UpdatedAtUtc { get; init; } = DateTime.UtcNow;
+}
+
 internal sealed record ObjectPersistentWorkspaceSnapshot
 {
+    public ImmutableArray<SceneEnvironment> StandaloneEnvironments { get; init; } = [];
     public IReadOnlyList<ObjectSnapshot> StandaloneObjects
     {
         get;
@@ -61,23 +78,10 @@ internal sealed record ObjectPersistentWorkspaceSnapshot
     public DateTime CapturedAtUtc { get; init; } = DateTime.UtcNow;
 }
 
-internal sealed record ObjectTemporaryLayoutSnapshot
-{
-    public string SourceKey { get; init; } = string.Empty;
-    public Guid SourceSessionId { get; init; }
-    public string Name { get; init; } = string.Empty;
-    public long Revision { get; init; }
-    public DateTime UpdatedAtUtc { get; init; } = DateTime.UtcNow;
-    public IReadOnlyList<ObjectSnapshot> Objects
-    {
-        get;
-        init => field = value.ToImmutableArray();
-    } = ImmutableArray<ObjectSnapshot>.Empty;
-}
-
 internal sealed record ObjectPersistentSceneUpdate
 {
     public long ExpectedRevision { get; init; }
+    public ImmutableArray<SceneEnvironment> StandaloneEnvironments { get; init; }
     public IReadOnlyList<ObjectSnapshot> StandaloneObjects { get; init; } = [];
     public IReadOnlyList<SceneGroupSnapshot> StandaloneGroups { get; init; } = [];
     public IReadOnlyList<ObjectFolderSnapshot> StandaloneFolders { get; init; } = [];
@@ -91,6 +95,7 @@ internal sealed record ObjectLayoutContentUpdate(
     IReadOnlyList<ObjectFolderSnapshot> Folders)
 {
     public required IReadOnlyList<SceneGroupSnapshot> Groups { get; init; }
+    public ImmutableArray<SceneEnvironment> Environments { get; init; }
 }
 
 internal sealed record ObjectLoadedLayoutSnapshot
@@ -102,6 +107,7 @@ internal sealed record ObjectLoadedLayoutSnapshot
     public string Name { get; init; } = string.Empty;
     public long Revision { get; init; }
     public DateTime UpdatedAtUtc { get; init; } = DateTime.UtcNow;
+    public ImmutableArray<SceneEnvironment> Environments { get; init; } = [];
     public IReadOnlyList<ObjectSnapshot> Objects
     {
         get;

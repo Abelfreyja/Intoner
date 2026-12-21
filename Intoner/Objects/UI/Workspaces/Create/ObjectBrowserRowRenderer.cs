@@ -39,7 +39,7 @@ internal sealed class ObjectBrowserRowRenderer
     internal EditorListCard.Interaction DrawObjectBrowserRow(
         ObjectBrowserRow row,
         float height,
-        Action onSelect,
+        Action? onSelect,
         float leftInset = 0f,
         float rightInset = 0f)
     {
@@ -53,7 +53,7 @@ internal sealed class ObjectBrowserRowRenderer
             new Vector2(width, height));
         if (interaction.Clicked && !row.Disabled)
         {
-            onSelect();
+            onSelect?.Invoke();
         }
 
         Vector2 endPosition = ImGui.GetCursorPos();
@@ -71,19 +71,13 @@ internal sealed class ObjectBrowserRowRenderer
         float itemIconSize = EditorLayout.Scaled(36f);
         float itemIconSpacing = EditorLayout.Scaled(9f);
 
-        _listCard.DrawChrome(drawList, min, max, row.Selected, interaction.Hovered, accent);
+        _listCard.DrawChrome(drawList, min, max, row.Selected, interaction.Hovered && onSelect is not null, accent);
 
         float contentRight = max.X - padX;
         if (row.TrailingBadge is not null || row.Badges is { Count: > 0 })
         {
-            contentRight = EditorBadgeRenderer.DrawRightAligned(
-                drawList,
-                row.Badges,
-                row.TrailingBadge,
-                contentRight,
-                min.Y + padY,
-                row.Selected,
-                contentAlpha) - EditorLayout.Scaled(6f);
+            contentRight = new EditorBadgeRenderer(row.Badges, row.TrailingBadge)
+                .DrawRightAligned(drawList, new(contentRight, min.Y + padY), new(row.Selected, contentAlpha)) - EditorLayout.Scaled(6f);
         }
 
         float contentMinX = min.X + padX;

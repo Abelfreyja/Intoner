@@ -6,6 +6,7 @@ using Intoner.Objects.Library;
 using Intoner.Objects.Models;
 using Intoner.Objects.UI.Components;
 using Intoner.Objects.UI.Services;
+using Intoner.Scene;
 using System.Numerics;
 
 namespace Intoner.Objects.UI;
@@ -158,17 +159,12 @@ internal sealed partial class ObjectLibraryBrowser
             return cache.Counts;
         }
 
-        IReadOnlyList<ObjectCatalogFilterCount> counts = BuildLibraryKindCounts(library.Entries);
+        var counts = EditorFilterBar.CountKinds(library.Entries.Select(static entry => entry.Preset).OfType<ObjectLibraryPreset>(),
+                static preset => preset.Kind, static kind => kind.GetDisplayName())
+            .Append(new ObjectCatalogFilterCount(SceneEnvironment.DefaultName, library.Counts.Environments))
+            .Where(static count => count.Count > 0)
+            .ToArray();
         _libraryKindCountsCache = new LibraryKindCountsCache(library.Revision, counts);
         return counts;
     }
-
-    private static IReadOnlyList<ObjectCatalogFilterCount> BuildLibraryKindCounts(IReadOnlyList<ObjectLibraryEntry> entries)
-        => Enum.GetValues<ObjectKind>()
-            .Where(static kind => kind is ObjectKind.Furniture or ObjectKind.Light or ObjectKind.Vfx or ObjectKind.BgObject)
-            .Select(kind => new ObjectCatalogFilterCount(
-                kind.GetDisplayName(),
-                entries.Count(entry => entry.Preset.Kind == kind)))
-            .Where(static count => count.Count > 0)
-            .ToArray();
 }

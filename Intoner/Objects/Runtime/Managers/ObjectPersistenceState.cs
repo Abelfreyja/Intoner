@@ -1,5 +1,7 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
+using Intoner.Scene;
+using System.Collections.Immutable;
 
 namespace Intoner.Objects.Runtime;
 
@@ -12,6 +14,29 @@ internal interface IObjectPersistenceState
     /// Stages one scene mutation batch until all runtime steps are ready to commit.
     /// </summary>
     IObjectPersistenceBatch BeginBatch();
+
+    /// <summary>
+    /// Captures scene contents for the requested layouts, including disabled ones.
+    /// </summary>
+    /// <param name="owners">A null list selects the active workspace. A null entry selects standalone storage.</param>
+    /// <param name="includeItems">Include object and group snapshots for commands working on folder contents.</param>
+    SceneContentState CaptureContent(IEnumerable<Guid?>? owners = null, bool includeItems = false);
+
+    /// <summary>Captures the full contents of unassigned for layout history.</summary>
+    ObjectSceneContent CaptureStandaloneContent();
+
+    /// <summary>Restores the saved contents of unassigned after the layouts have been written.</summary>
+    void RestoreStandaloneContent(ObjectSceneContent content, bool replaceItems);
+
+    /// <summary>
+    /// Returns the first change that no longer matches the saved contents, or null if all changes match.
+    /// </summary>
+    SceneLayoutChange? FindConflict(SceneLayoutEdits edits);
+
+    /// <summary>
+    /// Validates and saves the edits against the current contents in one batch.
+    /// </summary>
+    PersistentMutationStatus SaveChanges(SceneLayoutEdits edits);
 
     /// <summary>
     /// Gets all saved owners with staged objects and groups when a batch is active.
@@ -42,6 +67,31 @@ internal interface IObjectPersistenceState
 
     /// <summary> gets the published persistent scene revision </summary>
     long Revision { get; }
+
+    /// <summary>
+    /// Gets or sets the explicit folders in standalone storage.
+    /// </summary>
+    IReadOnlyList<ObjectFolderSnapshot> StandaloneFolders { get; set; }
+
+    /// <summary>
+    /// Gets or sets the environments in standalone storage.
+    /// </summary>
+    ImmutableArray<SceneEnvironment> StandaloneEnvironments { get; set; }
+
+    /// <summary>
+    /// Captures environments from standalone storage and enabled layouts.
+    /// </summary>
+    /// <param name="previous">The previous snapshot, or null for the first query.</param>
+    /// <returns>The current snapshot, reusing the previous one when nothing changed.</returns>
+    SceneEnvironmentSources CaptureEnvironments(SceneEnvironmentSources? previous);
+
+    /// <summary>
+    /// Gets the environments belonging to one layout or standalone storage.
+    /// </summary>
+    /// <param name="layoutId">Saved layout id, or null for standalone environments.</param>
+    /// <param name="includeDisabledLayouts">Whether to include the saved contents of a disabled layout.</param>
+    /// <returns>The stored environments, or an empty list if the layout is missing or excluded.</returns>
+    ImmutableArray<SceneEnvironment> GetEnvironments(Guid? layoutId, bool includeDisabledLayouts = false);
 
     /// <summary>
     /// Gets the combined content version for standalone and all saved owners.
@@ -85,9 +135,8 @@ internal interface IObjectPersistenceState
     /// <summary>
     /// Gets the full composed object scene.
     /// </summary>
-    /// <param name="temporaryLayouts">The temporary layouts currently loaded into the scene.</param>
     /// <returns>The composed scene object snapshots.</returns>
-    IReadOnlyList<ObjectSnapshot> GetSceneSnapshots(IReadOnlyList<ObjectTemporaryLayoutSnapshot> temporaryLayouts);
+    IReadOnlyList<ObjectSnapshot> GetSceneSnapshots();
 
     /// <summary>
     /// Tries to resolve one persisted local object snapshot.
@@ -109,10 +158,9 @@ internal interface IObjectPersistenceState
     /// Tries to resolve one scene object snapshot from the composed scene.
     /// </summary>
     /// <param name="id">The object id.</param>
-    /// <param name="temporaryLayouts">The temporary layouts currently loaded into the scene.</param>
     /// <param name="snapshot">The resolved scene snapshot when found.</param>
     /// <returns>true when the scene contains that object.</returns>
-    bool TryGetSceneSnapshot(Guid id, IReadOnlyList<ObjectTemporaryLayoutSnapshot> temporaryLayouts, out ObjectSnapshot snapshot);
+    bool TryGetSceneSnapshot(Guid id, out ObjectSnapshot snapshot);
 
     /// <summary>
     /// Tries to resolve the current creation layout.
@@ -188,9 +236,9 @@ internal interface IObjectPersistenceState
     bool TryReplacePersistedSnapshot(ObjectSnapshot previousSnapshot, ObjectSnapshot nextSnapshot);
 
     /// <summary>
-    /// Clears all standalone persisted objects.
+    /// Clears all standalone objects, groups, folders, and environments.
     /// </summary>
-    void ClearStandaloneSnapshots();
+    void ClearStandaloneContent();
 
     /// <summary>
     /// Validates and replaces standalone objects and groups together without changing folder state.
@@ -198,14 +246,12 @@ internal interface IObjectPersistenceState
     /// <param name="snapshots">The replacement standalone object snapshots.</param>
     /// <param name="groups">The complete replacement standalone group metadata.</param>
     void ReplaceStandaloneContent(IReadOnlyList<ObjectSnapshot> snapshots, IReadOnlyList<SceneGroupSnapshot> groups);
-
 }
 
 internal sealed partial class ObjectPersistenceState : IObjectPersistenceState
 {
     private readonly Lock _stateLock;
     private readonly IObjectLayoutManager _layoutManager;
-    private readonly IObjectFolderService _objectFolderService;
     private readonly IObjectRevisionTracker _revisionTracker;
 
     private readonly Dictionary<Guid, ObjectSnapshot> _standaloneSnapshots = [];
@@ -213,13 +259,102 @@ internal sealed partial class ObjectPersistenceState : IObjectPersistenceState
     public ObjectPersistenceState(
         ObjectStateLock stateLock,
         IObjectLayoutManager layoutManager,
-        IObjectFolderService objectFolderService,
         IObjectRevisionTracker revisionTracker)
     {
         _stateLock = stateLock.Value;
         _layoutManager = layoutManager;
-        _objectFolderService = objectFolderService;
         _revisionTracker = revisionTracker;
+    }
+
+    private ObjectSceneContent? GetStoredContent(Guid? layoutId)
+    {
+        if (layoutId is not Guid id)
+            return _standalone;
+
+        return id != Guid.Empty && _layoutManager.TryGetLayout(id, out var layout) ? layout : null;
+    }
+
+    public SceneContentState CaptureContent(IEnumerable<Guid?>? owners = null, bool includeItems = false)
+    {
+        lock (_stateLock)
+        {
+            OrderedDictionary<Guid, ObjectSceneContent> captured = [];
+
+            if (owners is null)
+            {
+                Add(null, _standalone);
+                foreach (var layout in _layoutManager.GetEnabledLayouts())
+                    Add(layout.Id, layout);
+            }
+            else
+            {
+                foreach (var owner in owners)
+                {
+                    if (!captured.ContainsKey(owner.GetValueOrDefault()) && GetStoredContent(owner) is { } content)
+                        Add(owner, content);
+                }
+            }
+
+            return new(captured);
+
+            void Add(Guid? owner, ObjectSceneContent content)
+            {
+                if (includeItems && owner is null)
+                    content = CaptureStandaloneContent();
+
+                captured.Add(owner.GetValueOrDefault(), content);
+            }
+        }
+    }
+
+    private ObjectSceneContent _standalone = ObjectSceneContent.Empty;
+
+    public ObjectSceneContent CaptureStandaloneContent()
+    {
+        lock (_stateLock)
+            return _standalone with { Objects = GetStandaloneSnapshots(), Groups = GetStandaloneGroups() };
+    }
+
+    public void RestoreStandaloneContent(ObjectSceneContent content, bool replaceItems)
+    {
+        lock (_stateLock)
+        {
+            if (replaceItems)
+                ReplaceStandaloneContent(content.Objects, content.Groups);
+
+            _standalone = content with { Objects = [], Groups = [] };
+        }
+    }
+
+    public ImmutableArray<SceneEnvironment> StandaloneEnvironments
+    {
+        get { lock (_stateLock) return _standalone.Environments; }
+        set { lock (_stateLock) _standalone = _standalone with { Environments = value }; }
+    }
+
+    public SceneEnvironmentSources CaptureEnvironments(SceneEnvironmentSources? previous)
+    {
+        lock (_stateLock)
+        {
+            long revision = _revisionTracker.GetSavedLayoutsRevision();
+            var standalone = StandaloneEnvironments;
+            if (previous?.LayoutRevision == revision && previous.Standalone == standalone)
+                return previous;
+
+            return new(standalone, _layoutManager.GetEnabledLayouts()) { LayoutRevision = revision };
+        }
+    }
+
+    public ImmutableArray<SceneEnvironment> GetEnvironments(Guid? layoutId, bool includeDisabledLayouts = false)
+    {
+        lock (_stateLock)
+            return includeDisabledLayouts || IsCurrentOwner(layoutId) ? GetStoredContent(layoutId)?.Environments ?? [] : [];
+    }
+
+    public IReadOnlyList<ObjectFolderSnapshot> StandaloneFolders
+    {
+        get { lock (_stateLock) return _standalone.Folders; }
+        set { lock (_stateLock) _standalone = _standalone with { Folders = ObjectFolderUtility.OrderFolderEntries(value) }; }
     }
 
     public long Revision
@@ -232,12 +367,12 @@ internal sealed partial class ObjectPersistenceState : IObjectPersistenceState
     {
         lock (_stateLock)
         {
-            ObjectFolderSceneState folderState = _objectFolderService.CaptureSceneState();
             return new ObjectPersistentWorkspaceSnapshot
             {
                 StandaloneObjects = GetStandaloneSnapshots(),
                 StandaloneGroups = GetStandaloneGroups(),
-                StandaloneFolders = folderState.StandaloneFolders,
+                StandaloneEnvironments = StandaloneEnvironments,
+                StandaloneFolders = StandaloneFolders,
                 Layouts = _layoutManager.GetEnabledLayouts(),
                 CreationLayoutId = _layoutManager.GetCreationLayoutId(),
                 Revision = Revision,
@@ -286,12 +421,12 @@ internal sealed partial class ObjectPersistenceState : IObjectPersistenceState
         }
     }
 
-    public IReadOnlyList<ObjectSnapshot> GetSceneSnapshots(IReadOnlyList<ObjectTemporaryLayoutSnapshot> temporaryLayouts)
+    public IReadOnlyList<ObjectSnapshot> GetSceneSnapshots()
     {
         lock (_stateLock)
         {
             return OrderDistinctSnapshots(EnumerateCurrentPersistedSnapshots()
-                .Concat(temporaryLayouts.SelectMany(static layout => layout.Objects)));
+                .Concat(_layoutManager.GetTemporaryLayouts().SelectMany(static layout => layout.Objects)));
         }
     }
 
@@ -327,13 +462,8 @@ internal sealed partial class ObjectPersistenceState : IObjectPersistenceState
                 : _layoutManager.GetEnabledLayouts();
             foreach (ObjectLayoutSnapshot layout in layouts)
             {
-                ObjectSnapshot? layoutSnapshot = layout.Objects.FirstOrDefault(entry => entry.Id == id);
-
-                if (layoutSnapshot is not null)
-                {
-                    snapshot = layoutSnapshot;
+                if (ObjectSnapshotUtility.TryFindObject(layout.Objects, id, out snapshot))
                     return true;
-                }
             }
 
             snapshot = default!;
@@ -341,25 +471,21 @@ internal sealed partial class ObjectPersistenceState : IObjectPersistenceState
         }
     }
 
-    public bool TryGetSceneSnapshot(Guid id, IReadOnlyList<ObjectTemporaryLayoutSnapshot> temporaryLayouts, out ObjectSnapshot snapshot)
+    public bool TryGetSceneSnapshot(Guid id, out ObjectSnapshot snapshot)
     {
-        if (TryGetCurrentPersistedSnapshot(id, out snapshot))
+        lock (_stateLock)
         {
-            return true;
-        }
-
-        foreach (var temporaryLayout in temporaryLayouts)
-        {
-            var temporaryLayoutSnapshot = temporaryLayout.Objects.FirstOrDefault(entry => entry.Id == id);
-            if (temporaryLayoutSnapshot is not null)
-            {
-                snapshot = temporaryLayoutSnapshot;
+            if (TryGetCurrentPersistedSnapshot(id, out snapshot))
                 return true;
-            }
-        }
 
-        snapshot = default!;
-        return false;
+            foreach (ObjectLoadedLayoutSnapshot layout in _layoutManager.GetTemporaryLayouts())
+            {
+                if (ObjectSnapshotUtility.TryFindObject(layout.Objects, id, out snapshot))
+                    return true;
+            }
+
+            return false;
+        }
     }
 
     public bool TryGetCreationLayout(out ObjectLayoutSnapshot layout)
@@ -381,7 +507,7 @@ internal sealed partial class ObjectPersistenceState : IObjectPersistenceState
     private bool HasStandaloneContent()
     {
         lock (_stateLock)
-            return HasStandaloneSnapshots() || (_batch is null
+            return !StandaloneEnvironments.IsEmpty || HasStandaloneSnapshots() || (_batch is null
                 ? _standaloneGroups.Count > 0
                 : _batch.Groups.Values.Any(static group => !group.LayoutId.HasValue));
     }
@@ -432,7 +558,10 @@ internal sealed partial class ObjectPersistenceState : IObjectPersistenceState
     }
 
     public bool HasStoredOwner(Guid? layoutId)
-        => !layoutId.HasValue || _layoutManager.TryGetLayout(layoutId.Value, out _);
+    {
+        lock (_stateLock)
+            return GetStoredContent(layoutId) is not null;
+    }
 
     public bool IsCurrentOwner(Guid? layoutId)
         => !layoutId.HasValue || _layoutManager.IsLayoutEnabled(layoutId.Value);
@@ -626,22 +755,23 @@ internal sealed partial class ObjectPersistenceState : IObjectPersistenceState
         }
     }
 
-    public void ClearStandaloneSnapshots()
+    public void ClearStandaloneContent()
     {
         lock (_stateLock)
         {
             _standaloneSnapshots.Clear();
             _standaloneGroups.Clear();
+            StandaloneEnvironments = [];
+            StandaloneFolders = [];
         }
-        _objectFolderService.ClearStandaloneState();
     }
 
     public void ReplaceStandaloneContent(IReadOnlyList<ObjectSnapshot> snapshots, IReadOnlyList<SceneGroupSnapshot> groups)
     {
         lock (_stateLock)
         {
-            ObjectSnapshot[] objects = snapshots.Select(static snapshot => snapshot with { LayoutId = null }).ToArray();
-            SceneGroupSnapshot[] standaloneGroups = groups.Select(static group => group with { LayoutId = null }).ToArray();
+            var objects = ObjectSnapshotUtility.AssignLayout(snapshots, null);
+            var standaloneGroups = ObjectSnapshotUtility.AssignLayout(groups, null);
             if (!SceneGroupUtility.TryValidateOwner(null, objects, standaloneGroups, out string error))
                 throw new ArgumentException(error, nameof(snapshots));
 

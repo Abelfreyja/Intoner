@@ -90,24 +90,17 @@ internal sealed class LayoutWorkspace
         ObjectLayoutSnapshot? selectedLayout = SelectedLayoutId.HasValue
             ? layouts.FirstOrDefault(layout => layout.Id == SelectedLayoutId.Value)
             : null;
-        Vector2 padding = EditorLayout.ResolveObjectListCardPadding();
+        var card = new EditorCard(ThemeColors.ButtonDefault with { W = 0.24f }, ThemeColors.AccentPrimary with { W = 0.24f });
         float panelHeight = EditorLayout.ResolveRemainingRegionHeight();
-        float contentHeight = EditorLayout.Positive(panelHeight - (padding.Y * 2f) - ImGui.GetStyle().ItemSpacing.Y);
+        float contentHeight = EditorLayout.Positive(panelHeight - card.Padding.Y * 2f - ImGui.GetStyle().ItemSpacing.Y);
 
-        DrawFixedPanelCard(
-            "layout-inspector",
-            ThemeColors.ButtonDefault with { W = 0.24f },
-            ThemeColors.AccentPrimary with { W = 0.24f },
-            EditorLayout.Scaled(8f),
-            padding,
-            panelHeight,
-            () => DrawLayoutInspectorContent(
-                selectedLayout,
-                creationLayoutId,
-                objects.Count,
-                objects.Count(static snapshot => !snapshot.LayoutId.HasValue),
-                activeObjects,
-                contentHeight));
+        card.Draw("layout-inspector", () => DrawLayoutInspectorContent(
+            selectedLayout,
+            creationLayoutId,
+            objects.Count,
+            objects.Count(static snapshot => !snapshot.LayoutId.HasValue),
+            activeObjects,
+            contentHeight), panelHeight, fixedHeight: true);
     }
 
     private float DrawLayoutNavigation(float width)
@@ -183,7 +176,8 @@ internal sealed class LayoutWorkspace
     private void DrawLayoutListEntryContextMenu(ObjectLayoutSnapshot layout)
     {
         bool enabled = _layoutManager.IsLayoutEnabled(layout.Id);
-        SceneSelectionMenu.DrawChildren(_interaction, enabled ? layout.Objects : []);
+        SceneSelectionMenu.DrawChildren(_interaction.Selection, enabled ? layout.Objects : [],
+            enabled ? layout.Environments.Select(entry => ((Guid?)layout.Id, entry)) : []);
         EditorContextMenu.DrawSeparator();
 
         if (EditorContextMenu.DrawItem(enabled ? FontAwesomeIcon.ToggleOn : FontAwesomeIcon.ToggleOff,
@@ -342,13 +336,9 @@ internal sealed class LayoutWorkspace
 
                 ImGui.TableNextColumn();
                 ImGui.SetCursorPosY(ImGui.GetCursorPosY() + MathF.Max(0f, (contentHeight - actionHeight) * 0.5f));
-                if (EditorButton.DrawPrimary(
-                        "toggleLayoutEnabled",
-                        actionIcon,
-                        actionLabel,
-                        accent,
-                        new Vector2(actionWidth, actionHeight),
-                        tooltip: actionTooltip))
+                var toggle = new EditorButton("toggleLayoutEnabled", actionIcon, actionLabel, accent, EditorButton.Style.Primary);
+
+                if (toggle.Draw(new(actionWidth, actionHeight), tooltip: actionTooltip))
                 {
                     _actions.SetEnabled(layout.Id, !enabled);
                 }
@@ -393,14 +383,8 @@ internal sealed class LayoutWorkspace
         }
 
         bool canCreate = !string.IsNullOrWhiteSpace(_layoutName);
-        bool clicked = EditorButton.DrawFormAction(
-            "saveCurrentLayout",
-            FontAwesomeIcon.Save,
-            "Create Layout",
-            ThemeColors.AccentBlue,
-            new Vector2(width, EditorButton.Height),
-            canCreate,
-            canCreate ? null : "Enter a layout name first.");
+        var save = new EditorButton("saveCurrentLayout", FontAwesomeIcon.Save, "Create Layout", ThemeColors.AccentBlue, EditorButton.Style.FormAction);
+        bool clicked = save.Draw(new(width, EditorButton.Height), canCreate, canCreate ? null : "Enter a layout name first.");
 
         if ((submitted || clicked) && canCreate && _actions.SaveCurrent(_layoutName))
         {

@@ -1,5 +1,6 @@
 using Dalamud.Interface;
 using Dalamud.Interface.Textures.TextureWraps;
+using Intoner.UI.Performance;
 using System.Globalization;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -30,6 +31,7 @@ internal readonly record struct EditorBadge(
     EditorBadgeThumbnailStrip? Thumbnails = null)
 {
     public string? Quantity { get; init; }
+    public UiText.CompactLabel? CompactText { get; init; }
 
     public static EditorBadge IconOnly(
         FontAwesomeIcon icon,
@@ -64,10 +66,7 @@ internal readonly record struct EditorBadge(
         string singular,
         string plural,
         Vector4? color = null)
-        => Label(
-            $"{count.ToString(CultureInfo.InvariantCulture)} {(count == 1 ? singular : plural)}",
-            icon,
-            color);
+        => Label(EditorTextUtility.FormatCount(count, singular, plural), icon, color);
 
     public static EditorBadge Count(
         FontAwesomeIcon icon,

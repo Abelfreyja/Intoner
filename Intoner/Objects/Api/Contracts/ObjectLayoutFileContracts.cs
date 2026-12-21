@@ -1,4 +1,7 @@
 using Intoner.Objects.Models;
+using Intoner.Scene;
+using System.Collections.Immutable;
+using System.Text.Json.Serialization;
 
 namespace Intoner.Objects.Api;
 
@@ -6,7 +9,7 @@ namespace Intoner.Objects.Api;
 internal sealed record ObjectLayoutFileDocument
 {
     public const string DocumentKindValue = "object-layout";
-    public const int CurrentFormatVersion = 3;
+    public const int CurrentFormatVersion = 4;
 
     public required string DocumentKind { get; init; }
     public required int FormatVersion { get; init; }
@@ -19,6 +22,8 @@ internal sealed record ObjectLayoutFileDocument
     public required List<ObjectLayoutFileObject> Objects { get; init; }
     public List<ObjectFolderSnapshot> Folders { get; init; } = [];
     public List<PersistentSceneGroup> Groups { get; init; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ImmutableArray<SceneEnvironment> Environments { get; init; }
 }
 
 /// <summary> json file payload for one saved object including editor only metadata </summary>
@@ -34,7 +39,7 @@ internal record ObjectLayoutFileObject
 internal sealed record ObjectLayoutAutosaveDocument
 {
     public const string DocumentKindValue = "object-autosave";
-    public const int CurrentFormatVersion = 3;
+    public const int CurrentFormatVersion = 4;
 
     public required string DocumentKind { get; init; }
     public required int FormatVersion { get; init; }
@@ -45,6 +50,8 @@ internal sealed record ObjectLayoutAutosaveDocument
     public required List<ObjectLayoutAutosaveObject> Objects { get; init; }
     public List<ObjectFolderSnapshot> StandaloneFolders { get; init; } = [];
     public List<PersistentSceneGroup> StandaloneGroups { get; init; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ImmutableArray<SceneEnvironment> StandaloneEnvironments { get; init; }
 }
 
 /// <summary> preserves enabled layout owners including layouts with no objects </summary>
@@ -53,7 +60,10 @@ internal sealed record ObjectLayoutAutosaveOwner
     public List<PersistentSceneGroup> Groups { get; init; } = [];
     public required Guid Id { get; init; }
     public required string Name { get; init; }
+    public DateTime CreatedAtUtc { get; init; }
     public List<ObjectFolderSnapshot> Folders { get; init; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ImmutableArray<SceneEnvironment> Environments { get; init; }
 }
 
 /// <summary> json file payload for one autosaved object including layout ownership </summary>

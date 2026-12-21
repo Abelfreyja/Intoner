@@ -14,6 +14,7 @@ internal enum ObjectTemporaryMutationStatus
     AlreadyApplied = 7,
     InvalidCollection = 8,
     IdentityConflict = 9,
+    InvalidEnvironment = 10,
 }
 
 internal readonly record struct ObjectTemporaryMutationResult(

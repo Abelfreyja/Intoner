@@ -1,5 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Intoner.UI.Performance;
+using System.Globalization;
 using System.Numerics;
 
 namespace Intoner.Objects.UI.Components;
@@ -7,6 +8,16 @@ namespace Intoner.Objects.UI.Components;
 internal static class EditorTextUtility
 {
     public readonly record struct ClippedText(string Text, bool IsClipped);
+
+    public static string FormatCount(int count, string singular, string? plural = null)
+    {
+        if (count == 1)
+            return $"1 {singular}";
+
+        return plural is null
+            ? string.Create(CultureInfo.InvariantCulture, $"{count} {singular}s")
+            : string.Create(CultureInfo.InvariantCulture, $"{count} {plural}");
+    }
 
     public static string ClipTextToWidth(string? text, float width)
         => UiText.ClipToWidth(text ?? string.Empty, width);

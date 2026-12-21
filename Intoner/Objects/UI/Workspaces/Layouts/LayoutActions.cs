@@ -77,7 +77,7 @@ namespace Intoner.Objects.UI
 
             SelectedLayoutId = result.EntityId.Value;
             SetStatus(string.Empty, isError: false);
-            _interaction.SelectionChanged(_interaction.Selection.TryClear());
+            _interaction.Selection.TryClear();
             return true;
         }
 
@@ -149,7 +149,7 @@ namespace Intoner.Objects.UI
                 SelectedLayoutId = null;
             }
 
-            _interaction.SelectionChanged(_interaction.Selection.TryClear());
+            _interaction.Selection.TryClear();
             return true;
         }
 
@@ -233,7 +233,7 @@ namespace Intoner.Objects.UI
                 if (result.Success && result.Layout is { } layout)
                 {
                     SelectedLayoutId = layout.Id;
-                    _interaction.SelectionChanged(_interaction.Selection.TryClear());
+                    _interaction.Selection.TryClear();
                     if (result.RecoveryNotes.Count > 0)
                     {
                         OpenRecoveryReport(layout.Name, result.RecoveryNotes);

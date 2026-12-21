@@ -1,16 +1,17 @@
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using Intoner.Objects.Resources;
 
 namespace Intoner.Objects.Assets;
 
 internal static class HousingMaterialUtility
 {
+    public const ushort MaxWallpaperVariant = 9999;
+
     public static bool TryGetWallpaperMaterialPath(string path, ushort variant, out string materialPath)
     {
         materialPath = string.Empty;
         path = ObjectResolvedPath.FromGamePath(path).Path;
         int separator = path.IndexOf("/material/", StringComparison.Ordinal);
-        if (variant > 9999 || separator < 4 || path.Length - ".mtrl".Length < separator + 22
+        if (variant > MaxWallpaperVariant || separator < 4 || path.Length - ".mtrl".Length < separator + 22
             || !GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Mtrl)
             || path.AsSpan(separator - 4, 4).Contains('/') || path.AsSpan(separator + 18, 4).Contains('/'))
         {
@@ -30,13 +31,19 @@ internal static class HousingMaterialUtility
     {
         try
         {
-            LayoutFileReader reader = new(data, "furniture material");
-            if (reader.Read<FileHeader>(0).Magic != LayoutFileReader.SharedGroupMagic)
+            LayoutFileReader.SectionReader sections = new(new(data, "furniture material"));
+            if (!sections.IsSharedGroup)
             {
                 return 0;
             }
 
-            return GetWallpaperInstanceId(reader, CancellationToken.None);
+            byte? target = null;
+            while (sections.TryRead(LayoutFileReader.SceneSection, out LayoutFileReader scene))
+            {
+                target ??= ReadWallpaperSlot(scene);
+            }
+
+            return target ?? 0;
         }
         catch (InvalidDataException)
         {
@@ -44,55 +51,31 @@ internal static class HousingMaterialUtility
         }
     }
 
-    public static byte GetWallpaperInstanceId(LayoutFileReader reader, CancellationToken cancellationToken)
+    public static byte ReadWallpaperSlot(LayoutFileReader scene)
     {
-        WallpaperSlots slots = default;
-        reader.VisitSections((section, _) => slots.VisitScene(section), cancellationToken, LayoutFileReader.SceneSection);
-        return slots.InstanceId;
-    }
-
-    internal struct WallpaperSlots
-    {
-        private bool _invalid;
-        private byte _instanceId;
-
-        public readonly byte InstanceId => _invalid ? (byte)0 : _instanceId;
-
-        public void VisitScene(LayoutFileReader scene)
+        try
         {
-            if (_invalid)
+            int housingOffset = scene.Read<int>(0x2C);
+
+            if (housingOffset == 0)
             {
-                return;
+                return 0;
             }
 
-            try
+            int housing = scene.RelativeOffset(0, housingOffset, 0x30);
+            int slotsOffset = scene.Read<int>(housing + 0x2C);
+
+            if (slotsOffset == 0)
             {
-                int housingOffset = scene.Read<int>(0x2C);
-
-                if (housingOffset == 0)
-                {
-                    return;
-                }
-
-                int housing = scene.RelativeOffset(0, housingOffset, 0x30);
-                int slotsOffset = scene.Read<int>(housing + 0x2C);
-
-                if (slotsOffset == 0)
-                {
-                    return;
-                }
-
-                int slots = scene.RelativeOffset(housing, slotsOffset, 36);
-
-                if ((scene.Read<uint>(slots) & 0xF) == 7)
-                {
-                    _instanceId = scene.Read<byte>(slots + 4);
-                }
+                return 0;
             }
-            catch (InvalidDataException)
-            {
-                _invalid = true;
-            }
+
+            int slots = scene.RelativeOffset(housing, slotsOffset, 36);
+            return (scene.Read<uint>(slots) & 0xF) == 7 ? scene.Read<byte>(slots + 4) : (byte)0;
+        }
+        catch (InvalidDataException)
+        {
+            return 0;
         }
     }
 }

@@ -1,5 +1,6 @@
 using Intoner.Objects.Models;
 using Intoner.Scene;
+using System.Collections.Immutable;
 
 namespace Intoner.Objects.Runtime;
 
@@ -8,6 +9,11 @@ namespace Intoner.Objects.Runtime;
 /// </summary>
 internal interface IObjectSceneView
 {
+    /// <summary> captures the requested layouts or the active workspace </summary>
+    /// <param name="owners">A null entry selects unassigned.</param>
+    /// <param name="includeItems">Include object and group snapshots for commands working on folder contents.</param>
+    SceneContentState CaptureContent(IEnumerable<Guid?>? owners = null, bool includeItems = false);
+
     /// <summary>
     /// Gets the currently active object snapshots.
     /// </summary>
@@ -26,11 +32,18 @@ internal interface IObjectSceneView
     IReadOnlyList<SceneGroupSnapshot> GetPlacedGroups();
 
     /// <summary>
-    /// Gets explicit and object included folders for one persistent owner.
+    /// Gets explicit folders and folders used by placed objects, groups, or environments.
     /// </summary>
     /// <param name="layoutId">Enabled layout id, or null for standalone folders.</param>
     /// <returns>The ordered folder paths for this owner.</returns>
     IReadOnlyList<string> GetPlacedFolders(Guid? layoutId);
+
+    /// <summary>
+    /// Gets the available destination folders, including those in a disabled layout.
+    /// </summary>
+    /// <param name="layoutId">Saved layout id, or null for standalone folders.</param>
+    /// <returns>The ordered folder paths for this owner.</returns>
+    IReadOnlyList<string> GetDestinationFolders(Guid? layoutId);
 
     /// <summary>
     /// Gets the destination for new objects, or null for standalone storage.
@@ -42,6 +55,13 @@ internal interface IObjectSceneView
     /// </summary>
     /// <returns>The standalone object snapshots.</returns>
     IReadOnlyList<ObjectSnapshot> GetStandaloneObjectSnapshots();
+
+    /// <summary>
+    /// Gets the environments in one enabled layout or standalone storage.
+    /// </summary>
+    /// <param name="layoutId">Enabled layout id, or null for standalone environments.</param>
+    /// <returns>The stored environments, or an empty list for a disabled or missing layout.</returns>
+    ImmutableArray<SceneEnvironment> GetPlacedEnvironments(Guid? layoutId);
 
     /// <summary>
     /// Gets the current bounds snapshots for active objects.
@@ -137,6 +157,9 @@ internal sealed class ObjectSceneView : IObjectSceneView
         _locationService = locationService;
     }
 
+    public SceneContentState CaptureContent(IEnumerable<Guid?>? owners = null, bool includeItems = false)
+        => _persistenceState.CaptureContent(owners, includeItems);
+
     public IReadOnlyList<ObjectSnapshot> GetObjectSnapshots()
         => _scene.GetObjectSnapshots();
 
@@ -147,14 +170,19 @@ internal sealed class ObjectSceneView : IObjectSceneView
         => _persistenceState.GetPersistedSnapshots();
 
     public IReadOnlyList<string> GetPlacedFolders(Guid? layoutId)
-        => _objectFolderService.GetSceneFolders(
-            _persistenceState.GetPersistedSnapshots(layoutId).Concat<ObjectSceneItemSnapshot>(_persistenceState.GetPersistedGroups(layoutId)), layoutId);
+        => _objectFolderService.GetSceneFolders(layoutId);
+
+    public IReadOnlyList<string> GetDestinationFolders(Guid? layoutId)
+        => _objectFolderService.GetSceneFolders(layoutId, includeDisabledLayouts: true);
 
     public Guid? GetCreationLayoutId()
         => _persistenceState.TryGetCreationLayout(out ObjectLayoutSnapshot layout) ? layout.Id : null;
 
     public IReadOnlyList<ObjectSnapshot> GetStandaloneObjectSnapshots()
         => _persistenceState.GetStandaloneSnapshots();
+
+    public ImmutableArray<SceneEnvironment> GetPlacedEnvironments(Guid? layoutId)
+        => _persistenceState.GetEnvironments(layoutId);
 
     public IReadOnlyList<ObjectBoundsSnapshot> GetObjectBoundsSnapshots()
         => _scene.GetBoundsSnapshots();

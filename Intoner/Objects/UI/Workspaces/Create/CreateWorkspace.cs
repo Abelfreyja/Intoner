@@ -75,77 +75,45 @@ internal sealed class CreateWorkspace
     private void DrawCreateHero(FontAwesomeIcon icon, string title, string description)
     {
         var accent = ThemeColors.AccentPrimary;
-        EditorCard.DrawPanelCard(
-            "create-hero",
-            ThemeColors.ButtonDefault with { W = 0.30f },
-            accent with { W = 0.28f },
-            EditorLayout.Scaled(8f),
-            EditorLayout.ResolveObjectListCardPadding(),
-            () =>
+        EditorCard.Hero(accent, 0.28f).Draw("create-hero", () =>
+        {
+            Vector2 start = ImGui.GetCursorPos();
+            float availableWidth = ImGui.GetContentRegionAvail().X;
+            float actionEdge = ResolveCreateBrowserActionButtonEdge();
+            Vector2 spacing = ImGui.GetStyle().ItemSpacing;
+            float iconWidth = EditorIconText.MeasureWidth(icon, string.Empty, string.Empty);
+            float textWidth = MathF.Max(0f, availableWidth - iconWidth - actionEdge - spacing.X);
+            float lineHeight = ImGui.GetTextLineHeight();
+            Vector2 textStart = ImGui.GetCursorScreenPos() + new Vector2(iconWidth, 0f);
+            EditorTextUtility.ClippedText clippedTitle = EditorTextUtility.ClipTextToWidthResult(title, textWidth);
+            EditorTextUtility.ClippedText clippedDescription = EditorTextUtility.ClipTextToWidthResult(description, textWidth);
+            EditorIconText.Draw(icon, clippedTitle.Text, clippedDescription.Text, accent);
+            if (ImGui.IsWindowHovered())
             {
-                Vector2 start = ImGui.GetCursorPos();
-                float availableWidth = ImGui.GetContentRegionAvail().X;
-                float actionEdge = ResolveCreateBrowserActionButtonEdge();
-                Vector2 spacing = ImGui.GetStyle().ItemSpacing;
-                float iconWidth = EditorIconText.MeasureWidth(icon, string.Empty, string.Empty);
-                float textWidth = MathF.Max(0f, availableWidth - iconWidth - actionEdge - spacing.X);
-                float lineHeight = ImGui.GetTextLineHeight();
-                Vector2 textStart = ImGui.GetCursorScreenPos() + new Vector2(iconWidth, 0f);
-                EditorTextUtility.ClippedText clippedTitle = EditorTextUtility.ClipTextToWidthResult(title, textWidth);
-                EditorTextUtility.ClippedText clippedDescription = EditorTextUtility.ClipTextToWidthResult(description, textWidth);
-                EditorIconText.Draw(icon, clippedTitle.Text, clippedDescription.Text, accent);
-                if (ImGui.IsWindowHovered())
-                {
-                    Vector2 textSize = new(textWidth, lineHeight);
-                    EditorTextUtility.AttachTooltipIfClipped(textStart, textSize, title, clippedTitle.IsClipped);
-                    EditorTextUtility.AttachTooltipIfClipped(
-                        textStart + new Vector2(0f, lineHeight + spacing.Y), textSize, description, clippedDescription.IsClipped);
-                }
+                Vector2 textSize = new(textWidth, lineHeight);
+                EditorTextUtility.AttachTooltipIfClipped(textStart, textSize, title, clippedTitle.IsClipped);
+                EditorTextUtility.AttachTooltipIfClipped(
+                    textStart + new Vector2(0f, lineHeight + spacing.Y), textSize, description, clippedDescription.IsClipped);
+            }
 
-                ImGui.SetCursorPos(new Vector2(
-                    start.X + MathF.Max(0f, availableWidth - actionEdge),
-                    start.Y));
-                DrawCreateBrowserActionButton();
-                ImGui.SetCursorPos(start);
-                ImGui.Dummy(new Vector2(availableWidth, MathF.Max(actionEdge, lineHeight * 2f + spacing.Y)));
-            });
+            ImGui.SetCursorPos(new Vector2(
+                start.X + MathF.Max(0f, availableWidth - actionEdge),
+                start.Y));
+            DrawCreateBrowserActionButton();
+            ImGui.SetCursorPos(start);
+            ImGui.Dummy(new Vector2(availableWidth, MathF.Max(actionEdge, lineHeight * 2f + spacing.Y)));
+        });
     }
 
     private void DrawScrollableCreateSettingsCard(string id, float height, Action content)
     {
-        Vector4 accent = ThemeColors.AccentPrimary;
-        Vector4 background = ThemeColors.ButtonDefault with { W = 0.24f };
-        float rounding = EditorLayout.Scaled(8f);
-        Vector2 padding = EditorLayout.ResolveObjectListCardPadding();
-
-        EditorCard.DrawPanelCard(
-            id,
-            background,
-            accent with { W = 0.18f },
-            rounding,
-            padding,
-            height,
-            () =>
-            {
-                float innerHeight = EditorLayout.Positive(height - (padding.Y * 2f) - ImGui.GetStyle().ItemSpacing.Y);
-
-                using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
-                _preview.ResetHover();
-                using var child = EditorScrollList.Begin(
-                    $"##{id}_scroll",
-                    new Vector2(0f, innerHeight),
-                    _editorOverlayLayer.CreateScrollPanelOptions(background, rounding, accent),
-                    false,
-                    ImGuiWindowFlags.NoScrollWithMouse);
-                if (child)
-                {
-                    content();
-
-                    var childHovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
-                    _ = EditorScrollList.ScrollCurrentWindowFromMouseWheel(
-                        childHovered && !_preview.IsHovered);
-                }
-            });
+        _preview.ResetHover();
+        EditorCard.DrawScrollCard(id, $"##{id}_scroll", _editorOverlayLayer, _ =>
+        {
+            content();
+            bool hovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+            EditorScrollList.ScrollCurrentWindowFromMouseWheel(hovered && !_preview.IsHovered);
+        }, height, flags: ImGuiWindowFlags.NoScrollWithMouse);
     }
 
     private float ResolveCreateBrowserActionButtonEdge()

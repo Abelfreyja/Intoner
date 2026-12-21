@@ -28,8 +28,13 @@ internal enum ObjectFrameworkCounter
     FurnitureReplayAttempts,
     FurnitureReplayPending,
     FurnitureResourceChanges,
+    FurniturePendingMeshes,
+    FurnitureLightNodes,
+    FurnitureVfxNodes,
+    FurnitureOtherDynamicNodes,
     FurnitureWorldBoundsQueries,
     FurnitureOrientedBoundsQueries,
+    FurnitureMeshBoundsReuses,
     FurnitureClearanceQueries,
 }
 

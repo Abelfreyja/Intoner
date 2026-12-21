@@ -30,6 +30,8 @@ internal readonly record struct ObjectResourceScope
     public string ResolvedPath { get; } = string.Empty;
     public long ResourceScopeId { get; }
 
+    public bool HasCollection => !string.IsNullOrEmpty(ResourceCollectionId);
+
     public bool Equals(ObjectResourceScope other)
         => ResourceScopeId == other.ResourceScopeId
             && string.Equals(ResourceCollectionId, other.ResourceCollectionId, StringComparison.OrdinalIgnoreCase)
@@ -79,8 +81,8 @@ internal struct ObjectResourceRegistration
     private ObjectResourceScope _scope;
     private ObjectResourceRegistrationKind _kind;
 
-    public bool IsRegistered
-        => _address != nint.Zero;
+    public readonly nint Address => _address;
+    public readonly bool IsRegistered => Address != 0;
 
     public void UpdateRootHandle(ObjectResourceTracker tracker, nint handle, ObjectResourceScope scope)
         => Update(tracker, ObjectResourceRegistrationKind.RootHandle, handle, scope);
@@ -90,22 +92,15 @@ internal struct ObjectResourceRegistration
 
     public void Clear(ObjectResourceTracker tracker)
     {
+        if (!IsRegistered)
+            return;
+
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();
 
-        if (_address == nint.Zero)
-        {
-            return;
-        }
-
-        switch (_kind)
-        {
-            case ObjectResourceRegistrationKind.RootInstance:
-                tracker.RemoveRootInstance(_address, _ownerId);
-                break;
-            default:
-                tracker.RemoveRootHandle(_address, _ownerId);
-                break;
-        }
+        if (_kind == ObjectResourceRegistrationKind.RootInstance)
+            tracker.RemoveRootInstance(_address, _ownerId);
+        else
+            tracker.RemoveRootHandle(_address, _ownerId);
 
         _address = nint.Zero;
         _scope = default;
@@ -118,20 +113,19 @@ internal struct ObjectResourceRegistration
         nint address,
         ObjectResourceScope scope)
     {
-        using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();
-
-        if (address == nint.Zero || string.IsNullOrEmpty(scope.ResourceCollectionId) || string.IsNullOrEmpty(scope.ResolvedPath))
+        if (address == nint.Zero || !scope.HasCollection || string.IsNullOrEmpty(scope.ResolvedPath))
         {
             Clear(tracker);
             return;
         }
 
-        _ownerId = _ownerId == Guid.Empty ? Guid.NewGuid() : _ownerId;
-
         if (_address == address && _kind == kind && _scope == scope)
-        {
             return;
-        }
+
+        using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();
+
+        if (_ownerId == Guid.Empty)
+            _ownerId = Guid.NewGuid();
 
         if (_address != address || _kind != kind)
         {

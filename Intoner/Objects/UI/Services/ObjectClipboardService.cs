@@ -20,8 +20,11 @@ internal interface IObjectClipboardService
     /// <summary> copies persistent objects and groups </summary>
     bool CopyObjects(IReadOnlyList<SceneItemSnapshot> snapshots);
 
-    /// <summary> copies one complete placed folder </summary>
-    bool CopyFolder(Guid? layoutId, string folderPath, IReadOnlyList<SceneItemSnapshot> snapshots);
+    /// <summary> copies environments in selection order </summary>
+    bool CopyEnvironments(IReadOnlyList<SceneEnvironment> entries);
+
+    /// <summary> copies one complete placed folder, including its environments </summary>
+    bool CopyFolder(Guid? layoutId, string folderPath, IReadOnlyList<SceneItemSnapshot> snapshots, SceneContentState state);
 
     /// <summary> checks whether the clipboard contains scene objects, optionally excluding only empty containers </summary>
     bool CanPasteObjects(bool requireObjects = false);
@@ -72,17 +75,14 @@ internal sealed class ObjectClipboardService : IObjectClipboardService
 
     public bool CopyObjects(IReadOnlyList<SceneItemSnapshot> snapshots)
     {
-        if (snapshots.Count == 0 || snapshots.Any(static snapshot => snapshot is not ObjectSceneItemSnapshot))
+        if (!ObjectOrganizationUtility.AreAllObjects(snapshots))
             return false;
 
-        ObjectFolderSceneState state = _folders.CaptureSceneState();
         List<ObjectFolderSnapshot> folders = [];
         foreach (IGrouping<Guid?, SceneItemSnapshot> layout in snapshots.GroupBy(ObjectFolderUtility.GetItemLayoutId))
         {
-            HashSet<string> paths = layout.SelectMany(static snapshot => ObjectFolderUtility.EnumerateFolderAncestors(
-                    ObjectFolderUtility.GetItemFolderPath(snapshot), includeSelf: true))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            folders.AddRange(ObjectFolderSceneStateUtility.GetFolders(state, layout.Key)
+            HashSet<string> paths = ObjectFolderUtility.CreateFolderSet(layout.Select(ObjectFolderUtility.GetItemFolderPath), includeParents: true);
+            folders.AddRange(_folders.GetExplicitFolders(layout.Key)
                 .Where(folder => paths.Contains(folder.Path)));
         }
 
@@ -90,27 +90,18 @@ internal sealed class ObjectClipboardService : IObjectClipboardService
             && Write(document);
     }
 
-    public bool CopyFolder(Guid? layoutId, string folderPath, IReadOnlyList<SceneItemSnapshot> snapshots)
-    {
-        if (snapshots.Any(snapshot => snapshot is not ObjectSceneItemSnapshot item || item.LayoutId != layoutId))
-        {
-            return false;
-        }
+    public bool CopyEnvironments(IReadOnlyList<SceneEnvironment> entries)
+        => ObjectTransferMapper.TryCreateEnvironmentsDocument(entries, out ObjectTransferDocument document) && Write(document);
 
-        return ObjectTransferMapper.TryCreateFolderDocument(
-                snapshots,
-                folderPath,
-                ObjectFolderUtility.OrderFolderEntries(
-                    ObjectFolderSceneStateUtility.GetFolders(_folders.CaptureSceneState(), layoutId)
-                        .Concat(snapshots.Select(static snapshot => new ObjectFolderSnapshot(ObjectFolderUtility.GetItemFolderPath(snapshot))))),
-                out ObjectTransferDocument document)
+    public bool CopyFolder(Guid? layoutId, string folderPath, IReadOnlyList<SceneItemSnapshot> snapshots, SceneContentState state)
+        => snapshots.All(snapshot => snapshot is ObjectSceneItemSnapshot item && item.LayoutId == layoutId)
+            && ObjectTransferMapper.TryCreateFolderDocument(snapshots, folderPath, state[layoutId].Folders,
+                out ObjectTransferDocument document, state[layoutId].Environments)
             && Write(document);
-    }
 
     public bool CanPasteObjects(bool requireObjects = false)
-        => Read().Document is { Kind: ObjectTransferKind.SceneObjects, SceneObjects: { } transfer }
-            && (!requireObjects || transfer.Content.Objects.Count > 0);
-
+        => Read().Document?.SceneObjects is { } transfer
+            && (!requireObjects || transfer.Content.Objects.Count > 0 && transfer.Environments is not { Count: > 0 });
 
     public bool TryPasteObjects(
         SceneCreationContext createdIn,
@@ -139,7 +130,7 @@ internal sealed class ObjectClipboardService : IObjectClipboardService
         && Write(document);
 
     public bool CanPasteLibraryGroup()
-        => Read().Document is { Kind: ObjectTransferKind.ObjectLibrary };
+        => Read().Document?.ObjectLibrary is not null;
 
     public bool TryPasteLibraryGroup(out ObjectLibraryPasteResult result)
     {
@@ -152,13 +143,7 @@ internal sealed class ObjectClipboardService : IObjectClipboardService
             return false;
         }
 
-        ObjectLibrarySnapshot current = _library.Current;
-        IReadOnlyList<Guid> entryIds = ObjectLibraryQuery.GetGroupEntries(
-                current,
-                group,
-                includeDescendants: true)
-            .Select(static entry => entry.Id)
-            .ToArray();
+        Guid[] entryIds = import.Content.Entries.Select(static entry => entry.Id).ToArray();
         result = new ObjectLibraryPasteResult(group, entryIds);
         return true;
     }

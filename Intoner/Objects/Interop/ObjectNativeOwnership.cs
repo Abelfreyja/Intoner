@@ -1,6 +1,7 @@
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
+using Intoner.Objects.Resources;
 using Intoner.Services.Interop;
 using System.Collections.Concurrent;
 
@@ -71,22 +72,36 @@ namespace Intoner.Objects.Interop
         public void Register(ILayoutInstance* instance)
         {
             FurnitureNativeInstance? root = _current.Value as FurnitureNativeInstance;
-            bool owned = root is not null && BelongsToFurniture(instance);
+            SetFurnitureOwner(instance, root is not null && root.Owns(instance) && BelongsToFurniture(instance) ? root : null);
+        }
+
+        private FurnitureNativeInstance? SetFurnitureOwner(ILayoutInstance* instance, FurnitureNativeInstance? owner)
+        {
+            FurnitureNativeInstance? previous;
             lock (_lock)
             {
-                _instances.Remove((nint)instance);
+                if (owner == null && _instances.Count == 0)
+                    return null;
 
-                if (owned)
-                {
-                    _instances.Add((nint)instance, root!);
-                }
+                _instances.Remove((nint)instance, out previous);
+                if (owner != null)
+                    _instances.Add((nint)instance, owner);
+
+                if (previous == null || previous == owner || !previous.TryDetach(instance))
+                    return previous;
             }
+
+            // release collection leases outside the ownership lock
+            using var writes = ObjectResourceLog.DeferNativeWrites();
+            previous.ClearResources();
+
+            return previous;
         }
 
         private bool BelongsToFurniture(ILayoutInstance* instance)
         {
             if (ObjectLayoutInterop.IsSharedGroup(instance->Id.Type)
-                || instance->Id.Type is InstanceType.Light or InstanceType.Vfx or InstanceType.Sound or InstanceType.EnvSpace or InstanceType.EnvLocation)
+                || instance->Id.Type is InstanceType.BgPart or InstanceType.Light or InstanceType.Vfx or InstanceType.Sound or InstanceType.EnvSpace or InstanceType.EnvLocation)
             {
                 return true;
             }
@@ -99,20 +114,24 @@ namespace Intoner.Objects.Interop
             => table != null && (_creators.Contains((nint)table->CreatePrimary) || _creators.Contains((nint)table->CreateSecondary));
 
         public bool Contains(ILayoutInstance* instance, FurnitureNativeInstance root)
-        {
-            lock (_lock)
-            {
-                return _instances.GetValueOrDefault((nint)instance) == root;
-            }
-        }
+            => GetFurnitureOwner(instance) == root;
 
         public FurnitureNativeInstance? GetFurnitureOwner(ILayoutInstance* instance)
         {
             lock (_lock)
             {
-                return _instances.GetValueOrDefault((nint)instance);
+                return Match(instance, _instances.GetValueOrDefault((nint)instance));
             }
         }
+
+        public Scope EnterDeinit(ILayoutInstance* instance)
+        {
+            FurnitureNativeInstance? previous = SetFurnitureOwner(instance, null);
+            return new Scope(this, Match(instance, previous));
+        }
+
+        private static FurnitureNativeInstance? Match(ILayoutInstance* instance, FurnitureNativeInstance? root)
+            => root is not null && root.Owns(instance) ? root : null;
 
         public void RegisterVfxListener(nint listener, ObjectSoundState? sound)
         {
@@ -132,20 +151,7 @@ namespace Intoner.Objects.Interop
             => _vfxListeners.TryRemove(listener, out _);
 
         public bool IsHidden(ILayoutInstance* instance)
-        {
-            lock (_lock)
-            {
-                return _instances.GetValueOrDefault((nint)instance) is { Visible: false };
-            }
-        }
-
-        public void Remove(ILayoutInstance* instance)
-        {
-            lock (_lock)
-            {
-                _instances.Remove((nint)instance);
-            }
-        }
+            => GetFurnitureOwner(instance) is { Visible: false };
 
         public void RegisterCollider(Collider* collider, ulong layerMask)
         {

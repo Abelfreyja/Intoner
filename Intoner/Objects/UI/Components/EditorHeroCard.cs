@@ -1,8 +1,8 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using System.Numerics;
+using static Intoner.Objects.UI.EditorLayout;
 
 namespace Intoner.Objects.UI.Components;
 
@@ -17,7 +17,14 @@ internal static class EditorHeroCard
         Vector4 MessageColor,
         StatusAction? InlineAction = null);
     public readonly record struct StatusAction(FontAwesomeIcon Icon, string Label, string Tooltip, Vector4 Accent);
-    public readonly record struct Actions(IReadOnlyList<EditorIconButton.Item> Items, Action<string> Execute);
+    public readonly record struct Actions(IReadOnlyList<EditorIconButton.Item> Items, Action<string> Execute)
+    {
+        public void DrawStrip()
+        {
+            if (EditorIconButton.DrawStrip(Items) is { } id)
+                Execute(id);
+        }
+    }
     private readonly record struct MessageLines(string First, string Second, bool IsClipped);
 
     private const float MinIdentityWidth = 132f;
@@ -26,22 +33,47 @@ internal static class EditorHeroCard
 
     public static bool Draw(string id, Content content, Actions? actions = null)
     {
-        var clicked = false;
+        if (content.Status is null && string.IsNullOrEmpty(content.Subtitle) && actions is { } inline)
+        {
+            DrawCompact(id, content.Icon, content.Title, content.Accent, inline);
+            return false;
+        }
 
-        EditorCard.DrawPanelCard(
-            id,
-            ThemeColors.ButtonDefault with { W = 0.30f },
-            content.Accent with { W = 0.24f },
-            Scaled(8f),
-            ScaledVector(10f, 8f),
-            () => clicked = DrawContent(content, actions));
+        var clicked = false;
+        EditorCard.Hero(content.Accent).Draw(id, () => clicked = DrawContent(content, actions));
 
         return clicked;
+    }
+
+    public static void DrawCompact(string id, FontAwesomeIcon icon, string title, Vector4 accent, Actions actions,
+        IReadOnlyList<EditorBadge>? badges = null)
+    {
+        var card = EditorCard.Hero(accent) with { Padding = ScaledVector(10f, 2f) };
+        card.Draw(id, () =>
+        {
+            Vector2 start = ImGui.GetCursorScreenPos();
+            Vector2 strip = EditorIconButton.MeasureStrip(actions.Items);
+            float actionsX = start.X + MathF.Max(0f, ImGui.GetContentRegionAvail().X - strip.X);
+            var glyph = EditorIcon.Measure(icon);
+            float height = MathF.Max(strip.Y, MathF.Max(glyph.Size.Y, EditorBadgeRenderer.Height));
+            float gap = ImGui.GetStyle().ItemSpacing.X;
+            float textX = start.X + glyph.Size.X + gap;
+            if (textX < actionsX)
+            {
+                EditorIcon.Draw(ImGui.GetWindowDrawList(), icon, glyph, new(start.X, EditorLayout.CenterY(start.Y, height, glyph.Size.Y)), accent);
+                EditorBadgeRenderer.DrawLabeled(title, badges, new(textX, EditorLayout.CenterY(start.Y, height, ImGui.GetTextLineHeight())),
+                    MathF.Max(0f, actionsX - gap - textX), ThemeColors.Text);
+            }
+
+            ImGui.SetCursorScreenPos(new(actionsX, EditorLayout.CenterY(start.Y, height, strip.Y)));
+            actions.DrawStrip();
+        });
     }
 
     private static bool DrawContent(Content content, Actions? actions)
     {
         bool hasStatus = content.Status.HasValue;
+
         using var cellPadding = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, Vector2.Zero);
         using var table = ImRaii.Table(
             "##editorHeroCard",
@@ -89,8 +121,7 @@ internal static class EditorHeroCard
             if (actions.HasValue)
             {
                 ImGui.Dummy(new Vector2(0f, Scaled(4f)));
-                if (EditorIconButton.DrawStrip(actions.Value.Items) is { } actionId)
-                    actions.Value.Execute(actionId);
+                actions.Value.DrawStrip();
             }
         }
         return MathF.Ceiling(MathF.Max(Scaled(48f), ImGui.GetItemRectMax().Y - start.Y));
@@ -168,7 +199,8 @@ internal static class EditorHeroCard
         Vector2 buttonMin = new(panelMin.X + padding.X, panelMin.Y + panelSize.Y - padding.Y - height);
         Vector2 buttonSize = new(MathF.Max(Scaled(1f), panelSize.X - (padding.X * 2f)), height);
         ImGui.SetCursorScreenPos(buttonMin);
-        return EditorButton.DrawSubtle("editorHeroStatusAction", action.Icon, action.Label, action.Accent, buttonSize, action.Tooltip);
+        var button = new EditorButton("editorHeroStatusAction", action.Icon, action.Label, action.Accent, EditorButton.Style.Subtle);
+        return button.Draw(buttonSize, tooltip: action.Tooltip);
     }
 
     private static float ResolveStatusActionButtonHeight(float panelHeight)
@@ -245,10 +277,4 @@ internal static class EditorHeroCard
 
     private static Vector2 StatusPadding()
         => ScaledVector(10f, 7f);
-
-    private static float Scaled(float value)
-        => value * ImGuiHelpers.GlobalScale;
-
-    private static Vector2 ScaledVector(float x, float y)
-        => new(Scaled(x), Scaled(y));
 }

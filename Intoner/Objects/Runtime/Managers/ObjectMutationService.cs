@@ -76,11 +76,15 @@ internal interface IObjectSceneMutationService
     /// applies checked object transitions, including world changes, while preserving other location fields
     /// </summary>
     /// <param name="changes">The object snapshot transitions to apply.</param>
+    /// <param name="updates"> changes to save alongside the scene items </param>
     /// <returns>The applied, rejected, or recovery required batch status.</returns>
-    SceneMutationStatus ApplySnapshotChanges(IReadOnlyList<SceneItemSnapshotChange> changes);
+    SceneMutationStatus ApplySnapshotChanges(IReadOnlyList<SceneItemSnapshotChange> changes, SceneLayoutEdits? updates = null);
 
     /// <summary> stores checked object and group transitions without creating objects </summary>
-    SceneMutationStatus ApplyStoredSnapshotChanges(IReadOnlyList<SceneItemSnapshotChange> changes);
+    /// <param name="changes"> the object and group changes to store </param>
+    /// <param name="updates"> owner changes to store with the items </param>
+    /// <returns> applied, rejected, or recovery required </returns>
+    SceneMutationStatus ApplyStoredSnapshotChanges(IReadOnlyList<SceneItemSnapshotChange> changes, SceneLayoutEdits? updates = null);
 
     /// <summary> previews transform and surface attachment changes without persistence or replacement </summary>
     /// <param name="before"> the expected active snapshot </param>
@@ -187,14 +191,13 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             => SceneMutationStatus.Applied;
     }
 
-    private sealed class ObjectMutationBatch(IReadOnlyList<IObjectMutationBatchStep> steps)
+    private sealed class ObjectMutationBatch(IReadOnlyList<IObjectMutationBatchStep> steps, SceneLayoutEdits? updates)
     {
-        private readonly IObjectMutationBatchStep[] _steps = [.. steps];
         private bool _publishPersistentRevision;
 
         public SceneMutationStatus Execute(ObjectMutationService service)
         {
-            if (_steps.Length == 0)
+            if (steps.Count == 0 && updates is null)
                 return SceneMutationStatus.Applied;
 
             service._deferPersistentRevision = true;
@@ -214,24 +217,24 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         private SceneMutationStatus ExecuteCore(ObjectMutationService service)
         {
             using IObjectPersistenceBatch persistence = service._persistenceState.BeginBatch();
-            List<IObjectMutationBatchStep> appliedSteps = new(_steps.Length);
+            int appliedCount = 0;
             SceneMutationStatus result = SceneMutationStatus.Applied;
             bool restorePersistence = false;
             try
             {
-                foreach (IObjectMutationBatchStep step in _steps)
+                foreach (IObjectMutationBatchStep step in steps)
                 {
-                    appliedSteps.Add(step);
+                    ++appliedCount;
                     SceneMutationStatus stepStatus = step.Apply(service);
                     if (!stepStatus.IsApplied())
                         return Recover(stepStatus);
                     result = result.MergeApplied(stepStatus);
                 }
 
-                if (!service._objectIdentityService.TryValidatePersistentState(out _))
+                if (!service._objectIdentityService.TryValidatePersistentState(persistence))
                     return Recover(SceneMutationStatus.Rejected);
                 restorePersistence = true;
-                PersistentMutationStatus committed = persistence.Commit();
+                PersistentMutationStatus committed = persistence.Commit(updates);
                 if (committed != PersistentMutationStatus.Success)
                 {
                     restorePersistence = false;
@@ -240,7 +243,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
                 }
 
                 _publishPersistentRevision = true;
-                foreach (IObjectMutationBatchStep step in appliedSteps)
+                foreach (IObjectMutationBatchStep step in steps)
                 {
                     SceneMutationStatus completion = step.Complete(service);
 
@@ -261,11 +264,11 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             SceneMutationStatus Recover(SceneMutationStatus failure)
             {
                 bool recoveryRequired = failure == SceneMutationStatus.RecoveryRequired;
-                for (int index = appliedSteps.Count - 1; index >= 0; --index)
+                for (int index = appliedCount - 1; index >= 0; --index)
                 {
                     try
                     {
-                        recoveryRequired |= !appliedSteps[index].Rollback(service).IsFullyApplied();
+                        recoveryRequired |= !steps[index].Rollback(service).IsFullyApplied();
                     }
                     catch (Exception exception)
                     {
@@ -309,7 +312,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         }
 
         public SceneMutationStatus Rollback(ObjectMutationService service)
-            => !_applied || service._persistenceState.TryApplyGroupChanges(changes.Reverse().Select(static change => change.Reverse()).ToArray())
+            => !_applied || service._persistenceState.TryApplyGroupChanges(SceneItemHistoryChanges.Reverse(changes))
                 ? SceneMutationStatus.Applied
                 : SceneMutationStatus.RecoveryRequired;
     }
@@ -670,31 +673,11 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
     {
         lock (_stateLock)
         {
-            if (expectedRevision <= 0)
-            {
-                return PersistentMutationResult.Failed(
-                    PersistentMutationStatus.InvalidRequest,
-                    "expected revision must be positive");
-            }
-
-            if (expectedRevision != _revisionTracker.GetPersistentSceneRevision())
-            {
-                return PersistentMutationResult.Failed(
-                    PersistentMutationStatus.Conflict,
-                    "persistent scene revision has changed");
-            }
+            if (PersistentMutationResult.CheckRevision(expectedRevision, _revisionTracker.GetPersistentSceneRevision()) is { } failure)
+                return failure;
 
             PersistentMutationResult result = mutation();
-            if (!result.IsAccepted)
-            {
-                return result;
-            }
-
-            ObjectRevisionSnapshot revisions = _revisionTracker.GetSnapshot();
-            return result.WithRevisions(
-                revisions.SceneRevision,
-                revisions.PersistentSceneRevision,
-                revisions.SavedLayoutsRevision);
+            return result.IsAccepted ? result with { Revisions = _revisionTracker.GetSnapshot() } : result;
         }
     }
 
@@ -750,26 +733,24 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         }
     }
 
-    public SceneMutationStatus ApplySnapshotChanges(IReadOnlyList<SceneItemSnapshotChange> changes)
+    public SceneMutationStatus ApplySnapshotChanges(IReadOnlyList<SceneItemSnapshotChange> changes, SceneLayoutEdits? updates = null)
     {
         lock (_stateLock)
         {
-            if (changes.Count == 0)
-            {
+            if (changes.Count == 0 && updates is null)
                 return SceneMutationStatus.Applied;
-            }
 
-            return !TryBuildSnapshotChangeBatch(changes, out var batch)
+            return !TryBuildSnapshotChangeBatch(changes, updates, out var batch)
                 ? SceneMutationStatus.Rejected
                 : batch.Execute(this);
         }
     }
 
-    public SceneMutationStatus ApplyStoredSnapshotChanges(IReadOnlyList<SceneItemSnapshotChange> changes)
+    public SceneMutationStatus ApplyStoredSnapshotChanges(IReadOnlyList<SceneItemSnapshotChange> changes, SceneLayoutEdits? updates = null)
     {
         lock (_stateLock)
         {
-            if (changes.Count == 0)
+            if (changes.Count == 0 && updates is null)
             {
                 return SceneMutationStatus.Applied;
             }
@@ -777,7 +758,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             using IObjectPersistenceBatch batch = _persistenceState.BeginBatch();
             List<SceneItemSnapshotChange> groups = [];
             List<ObjectSnapshot> objects = [];
-            bool currentOwnerChanged = false;
+            bool currentOwnerChanged = updates is { } edits && edits.Changes.Any(edit => _persistenceState.IsCurrentOwner(edit.LayoutId));
             foreach (SceneItemSnapshotChange change in changes)
             {
                 if ((change.After ?? change.Before) is SceneGroupSnapshot)
@@ -818,20 +799,26 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
 
             if (objects.Count > 0 && _persistenceState.UpsertPersistedSnapshots(objects) != PersistentMutationStatus.Success
                 || groups.Count > 0 && !_persistenceState.TryApplyGroupChanges(groups)
-                || !_objectIdentityService.TryValidatePersistentState(out _))
+                || !_objectIdentityService.TryValidatePersistentState(batch))
             {
                 return SceneMutationStatus.Rejected;
             }
 
-            PersistentMutationStatus status = batch.Commit();
+            PersistentMutationStatus status = batch.Commit(updates);
 
             if (status != PersistentMutationStatus.Success)
             {
                 return status == PersistentMutationStatus.RecoveryRequired ? SceneMutationStatus.RecoveryRequired : SceneMutationStatus.Rejected;
             }
 
-            _revisionTracker.Increment(persistentChanged: currentOwnerChanged);
-            _sceneState.MarkNeedsRefresh();
+            bool itemsChanged = changes.Count > 0;
+
+            if (itemsChanged || currentOwnerChanged)
+                _revisionTracker.Increment(persistentChanged: currentOwnerChanged);
+
+            if (itemsChanged)
+                _sceneState.MarkNeedsRefresh();
+
             return SceneMutationStatus.Applied;
         }
     }
@@ -1302,7 +1289,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         DateTime createdAtUtc = DateTime.UtcNow;
         int objectIndex = 0;
         int groupIndex = 0;
-        Dictionary<Guid, HashSet<string>> namesByLayout = [];
+        Dictionary<Guid, TextUtility.NameReservations> namesByLayout = [];
         foreach (SceneItemSnapshot snapshot in snapshots)
         {
             SceneItemSnapshot copy = snapshot is ObjectSnapshot ? copies[objectIndex++] : groupCopies[groupIndex++];
@@ -1312,15 +1299,13 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             {
                 Guid owner = duplicate.LayoutId.GetValueOrDefault();
 
-                if (!namesByLayout.TryGetValue(owner, out HashSet<string>? names))
+                if (!namesByLayout.TryGetValue(owner, out var names))
                 {
-                    names = _persistenceState.GetObjectNames(duplicate.LayoutId);
+                    names = new(_persistenceState.GetObjectNames(duplicate.LayoutId));
                     namesByLayout.Add(owner, names);
                 }
 
-                name = TextUtility.ResolveAvailableName(
-                    TextUtility.TrimOrFallback(duplicate.Name, duplicate.Kind.GetDisplayName()), names);
-                names.Add(name);
+                name = names.Reserve(TextUtility.TrimOrFallback(duplicate.Name, duplicate.Kind.GetDisplayName()));
             }
 
             duplicateSnapshots.Add(copy with { Name = name, CreatedIn = context, CreatedAtUtc = createdAtUtc });
@@ -1361,8 +1346,8 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             return false;
         }
 
-        if (currentSnapshot.LayoutId.HasValue && string.Equals(ObjectSnapshotUtility.GetDeclaredRootResourcePath(currentSnapshot.Model),
-                ObjectSnapshotUtility.GetDeclaredRootResourcePath(sanitizedSnapshot.Model), StringComparison.OrdinalIgnoreCase))
+        if (currentSnapshot.LayoutId.HasValue && string.Equals(currentSnapshot.Model.RootResourcePath,
+                sanitizedSnapshot.Model.RootResourcePath, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -1730,7 +1715,8 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         }
     }
 
-    private bool TryBuildSnapshotChangeBatch(IReadOnlyList<SceneItemSnapshotChange> changes, out ObjectMutationBatch batch)
+    private bool TryBuildSnapshotChangeBatch(IReadOnlyList<SceneItemSnapshotChange> changes,
+        SceneLayoutEdits? updates, out ObjectMutationBatch batch)
     {
         List<SceneItemSnapshotChange> groupChanges = [];
         var steps = new List<IObjectMutationBatchStep>();
@@ -1835,7 +1821,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         {
             steps.Add(new GroupBatchStep(groupChanges));
         }
-        batch = new ObjectMutationBatch(steps);
+        batch = new ObjectMutationBatch(steps, updates);
         return true;
     }
 

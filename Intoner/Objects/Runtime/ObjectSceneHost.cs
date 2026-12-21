@@ -16,6 +16,7 @@ namespace Intoner.Objects.Runtime
         private readonly IObjectResolvedCollectionStore _collections;
         private readonly IObjectManager                 _objects;
         private readonly IObjectScene                   _scene;
+        private readonly ISceneEnvironmentRuntime       _environment;
         private readonly IObjectRevisionTracker         _revisions;
         private readonly IObjectLayoutAutoSaveService   _autosave;
         private readonly ObjectFrameworkDiagnostics     _diagnostics;
@@ -27,7 +28,7 @@ namespace Intoner.Objects.Runtime
         public ObjectSceneHost(IFramework framework, IClientState clientState, ISceneLocationService location,
             IObjectLayoutStore layouts, IObjectResolvedCollectionStore collections, IObjectManager objects,
             IObjectScene scene, IObjectRevisionTracker revisions, IObjectLayoutAutoSaveService autosave,
-            ObjectFrameworkDiagnostics diagnostics)
+            ObjectFrameworkDiagnostics diagnostics, ISceneEnvironmentRuntime environment)
         {
             _framework   = framework;
             _clientState = clientState;
@@ -36,6 +37,7 @@ namespace Intoner.Objects.Runtime
             _collections = collections;
             _objects     = objects;
             _scene       = scene;
+            _environment = environment;
             _revisions   = revisions;
             _autosave    = autosave;
             _diagnostics = diagnostics;
@@ -95,6 +97,7 @@ namespace Intoner.Objects.Runtime
             _location.LocationInvalidated -= HandleLocationInvalidated;
             _layouts.LayoutFilesChanged -= HandleLayoutFilesChanged;
             _collections.CollectionChanged -= HandleCollectionChanged;
+            _environment.Clear();
         }
 
         private void HandleFrameworkUpdate(IFramework _)
@@ -116,6 +119,9 @@ namespace Intoner.Objects.Runtime
             }
 
             _scene.FrameworkUpdate();
+
+            if (!_isTransitioning)
+                _environment.Update();
         }
 
         private void HandleLayoutFilesChanged()
@@ -129,6 +135,7 @@ namespace Intoner.Objects.Runtime
             }
 
             _isTransitioning = true;
+            _environment.Clear();
             _scene.HandleZoneSwitchStart();
             _revisions.Increment();
         }
@@ -157,6 +164,7 @@ namespace Intoner.Objects.Runtime
         {
             if (_started)
             {
+                _environment.Clear();
                 _scene.HandleLogout();
                 _revisions.Increment();
             }

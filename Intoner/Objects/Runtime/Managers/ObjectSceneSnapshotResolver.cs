@@ -58,10 +58,10 @@ internal sealed class ObjectSceneSnapshotResolver : IObjectSceneSnapshotResolver
     }
 
     public IReadOnlyList<ObjectSnapshot> GetSceneSnapshots()
-        => _persistenceState.GetSceneSnapshots(_layoutManager.GetTemporaryLayouts());
+        => _persistenceState.GetSceneSnapshots();
 
     public bool TryGetSceneSnapshot(Guid id, out ObjectSnapshot snapshot)
-        => _persistenceState.TryGetSceneSnapshot(id, _layoutManager.GetTemporaryLayouts(), out snapshot);
+        => _persistenceState.TryGetSceneSnapshot(id, out snapshot);
 
     public bool HasAnyLoadState()
         => _persistenceState.HasStandaloneSnapshots()
@@ -77,7 +77,7 @@ internal sealed class ObjectSceneSnapshotResolver : IObjectSceneSnapshotResolver
             AppendLoadRequests(layout.Objects, ObjectSceneSource.CreatePersistentLayout(layout.Id));
         }
 
-        foreach (ObjectTemporaryLayoutSnapshot layout in _layoutManager.GetTemporaryLayouts())
+        foreach (ObjectLoadedLayoutSnapshot layout in _layoutManager.GetTemporaryLayouts())
         {
             AppendLoadRequests(layout.Objects, ObjectSceneSource.CreateTemporaryLayout(layout.SourceKey));
         }

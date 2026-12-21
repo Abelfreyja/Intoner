@@ -1,11 +1,12 @@
-using System.Numerics;
 using Intoner.Objects.Utils;
+using System.Numerics;
 
 namespace Intoner.Objects.Models;
 
 internal sealed record VfxModel : ObjectData
 {
     internal override ObjectKind Kind => ObjectKind.Vfx;
+    internal override string RootResourcePath { get => VfxPath; init => VfxPath = value; }
 
     public const float DefaultSpeed = 1f;
     public const float MinSpeed = 0f;
@@ -48,5 +49,18 @@ internal sealed record VfxModel : ObjectData
 
     public static int ClampLoopIntervalSeconds(int value)
         => Math.Clamp(value, MinLoopIntervalSeconds, MaxLoopIntervalSeconds);
-}
 
+    internal override VfxModel? Sanitize()
+    {
+        if (!NumericsUtility.IsFinite(Color) || !float.IsFinite(Speed) || !float.IsFinite(FadeInSeconds))
+            return null;
+
+        return this with
+        {
+            Color = ColorUtility.ClampNormalizedColor(Color),
+            Speed = ClampSpeed(Speed),
+            FadeInSeconds = ClampFadeInSeconds(FadeInSeconds),
+            LoopIntervalSeconds = ClampLoopIntervalSeconds(LoopIntervalSeconds),
+        };
+    }
+}

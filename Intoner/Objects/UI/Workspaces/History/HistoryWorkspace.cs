@@ -274,29 +274,21 @@ internal sealed class HistoryWorkspace
             FontAwesomeIcon.Ban);
         float actionWidth = EditorLayout.ResolveActionStripWidth(actionButtonEdge, 4);
 
-        EditorCard.DrawPanelCard(
-            "object-history-hero",
-            ThemeColors.ButtonDefault with { W = 0.30f },
-            accent with { W = 0.24f },
-            8f * ImGuiHelpers.GlobalScale,
-            new Vector2(10f * ImGuiHelpers.GlobalScale, 8f * ImGuiHelpers.GlobalScale),
-            () =>
-            {
-                EditorCard.DrawCardHeader(
-                    "objectHistoryHeroHeader",
-                    FontAwesomeIcon.History,
-                    "History",
-                    BuildHistoryBadges(entries, currentEntry, checkpointCount),
-                    accent,
-                    () => DrawHistoryHeroActions(entries, currentEntry, actionButtonEdge),
-                    actionWidth);
-
-                if (!lastResult.IsSuccess && !string.IsNullOrWhiteSpace(lastResult.Message))
+        EditorCard.Hero(accent).Draw("object-history-hero", () =>
+        {
+            EditorCard.DrawCardHeader("objectHistoryHeroHeader", FontAwesomeIcon.History, "History", string.Empty, accent,
+                (new(actionWidth, actionButtonEdge), () => DrawHistoryHeroActions(entries, currentEntry, actionButtonEdge)),
+                new EditorIconTextOptions
                 {
-                    ImGui.Spacing();
-                    DrawHistoryWarning(lastResult.Message);
-                }
-            });
+                    DrawAfterTitle = () => EditorBadgeRenderer.DrawInline(BuildHistoryBadges(entries, currentEntry, checkpointCount)),
+                });
+
+            if (!lastResult.IsSuccess && !string.IsNullOrWhiteSpace(lastResult.Message))
+            {
+                ImGui.Spacing();
+                DrawHistoryWarning(lastResult.Message);
+            }
+        });
     }
 
     private void DrawHistoryHeroActions(
@@ -381,48 +373,24 @@ internal sealed class HistoryWorkspace
 
     private void DrawHistoryTimelineCard(IReadOnlyList<SceneHistoryEntry> entries)
     {
-        var padding = new Vector2(10f * ImGuiHelpers.GlobalScale, 8f * ImGuiHelpers.GlobalScale);
-        var itemSpacingY = 2f * ImGuiHelpers.GlobalScale;
-        var availableHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y - ImGui.GetStyle().ItemSpacing.Y);
-        var innerHeight = MathF.Max(1f, availableHeight - (padding.Y * 2f) - (itemSpacingY * 2f));
-        var background = ThemeColors.ButtonDefault with { W = 0.24f };
-        var rounding = 8f * ImGuiHelpers.GlobalScale;
+        float itemSpacingY = EditorLayout.ResolveObjectListItemSpacingY();
+        EditorCard.DrawScrollCard("object-history-timeline-card", "##objectHistoryEntries", _editorOverlayLayer, innerHeight =>
+        {
+            ImGui.Dummy(new Vector2(0f, itemSpacingY));
+            float itemHeight = EditorLayout.ResolveObjectListEntryHeight();
 
-        EditorCard.DrawPanelCard(
-            "object-history-timeline-card",
-            background,
-            ThemeColors.AccentPrimary with { W = 0.18f },
-            rounding,
-            padding,
-            () =>
+            if (_focusCurrentHistoryEntry)
             {
-                using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
-                using var child = EditorScrollList.Begin(
-                    "##objectHistoryEntries",
-                    new Vector2(0f, innerHeight),
-                    _editorOverlayLayer.CreateScrollPanelOptions(background, rounding, ThemeColors.AccentPrimary));
-                if (!child)
-                {
-                    return;
-                }
+                float targetScroll = (_navigation.Current * (itemHeight + itemSpacingY)) - (innerHeight * 0.45f);
+                ImGui.SetScrollY(MathF.Max(0f, targetScroll));
+                _focusCurrentHistoryEntry = false;
+            }
 
-                var topInset = 2f * ImGuiHelpers.GlobalScale;
-                ImGui.Dummy(new Vector2(0f, topInset));
-
-                var itemHeight = MathF.Max(52f * ImGuiHelpers.GlobalScale, (ImGui.GetTextLineHeight() * 2f) + (20f * ImGuiHelpers.GlobalScale));
-                if (_focusCurrentHistoryEntry)
-                {
-                    var itemStep = itemHeight + itemSpacingY;
-                    var targetScroll = (_navigation.Current * itemStep) - (innerHeight * 0.45f);
-                    ImGui.SetScrollY(MathF.Max(0f, targetScroll));
-                    _focusCurrentHistoryEntry = false;
-                }
-
-                UiVirtualList.Draw(
-                    entries,
-                    UiVirtualListOptions.Rows(itemHeight, itemSpacingY),
-                    (entry, _) => DrawHistoryEntryCard(entries, entry, itemHeight));
-            });
+            UiVirtualList.Draw(
+                entries,
+                UiVirtualListOptions.Rows(itemHeight, itemSpacingY),
+                (entry, _) => DrawHistoryEntryCard(entries, entry, itemHeight));
+        }, contentSpacing: itemSpacingY * 2f);
     }
 
     private void DrawHistoryEntryCard(IReadOnlyList<SceneHistoryEntry> entries, SceneHistoryEntry entry, float height)
@@ -555,30 +523,16 @@ internal sealed class HistoryWorkspace
 
         string time = entry.RecordedAtUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
         float badgeTop = min.Y + (height - EditorBadgeRenderer.Height) * 0.5f;
-        float badgeLeft = EditorBadgeRenderer.DrawRightAligned(
-            drawList,
-            [EditorBadge.Label(time, FontAwesomeIcon.Clock, badgeAccent)],
-            EditorBadge.Label(badgeText, color: badgeAccent),
-            max.X - padX,
-            badgeTop,
-            isCurrent,
-            contentAlpha,
-            panelSurface: true,
-            borderColor: badgeAccent);
+        float badgeLeft = new EditorBadgeRenderer(
+            [EditorBadge.Label(time, FontAwesomeIcon.Clock, badgeAccent)], EditorBadge.Label(badgeText, color: badgeAccent))
+            .DrawRightAligned(drawList, new(max.X - padX, badgeTop), new(isCurrent, contentAlpha, PanelSurface: true, Border: badgeAccent));
         var textWidth = MathF.Max(EditorListCard.MinimumTextWidth, badgeLeft - min.X - (padX * 2f));
         drawList.AddText(new Vector2(min.X + padX, min.Y + padY), ImGui.GetColorU32(text), EditorTextUtility.ClipTextToWidth(entry.Title, textWidth));
 
         var metaY = min.Y + padY + ImGui.GetTextLineHeight() + (4f * ImGuiHelpers.GlobalScale);
-        EditorBadgeRenderer.DrawAt(
-            drawList,
-            BuildHistoryEntryBadges(entry, isFuture, isBlocked, accent),
-            min.X + padX,
-            metaY,
-            isCurrent,
-            contentAlpha,
-            badgeLeft - (6f * ImGuiHelpers.GlobalScale),
-            panelSurface: true,
-            borderColor: accent);
+        new EditorBadgeRenderer(BuildHistoryEntryBadges(entry, isFuture, isBlocked, accent))
+            .DrawAt(drawList, new(min.X + padX, metaY), badgeLeft - EditorLayout.Scaled(6f) - min.X - padX,
+                new(isCurrent, contentAlpha, PanelSurface: true, Border: accent));
     }
 
     private bool TryJumpToHistoryState(IReadOnlyList<SceneHistoryEntry> entries, int stateIndex)

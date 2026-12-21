@@ -157,7 +157,9 @@ internal static class EditorIconButton
             clicked = ImGui.Button($"##{id}", size);
         }
 
-        if (style != EditorAccentIconButtonStyle.Subtle || ImGui.IsItemHovered())
+        bool hovered = ImGui.IsItemHovered();
+
+        if (style != EditorAccentIconButtonStyle.Subtle || hovered)
         {
             float borderAlpha = style switch
             {
@@ -174,14 +176,9 @@ internal static class EditorIconButton
                 Scaled(1f));
         }
 
-        EditorIcon.DrawCentered(
-            ImGui.GetWindowDrawList(),
-            icon,
-            ImGui.GetItemRectMin(),
-            ImGui.GetItemRectMax(),
-            accent);
-
+        EditorIcon.DrawCentered(ImGui.GetWindowDrawList(), icon, ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), accent);
         DrawTooltip(icon, tooltip, accent, tooltipTitleColor, drawTooltip);
+
         return clicked;
     }
 

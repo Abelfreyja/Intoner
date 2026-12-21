@@ -90,9 +90,16 @@ internal static class IntonerTooltipContent
     }
 
     public static float MeasurePropertyWidth(string label, string value)
-        => ResolvePropertyLabelWidth(label)
-         + ImGui.CalcTextSize(value).X
-         + (PropertyCellPaddingX * 2f * ImGuiHelpers.GlobalScale);
+        => MeasurePropertiesWidth([(label, value)]);
+
+    public static float MeasurePropertiesWidth(ReadOnlySpan<(string Label, string Value)> rows)
+    {
+        float valueWidth = 0f;
+        foreach (var row in rows)
+            valueWidth = MathF.Max(valueWidth, ImGui.CalcTextSize(row.Value).X);
+
+        return MeasureLabelColumn(rows) + valueWidth + (PropertyCellPaddingX * 2f * ImGuiHelpers.GlobalScale);
+    }
 
     public static void Label(
         FontAwesomeIcon? icon,
@@ -157,13 +164,16 @@ internal static class IntonerTooltipContent
         ImGui.Dummy(new Vector2(0f, MathF.Max(0f, SectionSpacing * scale - style.ItemSpacing.Y)));
 
         if (!string.IsNullOrWhiteSpace(subtitle))
-        {
-            using var color = ImRaii.PushColor(ImGuiCol.Text, ThemeColors.TextDisabled);
-            using var wrap = ImRaii.TextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
-            ImGui.TextUnformatted(subtitle);
-        }
+            Description(subtitle);
 
         return clicked;
+    }
+
+    public static void Description(string text)
+    {
+        using var color = ImRaii.PushColor(ImGuiCol.Text, ThemeColors.TextDisabled);
+        using var wrap = ImRaii.TextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
+        ImGui.TextUnformatted(text);
     }
 
     private static void DrawHeaderFrame(float? separatorY = null)
@@ -210,27 +220,31 @@ internal static class IntonerTooltipContent
         => EditorIconText.Draw(icon, title, detail, accentOverride ?? ThemeColors.AccentPrimary, CreateTextBlockOptions(titleColorOverride));
 
     public static void Property(string label, string value)
+        => Properties([(label, value)]);
+
+    public static void Properties(ReadOnlySpan<(string Label, string Value)> rows)
     {
+        if (rows.IsEmpty)
+            return;
+
         using var cellPadding = ImRaii.PushStyle(
             ImGuiStyleVar.CellPadding,
             new Vector2(PropertyCellPaddingX, PropertyCellPaddingY) * ImGuiHelpers.GlobalScale);
-        using var table = ImRaii.Table(
-            $"##tooltipProperty:{label}",
-            2,
-            TableFlags);
+        using var table = ImRaii.Table($"##tooltipProperty:{rows[0].Label}", 2, TableFlags);
         if (!table)
-        {
             return;
-        }
 
-        ImGui.TableSetupColumn("Label", ImGuiTableColumnFlags.WidthFixed, ResolvePropertyLabelWidth(label));
+        ImGui.TableSetupColumn("Label", ImGuiTableColumnFlags.WidthFixed, MeasureLabelColumn(rows));
         ImGui.TableSetupColumn("Value", ImGuiTableColumnFlags.WidthStretch);
-        ImGui.TableNextRow();
-        ImGui.TableNextColumn();
-        ImGui.TextDisabled(label);
-        ImGui.TableNextColumn();
-        using var wrap = ImRaii.TextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
-        ImGui.TextUnformatted(value);
+        foreach (var (label, value) in rows)
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextDisabled(label);
+            ImGui.TableNextColumn();
+            using var wrap = ImRaii.TextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
+            ImGui.TextUnformatted(value);
+        }
     }
 
     public static void Notice(
@@ -384,8 +398,12 @@ internal static class IntonerTooltipContent
             SubtitleColor = ThemeColors.TextDisabled,
         };
 
-    private static float ResolvePropertyLabelWidth(string label)
-        => MathF.Max(
-            PropertyLabelMinWidth * ImGuiHelpers.GlobalScale,
-            ImGui.CalcTextSize(label).X + (PropertyCellPaddingX * 2f * ImGuiHelpers.GlobalScale));
+    private static float MeasureLabelColumn(ReadOnlySpan<(string Label, string Value)> rows)
+    {
+        float width = 0f;
+        foreach (var row in rows)
+            width = MathF.Max(width, ImGui.CalcTextSize(row.Label).X);
+
+        return MathF.Max(PropertyLabelMinWidth * ImGuiHelpers.GlobalScale, width + PropertyCellPaddingX * 2f * ImGuiHelpers.GlobalScale);
+    }
 }

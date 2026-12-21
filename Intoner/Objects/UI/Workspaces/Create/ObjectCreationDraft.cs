@@ -146,7 +146,9 @@ internal sealed class ObjectCreationDraft
 
     internal void SelectLibraryEntry(ObjectLibrarySnapshot library, ObjectLibraryEntry entry)
     {
-        ApplyLibraryPreset(entry.Preset);
+        if (entry.Preset is { } preset)
+            ApplyLibraryPreset(preset);
+
         _browserSelection.Library.Reveal(library, entry);
         _browserSelection.Source = CreateBrowserSelection.CreateBrowserSource.Library;
     }

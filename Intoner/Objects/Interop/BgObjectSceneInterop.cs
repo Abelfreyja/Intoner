@@ -1,16 +1,19 @@
+using FFXIVClientStructs.STD;
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
 using DrawObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.DrawObject;
+using ObjectType = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.ObjectType;
 using SceneBgObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.BgObject;
 
 namespace Intoner.Objects.Interop;
 
 /// <summary> raw scene bgobject helpers for placed runtime objects </summary>
-internal static unsafe class BgObjectSceneInterop
+internal sealed unsafe partial class BgObjectSceneInterop(nint boundsManagerAddress)
 {
     private const byte DestroyFlagsFree = 1;
     private const byte ModelResourceLoadedState = 7;
@@ -31,16 +34,75 @@ internal static unsafe class BgObjectSceneInterop
         }
     }
 
-    public static void Destroy(SceneBgObject* bgObject)
+    public void Destroy(SceneBgObject* bgObject)
     {
         if (bgObject == null)
         {
             return;
         }
 
+        CancelPendingBounds(bgObject);
         bgObject->CleanupRender();
         bgObject->Dtor(DestroyFlagsFree);
     }
+
+    internal void CancelPendingBounds(SceneBgObject* bgObject)
+    {
+        if (bgObject == null || boundsManagerAddress == 0)
+        {
+            return;
+        }
+
+        BoundsManager* manager = *(BoundsManager**)boundsManagerAddress;
+        if (manager == null)
+        {
+            return;
+        }
+
+        EnterCriticalSection(manager->Lock);
+        try
+        {
+            ref StdVector<BoundsEntry> pending = ref manager->Pending;
+            if (pending.First == null || pending.First >= pending.Last || pending.Last > pending.End
+                || (nuint)pending.First % (nuint)sizeof(nint) != 0
+                || ((byte*)pending.Last - (byte*)pending.First) % sizeof(BoundsEntry) != 0
+                || ((byte*)pending.End - (byte*)pending.First) % sizeof(BoundsEntry) != 0)
+            {
+                return;
+            }
+
+            for (long i = pending.LongCount - 1; i >= 0; --i)
+            {
+                if (pending[i].Object == bgObject)
+                {
+                    pending.RemoveAt(i);
+                }
+            }
+        }
+        finally
+        {
+            LeaveCriticalSection(manager->Lock);
+        }
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct BoundsManager
+    {
+        [FieldOffset(0x08)] public StdVector<BoundsEntry> Pending;
+        [FieldOffset(0x98)] public fixed byte Lock[40];
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 0x30)]
+    private struct BoundsEntry
+    {
+        [FieldOffset(0)] public SceneBgObject* Object;
+    }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial void EnterCriticalSection(void* criticalSection);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial void LeaveCriticalSection(void* criticalSection);
 
     public static void ApplyRuntimeState(SceneBgObject* bgObject, ObjectSnapshot snapshot)
     {
@@ -72,7 +134,8 @@ internal static unsafe class BgObjectSceneInterop
 
         var drawObject = (DrawObject*)bgObject;
         drawObject->IsCoveredFromRain = model.IsCoveredFromRain;
-        if (!ObjectSceneInterop.TryApplyTransparency(drawObject, model.Transparency))
+
+        if (!ObjectSceneInterop.TryApplyTransparency(drawObject, ObjectType.BgObject, model.Transparency))
         {
             return false;
         }
@@ -87,10 +150,13 @@ internal static unsafe class BgObjectSceneInterop
             && bgObject->ModelResourceHandle->ReadState == 2
             && bgObject->ModelResourceHandle->LoadState == ModelResourceLoadedState;
 
+    public static AxisAlignedBounds* GetModelBounds(SceneBgObject* graphics)
+        => IsModelLoaded(graphics) ? graphics->ModelResourceHandle->AxisAlignedBounds : null;
+
     public static ModelLoadState GetModelLoadState(SceneBgObject* bgObject)
     {
         var handle = bgObject->ModelResourceHandle;
-        
+
         return new ModelLoadState((nint)handle, bgObject->LoadState,
             handle != null ? handle->ReadState : byte.MaxValue,
             handle != null ? handle->LoadState : byte.MaxValue,
@@ -116,5 +182,3 @@ internal static unsafe class BgObjectSceneInterop
         bgObject->TrySetStainColor(ColorUtility.ToByteColor(srgbColor));
     }
 }
-
-

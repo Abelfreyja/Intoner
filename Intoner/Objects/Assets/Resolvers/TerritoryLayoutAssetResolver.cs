@@ -112,17 +112,21 @@ internal sealed class TerritoryLayoutAssetResolver
 
         private void CollectSections(string sourcePath, ReadOnlySpan<byte> fileData, uint sectionMagic)
         {
-            LayoutFileReader file = new(fileData, sourcePath);
-            bool found = file.VisitSections((reader, magic) =>
+            LayoutFileReader.SectionReader sections = new(new(fileData, sourcePath), _cancellationToken);
+            bool found = false;
+            while (sections.TryRead(sectionMagic, out LayoutFileReader reader))
             {
-                if (magic == LayoutFileReader.SceneSection)
+                found = true;
+
+                if (sectionMagic == LayoutFileReader.SceneSection)
                 {
                     FileSceneHeader sceneHeader = reader.Read<FileSceneHeader>(0);
                     reader.VisitSceneInstances(CollectInstance, _cancellationToken);
                     CollectReferencedLayerGroups(reader, sceneHeader);
+
                     if (resolver._mode == LayoutDiscoveryMode.ModelsOnly)
                     {
-                        return;
+                        continue;
                     }
 
                     try
@@ -147,9 +151,9 @@ internal sealed class TerritoryLayoutAssetResolver
                 }
                 else
                 {
-                    reader.VisitLayerGroup(0, CollectInstance, _cancellationToken);
+                    reader.VisitLayerGroup(CollectInstance, _cancellationToken);
                 }
-            }, _cancellationToken, sectionMagic);
+            }
 
             _bgObjectsComplete &= found;
             _vfxComplete &= found;
@@ -157,19 +161,11 @@ internal sealed class TerritoryLayoutAssetResolver
 
         private void CollectEnvironments(LayoutFileReader reader, in FileSceneHeader scene)
         {
-            if (scene.OffsetGeneral == 0)
-            {
-                return;
-            }
-
-            int generalOffset = reader.RelativeOffset(0, scene.OffsetGeneral, Unsafe.SizeOf<FileSceneGeneral>());
-            FileSceneGeneral general = reader.Read<FileSceneGeneral>(generalOffset);
-            int entries = reader.ArrayOffset<FileSceneEnvSpace>(generalOffset, general.OffsetEnvSpaces, general.NumEnvSpaces);
-            for (int index = 0; index < general.NumEnvSpaces; ++index)
+            var spaces = reader.ReadEnvironmentSpaces(scene, out int entries);
+            for (int index = 0; index < spaces.Length; ++index)
             {
                 _cancellationToken.ThrowIfCancellationRequested();
-                int offset = entries + index * Unsafe.SizeOf<FileSceneEnvSpace>();
-                FileSceneEnvSpace environment = reader.Read<FileSceneEnvSpace>(offset);
+                var environment = spaces[index];
 
                 if (environment.Slot >= 8)
                 {
@@ -178,7 +174,7 @@ internal sealed class TerritoryLayoutAssetResolver
 
                 try
                 {
-                    CollectEnvironment(reader, offset, environment.OffsetPathEnvb);
+                    CollectEnvironment(reader.ReadEnvironmentPath(entries, index, environment));
                 }
                 catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
                 {
@@ -188,18 +184,11 @@ internal sealed class TerritoryLayoutAssetResolver
             }
         }
 
-        private void CollectEnvironment(LayoutFileReader reader, int origin, int pathOffset)
+        private void CollectEnvironment(string path)
         {
-            string path = reader.ReadGamePath(origin, pathOffset);
-
             if (path.Length == 0 || _seenEnvironments.Contains(path))
             {
                 return;
-            }
-
-            if (!path.EndsWith(".envb", StringComparison.OrdinalIgnoreCase))
-            {
-                throw reader.Invalid("invalid environment path");
             }
 
             if (!resolver._environments.TryGetValue(path, out AssetDependencyPaths references))
@@ -288,7 +277,7 @@ internal sealed class TerritoryLayoutAssetResolver
                         break;
                     case InstanceType.EnvSpace when resolver._mode != LayoutDiscoveryMode.ModelsOnly:
                         var environment = reader.Read<FileLayerGroupInstanceEnvSpace>(instanceOffset);
-                        CollectEnvironment(reader, instanceOffset, environment.OffsetPathEnvb);
+                        CollectEnvironment(reader.ReadEnvironmentPath(instanceOffset, environment.OffsetPathEnvb));
                         break;
                     case InstanceType.Vfx when resolver._mode != LayoutDiscoveryMode.ModelsOnly:
                         CollectVfx(reader, instanceOffset);

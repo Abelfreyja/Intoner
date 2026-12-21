@@ -11,7 +11,7 @@ internal interface IObjectIdentityService
     long Revision { get; }
 
     /// <summary> validates the complete staged persistent identity set against all scene domains </summary>
-    bool TryValidatePersistentState(out Guid conflictingId);
+    bool TryValidatePersistentState(IObjectPersistenceBatch batch);
 
     /// <summary> validates identities before adding one saved layout </summary>
     bool TryValidateSavedLayoutAddition(
@@ -59,10 +59,10 @@ internal sealed class ObjectIdentityService : IObjectIdentityService
 
     public long Revision => _registry.Revision;
 
-    public bool TryValidatePersistentState(out Guid conflictingId)
+    public bool TryValidatePersistentState(IObjectPersistenceBatch batch)
     {
         lock (_stateLock)
-            return _registry.TryValidateReplacement(_source, _source.GetOwnedItemIds(), out conflictingId);
+            return _registry.TryValidateReplacement(_source, _source.GetTemporaryItemIds().Prepend(batch.ItemIds), out _);
     }
 
     public bool TryValidateSavedLayoutAddition(
@@ -226,6 +226,12 @@ internal sealed class ObjectIdentitySource : ISceneIdentitySource
             yield return layout.Objects.Select(static snapshot => snapshot.Id).Concat(layout.Groups.Select(static group => group.Id));
         }
 
+        foreach (var ids in GetTemporaryItemIds())
+            yield return ids;
+    }
+
+    public IEnumerable<IEnumerable<Guid>> GetTemporaryItemIds()
+    {
         foreach (ObjectTemporarySourceSnapshot source in GetTemporarySources())
         {
             yield return source.RuntimeObjects.Select(static snapshot => snapshot.Id);

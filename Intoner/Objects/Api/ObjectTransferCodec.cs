@@ -1,3 +1,5 @@
+using Intoner.Objects.Library;
+using Intoner.Objects.Utils;
 using MessagePack;
 using System.Buffers;
 using System.Buffers.Binary;
@@ -98,7 +100,9 @@ internal static class ObjectTransferCodec
                 messagePack,
                 legacy ? WorldObjectSerializer.LegacyOptions : WorldObjectSerializer.CurrentOptions,
                 out int bytesRead);
-            return bytesRead == messagePack.Length && document is not null && IsValid(document)
+            return bytesRead == messagePack.Length && document is not null
+                && (!legacy || document.Kind is not (ObjectTransferKind.SceneWithEnvironments or ObjectTransferKind.ObjectLibraryWithEnvironments))
+                && IsValid(document)
                 ? new ObjectTransferDecodeResult(ObjectTransferDecodeStatus.Success, document)
                 : new ObjectTransferDecodeResult(ObjectTransferDecodeStatus.Invalid, null);
         }
@@ -114,13 +118,10 @@ internal static class ObjectTransferCodec
     private static bool IsValid(ObjectTransferDocument document)
         => document.Kind switch
         {
-            ObjectTransferKind.SceneObjects => document is
-            {
-                SceneObjects: { } transfer,
-                ObjectLibrary: null,
-                Transform: null,
-            }
-                && IsValid(transfer),
+            ObjectTransferKind.SceneObjects or ObjectTransferKind.SceneWithEnvironments
+                => ObjectTransferMapper.TryReadScene(document, null, out _),
+            ObjectTransferKind.ObjectLibrary or ObjectTransferKind.ObjectLibraryWithEnvironments
+                => ObjectLibraryTransferMapper.TryReadLibrary(document, out _, out _),
             ObjectTransferKind.Transform => document is
             {
                 SceneObjects: null,
@@ -128,90 +129,9 @@ internal static class ObjectTransferCodec
                 Transform: { } transform,
             }
                 && Enum.IsDefined(transform.Part)
-                && IsFinite(transform.Value),
-            ObjectTransferKind.ObjectLibrary => document is
-            {
-                SceneObjects: null,
-                ObjectLibrary: { } transfer,
-                Transform: null,
-            }
-                && IsValid(transfer),
+                && NumericsUtility.IsFinite(ObjectApiMapper.ToVector3(transform.Value)),
             _ => false,
         };
-
-    private static bool IsValid(SceneObjectTransfer transfer)
-    {
-        bool isFolder = transfer.FolderName is not null;
-        return transfer.Content is not null
-            && IsValid(transfer.Content, allowEmpty: isFolder);
-    }
-
-    private static bool IsValid(PersistentObjectSet content, bool allowEmpty)
-    {
-        if (content.Objects is null
-            || content.Folders is null
-            || content.FolderColors is null
-            || content.Groups is null
-            || content.Objects.Count + content.Groups.Count > MaximumObjectCount
-            || (!allowEmpty && content.Objects.Count == 0 && content.Groups.Count == 0)
-            || content.Folders.Count > MaximumObjectCount
-            || content.FolderColors.Count > MaximumObjectCount)
-        {
-            return false;
-        }
-
-        return ObjectApiMapper.TryToPersistentSet(content, null, out _, out _, out _);
-    }
-
-    private static bool IsValid(ObjectLibraryTransfer transfer)
-    {
-        if (transfer.RootGroupId == Guid.Empty
-            || transfer.Groups is null
-            || transfer.Entries is null
-            || transfer.Groups.Count == 0
-            || transfer.Groups.Count > MaximumObjectCount
-            || transfer.Entries.Count > MaximumObjectCount
-            || !transfer.Groups.Any(group => group?.Id == transfer.RootGroupId))
-        {
-            return false;
-        }
-
-        HashSet<Guid> groupIds = [];
-        foreach (ObjectLibraryTransferGroup? group in transfer.Groups)
-        {
-            if (group is null
-                || group.Id == Guid.Empty
-                || group.Name is null
-                || group.Color is null
-                || group.EntryIds is null
-                || !Enum.IsDefined(group.Kind)
-                || !groupIds.Add(group.Id))
-            {
-                return false;
-            }
-        }
-
-        HashSet<Guid> entryIds = [];
-        foreach (ObjectLibraryTransferEntry? entry in transfer.Entries)
-        {
-            if (entry is null
-                || entry.Id == Guid.Empty
-                || entry.Name is null
-                || entry.Model is null
-                || !entryIds.Add(entry.Id)
-                || !IsFinite(entry.Scale))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static bool IsFinite(ObjectVector3 value)
-        => float.IsFinite(value.X)
-        && float.IsFinite(value.Y)
-        && float.IsFinite(value.Z);
 
     private static string EncodeBase64Url(ReadOnlySpan<byte> bytes)
         => Convert.ToBase64String(bytes)

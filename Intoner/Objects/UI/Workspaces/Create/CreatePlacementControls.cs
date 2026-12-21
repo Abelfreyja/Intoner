@@ -2,15 +2,13 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using Intoner.Objects.Models;
-using Intoner.Objects.Runtime;
 using Intoner.Objects.UI.Components;
 using System.Numerics;
 
 namespace Intoner.Objects.UI
 {
     internal sealed class CreatePlacementControls(
-        IObjectSceneView sceneView,
-        IObjectLayoutManager layoutManager,
+        ObjectDestinationMenu destinations,
         LayoutActions layoutActions,
         EditorOverlayLayer overlay,
         ObjectCreationDraft draft,
@@ -39,13 +37,8 @@ namespace Intoner.Objects.UI
                 return;
             }
 
-            EditorCard.DrawPanelCard(
-                $"create-action-{id}",
-                ThemeColors.AccentPrimary with { W = 0.14f },
-                ThemeColors.AccentPrimary with { W = 0.32f },
-                EditorLayout.Scaled(8f),
-                EditorLayout.ResolveObjectListCardPadding(),
-                () => DrawButtons(id, kindInfo));
+            var card = new EditorCard(ThemeColors.AccentPrimary with { W = 0.14f }, ThemeColors.AccentPrimary with { W = 0.32f });
+            card.Draw($"create-action-{id}", () => DrawButtons(id, kindInfo));
 
             float bottomInset = ImGui.GetStyle().ItemSpacing.Y;
 
@@ -60,8 +53,7 @@ namespace Intoner.Objects.UI
         private void DrawButtons(string id, ObjectKindInfo kindInfo)
         {
             (Guid? layoutId, string folderPath) = createActions.ResolvePlacementDestination();
-            string layoutName = layoutId.HasValue && layoutManager.TryGetLayout(layoutId.Value, out ObjectLayoutSnapshot layout)
-                ? layout.Name : ObjectDestinationMenu.UnassignedLabel;
+            string layoutName = destinations.GetLayoutName(layoutId) ?? ObjectDestinationMenu.UnassignedLabel;
             bool hasFolder = folderPath.Length > 0;
             string destination = hasFolder ? $"{layoutName} / {folderPath}" : layoutName;
             string placementLabel = $"{ObjectEditorCatalog.ResolvePlacementActionLabel(kindInfo.Kind)} ({destination})";
@@ -71,13 +63,9 @@ namespace Intoner.Objects.UI
             float buttonHeight = EditorButton.PrimaryHeight;
             float buttonWidth = EditorLayout.Positive(availableWidth - buttonHeight - buttonGap);
 
-            if (EditorButton.DrawPrimary(
-                    $"createAction:{id}:place",
-                    FontAwesomeIcon.Play,
-                    placementLabel,
-                    ThemeColors.AccentOrange,
-                    new Vector2(buttonWidth, buttonHeight),
-                    createActions.CanPlaceDraft(kindInfo)))
+            var place = new EditorButton($"createAction:{id}:place", FontAwesomeIcon.Play, placementLabel, ThemeColors.AccentOrange, EditorButton.Style.Primary);
+
+            if (place.Draw(new(buttonWidth, buttonHeight), createActions.CanPlaceDraft(kindInfo)))
             {
                 _ = createActions.TryPlaceDraft();
             }
@@ -115,8 +103,7 @@ namespace Intoner.Objects.UI
             {
                 if (popup)
                 {
-                    ObjectDestinationMenu.Draw(layoutManager.GetEnabledLayouts(), sceneView.GetPlacedFolders,
-                        layoutId, folderPath, SelectDestination);
+                    destinations.Draw(layoutId, folderPath, SelectDestination);
                 }
             }
 

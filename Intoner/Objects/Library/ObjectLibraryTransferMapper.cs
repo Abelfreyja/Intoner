@@ -16,61 +16,125 @@ internal static class ObjectLibraryTransferMapper
         document = null!;
         ObjectLibraryHierarchy hierarchy = ObjectLibraryHierarchy.Create(library);
         IReadOnlyList<ObjectLibraryGroup> groups = hierarchy.GetSubtree(group.Id);
-        if (groups.Count == 0)
+        if (groups.Count is 0 or > ObjectTransferCodec.MaximumObjectCount)
         {
             return false;
         }
 
-        IReadOnlyList<ObjectLibraryEntry> entries = ObjectLibraryQuery.GetGroupEntries(
-            library,
-            group,
-            includeDescendants: true);
-        if (groups.Count > ObjectTransferCodec.MaximumObjectCount
-         || entries.Count > ObjectTransferCodec.MaximumObjectCount
-         || group is ObjectLibraryPrefab && entries.Count == 0)
+        List<ObjectLibraryTransferGroup> transfers = new(groups.Count);
+        HashSet<Guid> entryIds = [];
+        foreach (ObjectLibraryGroup child in groups)
         {
-            return false;
+            foreach (var member in ObjectLibraryQuery.GetDirectEntries(library, child))
+            {
+                if (!entryIds.Add(member.Id) || entryIds.Count > ObjectTransferCodec.MaximumObjectCount)
+                    return false;
+            }
+
+            Guid? parent = child.Id == group.Id ? null : child.ParentFolderId;
+            ObjectLibraryPrefab? prefab = child as ObjectLibraryPrefab;
+            transfers.Add(new(child.Id, prefab is null ? ObjectLibraryTransferKind.Folder : ObjectLibraryTransferKind.Prefab,
+                child.Name, parent, child.Color, prefab is null ? null : ObjectApiMapper.ToLocation(prefab.CapturedIn),
+                prefab?.EntryIds ?? []));
         }
 
+        var entries = library.Entries.Where(entry => entryIds.Contains(entry.Id)).Select(ToTransferEntry).ToArray();
         document = new ObjectTransferDocument(
-            ObjectTransferKind.ObjectLibrary,
-            ObjectLibrary: new ObjectLibraryTransfer(
-                group.Id,
-                groups.Select(candidate => ToTransferGroup(candidate, candidate.Id == group.Id)).ToArray(),
-                entries.Select(ToTransferEntry).ToArray()));
+            entries.Any(static entry => entry.Environment is not null)
+                ? ObjectTransferKind.ObjectLibraryWithEnvironments
+                : ObjectTransferKind.ObjectLibrary,
+            ObjectLibrary: new ObjectLibraryTransfer(group.Id, transfers, entries));
+        return true;
+    }
+
+    internal static bool TryReadLibrary(
+        ObjectTransferDocument document,
+        out ObjectLibraryTransfer transfer,
+        out ObjectLibraryEntry[] members)
+    {
+        transfer = null!;
+        members = [];
+
+        if (document is not
+            {
+                Kind: ObjectTransferKind.ObjectLibrary or ObjectTransferKind.ObjectLibraryWithEnvironments,
+                SceneObjects: null,
+                ObjectLibrary: { Groups: { } groups, Entries: { } entries } candidate,
+                Transform: null,
+            }
+            || groups.Count is 0 or > ObjectTransferCodec.MaximumObjectCount
+            || entries.Count > ObjectTransferCodec.MaximumObjectCount)
+        {
+            return false;
+        }
+
+        HashSet<Guid> groupIds = new(groups.Count);
+        HashSet<Guid> prefabMembers = new(entries.Count);
+        foreach (ObjectLibraryTransferGroup? group in groups)
+        {
+            if (group is null
+                || group.Id == Guid.Empty
+                || group.Name is null
+                || group.Color is null
+                || group.EntryIds is null
+                || !Enum.IsDefined(group.Kind)
+                || !groupIds.Add(group.Id))
+            {
+                return false;
+            }
+
+            if (group.Kind == ObjectLibraryTransferKind.Folder)
+            {
+                if (group.CapturedIn is not null || group.EntryIds.Count != 0)
+                    return false;
+            }
+            else if (group.CapturedIn is null || group.EntryIds.Count == 0 || group.EntryIds.Count > entries.Count)
+                return false;
+
+            foreach (Guid id in group.EntryIds)
+                if (!prefabMembers.Add(id) || prefabMembers.Count > entries.Count)
+                    return false;
+        }
+
+        if (!groupIds.Contains(candidate.RootGroupId))
+            return false;
+
+        bool hasEnvironments = false;
+        DateTimeOffset createdAt = DateTimeOffset.UtcNow;
+        HashSet<Guid> entryIds = new(entries.Count);
+        members = new ObjectLibraryEntry[entries.Count];
+        for (int i = 0; i < entries.Count; ++i)
+        {
+            ObjectLibraryTransferEntry? entry = entries[i];
+
+            if (entry is null || entry.Name is null || !entryIds.Add(entry.Id))
+                return false;
+
+            bool inPrefab = prefabMembers.Remove(entry.Id);
+
+            if (entry.FolderId.HasValue == inPrefab || entry.FolderId is Guid folder && !groupIds.Contains(folder)
+                || !TryReadEntry(entry, createdAt, out members[i]))
+                return false;
+
+            hasEnvironments |= entry.Environment is not null;
+        }
+
+        if (prefabMembers.Count != 0 || hasEnvironments != (document.Kind == ObjectTransferKind.ObjectLibraryWithEnvironments))
+            return false;
+
+        transfer = candidate;
         return true;
     }
 
     public static bool TryPrepareImport(ObjectTransferDocument document, out ObjectLibraryImport import)
     {
         import = null!;
-        if (document is not
-            {
-                Kind: ObjectTransferKind.ObjectLibrary,
-                SceneObjects: null,
-                ObjectLibrary: { } source,
-                Transform: null,
-            }
-         || source.Groups is null
-         || source.Entries is null
-         || source.Groups.Count == 0
-         || source.Groups.Count > ObjectTransferCodec.MaximumObjectCount
-         || source.Entries.Count > ObjectTransferCodec.MaximumObjectCount)
+
+        if (!TryReadLibrary(document, out ObjectLibraryTransfer source, out ObjectLibraryEntry[] entries))
         {
             return false;
         }
 
-        Dictionary<Guid, Guid> groupIds = CreateIdMap(source.Groups.Select(static group => group?.Id ?? Guid.Empty));
-        Dictionary<Guid, Guid> entryIds = CreateIdMap(source.Entries.Select(static entry => entry?.Id ?? Guid.Empty));
-        if (groupIds.Count != source.Groups.Count
-         || entryIds.Count != source.Entries.Count
-         || !groupIds.TryGetValue(source.RootGroupId, out Guid rootGroupId))
-        {
-            return false;
-        }
-
-        Dictionary<Guid, ObjectLibraryTransferGroup> sourceGroups = source.Groups.ToDictionary(static group => group.Id);
-        ObjectLibraryTransferGroup root = sourceGroups[source.RootGroupId];
         if (!HierarchyIndex<Guid, ObjectLibraryTransferGroup>.TryCreate(
                 source.Groups,
                 static group => group.Id,
@@ -81,254 +145,164 @@ internal static class ObjectLibraryTransferMapper
                 out _)
          || hierarchy.Roots.Count != 1
          || hierarchy.Roots[0].Id != source.RootGroupId
-         || root.ParentFolderId.HasValue)
+         || hierarchy.Roots[0].ParentFolderId.HasValue)
         {
             return false;
         }
 
-        Dictionary<Guid, Guid> prefabMembership = [];
-        if (source.Groups.Any(group => !TryValidateGroup(
-                group,
-                sourceGroups,
-                entryIds,
-                prefabMembership)))
-        {
-            return false;
-        }
-
+        Dictionary<Guid, Guid> groupIds = source.Groups.ToDictionary(static group => group.Id, static _ => Guid.NewGuid());
+        Dictionary<Guid, Guid> entryIds = source.Entries.ToDictionary(static entry => entry.Id, static _ => Guid.NewGuid());
         DateTimeOffset createdAt = DateTimeOffset.UtcNow;
-        ObjectLibraryEntry[] entries = new ObjectLibraryEntry[source.Entries.Count];
-        for (int index = 0; index < source.Entries.Count; ++index)
-        {
-            if (!TryCreateEntry(
-                    source.Entries[index],
-                    createdAt,
-                    groupIds,
-                    entryIds,
-                    sourceGroups,
-                    prefabMembership,
-                    out entries[index]))
-            {
-                return false;
-            }
-        }
-
         List<ObjectLibraryFolder> folders = [];
         List<ObjectLibraryPrefab> prefabs = [];
         foreach (ObjectLibraryTransferGroup group in source.Groups)
         {
-            Guid? parentFolderId = group.ParentFolderId is { } parentId ? groupIds[parentId] : null;
+            string name = ObjectLibraryRules.NormalizeName(group.Name);
+            Guid? parentFolderId = null;
+
+            if (group.ParentFolderId is { } parentId)
+            {
+                if (!hierarchy.TryGetNode(parentId, out ObjectLibraryTransferGroup parent)
+                    || parent.Kind != ObjectLibraryTransferKind.Folder)
+                {
+                    return false;
+                }
+
+                parentFolderId = groupIds[parentId];
+            }
+
+            if (name.Length == 0)
+                return false;
+
+            string color = ObjectFolderUtility.SanitizeFolderColorValue(group.Color);
+
             if (group.Kind == ObjectLibraryTransferKind.Folder)
             {
                 folders.Add(new ObjectLibraryFolder
                 {
                     Id = groupIds[group.Id],
-                    Name = ObjectLibraryRules.NormalizeName(group.Name),
+                    Name = name,
                     ParentFolderId = parentFolderId,
-                    Color = ObjectFolderUtility.SanitizeFolderColorValue(group.Color),
+                    Color = color,
                     CreatedAtUtc = createdAt,
                 });
                 continue;
             }
 
             SceneCreationContext capturedIn = ObjectApiMapper.ToCreationContext(group.CapturedIn!);
+
+            if (!capturedIn.IsAssigned)
+                return false;
+
             prefabs.Add(new ObjectLibraryPrefab
             {
                 Id = groupIds[group.Id],
-                Name = ObjectLibraryRules.NormalizeName(group.Name),
+                Name = name,
                 ParentFolderId = parentFolderId,
-                Color = ObjectFolderUtility.SanitizeFolderColorValue(group.Color),
+                Color = color,
                 CreatedAtUtc = createdAt,
                 CapturedIn = capturedIn,
                 EntryIds = group.EntryIds.Select(id => entryIds[id]).ToArray(),
             });
         }
 
+        for (int i = 0; i < entries.Length; ++i)
+        {
+            ObjectLibraryEntry entry = entries[i];
+
+            if (!TryMapReference(entry.FolderId, groupIds, out Guid? folderId)
+                || !TryMapReference(entry.AttachmentParentEntryId, entryIds, out Guid? parentId))
+                return false;
+
+            Guid id = entryIds[entry.Id];
+            entries[i] = entry with
+            {
+                Id = id,
+                CreatedAtUtc = createdAt,
+                FolderId = folderId,
+                AttachmentParentEntryId = parentId,
+                Environment = entry.Environment is { } environment ? environment with { Id = id } : null,
+            };
+        }
+
         ObjectLibraryContent content = ObjectLibraryRules.Normalize(entries, folders, prefabs);
-        if (!MatchesNormalizedContent(content, entries, folders, prefabs))
+
+        if (!ObjectLibraryRules.ContentEquals(content, entries, folders, prefabs))
         {
             return false;
         }
 
-        import = new ObjectLibraryImport(content, rootGroupId);
+        import = new ObjectLibraryImport(content, groupIds[source.RootGroupId]);
         return true;
     }
 
-    private static ObjectLibraryTransferGroup ToTransferGroup(ObjectLibraryGroup group, bool isRoot)
-        => group switch
+    private static bool TryReadEntry(ObjectLibraryTransferEntry source, DateTimeOffset createdAt, out ObjectLibraryEntry entry)
+    {
+        entry = null!;
+        ObjectLibraryPreset? preset = null;
+        SceneEnvironment? environment = null;
+
+        if (source.Environment is { } transfer)
         {
-            ObjectLibraryFolder folder => new ObjectLibraryTransferGroup(
-                folder.Id,
-                ObjectLibraryTransferKind.Folder,
-                folder.Name,
-                isRoot ? null : folder.ParentFolderId,
-                folder.Color,
-                CapturedIn: null,
-                EntryIds: []),
-            ObjectLibraryPrefab prefab => new ObjectLibraryTransferGroup(
-                prefab.Id,
-                ObjectLibraryTransferKind.Prefab,
-                prefab.Name,
-                isRoot ? null : prefab.ParentFolderId,
-                prefab.Color,
-                ObjectApiMapper.ToLocation(prefab.CapturedIn),
-                prefab.EntryIds),
-            _ => throw new ArgumentOutOfRangeException(nameof(group), group, null),
-        };
+            if (source.Kind.HasValue || source.Visible.HasValue || source.Scale.HasValue || source.Model is not null
+                || ObjectTransferMapper.ToSceneEnvironment(transfer) is not { } decoded)
+                return false;
+
+            environment = decoded;
+        }
+        else
+        {
+            if (source.FolderId.HasValue == (source.WorldTransform is not null)
+                || source.Kind is not { } type || source.Visible is not { } visible
+                || source.Scale is not { } scale || source.Model is null
+                || !ObjectApiMapper.TryToObjectKind(type, out ObjectKind kind)
+                || !ObjectApiMapper.TryToObjectData(kind, source.Model, out ObjectData model))
+                return false;
+
+            preset = new() { Kind = kind, Visible = visible, Scale = ObjectApiMapper.ToVector3(scale), Model = model };
+        }
+
+        return ObjectLibraryRules.TryNormalizeEntry(new()
+        {
+            Id = source.Id,
+            Name = source.Name,
+            FolderId = source.FolderId,
+            AttachmentParentEntryId = source.AttachmentParentEntryId,
+            CreatedAtUtc = createdAt,
+            Preset = preset,
+            Environment = environment,
+            WorldTransform = source.WorldTransform is { } transform ? ObjectApiMapper.ToTransform(transform) : null,
+        }, out entry);
+    }
+
+    private static bool TryMapReference(Guid? source, Dictionary<Guid, Guid> ids, out Guid? target)
+    {
+        target = null;
+        if (source is null)
+            return true;
+
+        if (!ids.TryGetValue(source.Value, out Guid id))
+            return false;
+
+        target = id;
+        return true;
+    }
 
     private static ObjectLibraryTransferEntry ToTransferEntry(ObjectLibraryEntry entry)
-        => new(
+    {
+        if (entry.Environment is { } environment)
+            return new(entry.Id, entry.Name, FolderId: entry.FolderId, Environment: ObjectTransferMapper.ToEnvironmentTransfer(environment));
+
+        ObjectLibraryPreset preset = entry.Preset!;
+        return new(
             entry.Id,
             entry.Name,
-            ObjectApiMapper.ToWorldObjectKind(entry.Preset.Kind),
-            entry.Preset.Visible,
-            ObjectApiMapper.ToObjectVector3(entry.Preset.Scale),
-            ObjectApiMapper.ToWorldModel(entry.Preset.Kind, entry.Preset.Model),
+            ObjectApiMapper.ToWorldObjectKind(preset.Kind),
+            preset.Visible,
+            ObjectApiMapper.ToObjectVector3(preset.Scale),
+            ObjectApiMapper.ToWorldModel(preset.Kind, preset.Model),
             entry.WorldTransform is { } transform ? ObjectApiMapper.ToWorldTransform(transform) : null,
             entry.AttachmentParentEntryId,
             entry.FolderId);
-
-    private static bool TryValidateGroup(
-        ObjectLibraryTransferGroup group,
-        IReadOnlyDictionary<Guid, ObjectLibraryTransferGroup> groups,
-        IReadOnlyDictionary<Guid, Guid> entryIds,
-        IDictionary<Guid, Guid> prefabMembership)
-    {
-        if (group is null
-         || !Enum.IsDefined(group.Kind)
-         || ObjectLibraryRules.NormalizeName(group.Name).Length == 0
-         || group.EntryIds is null
-         || group.ParentFolderId is { } parentId
-            && (!groups.TryGetValue(parentId, out ObjectLibraryTransferGroup? parent)
-                || parent.Kind != ObjectLibraryTransferKind.Folder))
-        {
-            return false;
-        }
-
-        if (group.Kind == ObjectLibraryTransferKind.Folder)
-        {
-            return group.CapturedIn is null && group.EntryIds.Count == 0;
-        }
-
-        if (group.CapturedIn is null
-         || !ObjectApiMapper.ToCreationContext(group.CapturedIn).IsAssigned
-         || group.EntryIds.Count == 0
-         || group.EntryIds.Distinct().Count() != group.EntryIds.Count)
-        {
-            return false;
-        }
-
-        if (group.EntryIds.Any(entryId => !entryIds.ContainsKey(entryId)
-            || !prefabMembership.TryAdd(entryId, group.Id)))
-        {
-            return false;
-        }
-
-        return true;
-    }
-
-    private static bool TryCreateEntry(
-        ObjectLibraryTransferEntry source,
-        DateTimeOffset createdAt,
-        IReadOnlyDictionary<Guid, Guid> groupIds,
-        IReadOnlyDictionary<Guid, Guid> entryIds,
-        IReadOnlyDictionary<Guid, ObjectLibraryTransferGroup> groups,
-        IReadOnlyDictionary<Guid, Guid> prefabMembership,
-        out ObjectLibraryEntry entry)
-    {
-        entry = null!;
-        bool inPrefab = prefabMembership.TryGetValue(source.Id, out Guid prefabId);
-        bool inFolder = source.FolderId.HasValue;
-        Guid folderId = source.FolderId ?? Guid.Empty;
-        if (inPrefab == inFolder
-         || inFolder && (!groups.TryGetValue(folderId, out ObjectLibraryTransferGroup? folder)
-             || folder.Kind != ObjectLibraryTransferKind.Folder)
-         || inPrefab && groups[prefabId].Kind != ObjectLibraryTransferKind.Prefab
-         || inFolder && (source.WorldTransform is not null || source.AttachmentParentEntryId is not null)
-         || inPrefab && (source.WorldTransform is null
-             || source.AttachmentParentEntryId is { } parentId
-                && (!prefabMembership.TryGetValue(parentId, out Guid parentPrefabId)
-                    || parentPrefabId != prefabId)))
-        {
-            return false;
-        }
-
-        string name = ObjectLibraryRules.NormalizeName(source.Name);
-        if (name.Length == 0
-         || !ObjectApiMapper.TryToObjectKind(source.Kind, out ObjectKind kind)
-         || !ObjectApiMapper.TryToObjectData(kind, source.Model, out ObjectData model)
-         || !ObjectLibraryRules.TryNormalizePreset(
-             new ObjectLibraryPreset
-             {
-                 Kind = kind,
-                 Visible = source.Visible,
-                 Scale = ObjectApiMapper.ToVector3(source.Scale),
-                 Model = model,
-             },
-             out ObjectLibraryPreset? preset))
-        {
-            return false;
-        }
-
-        SceneTransform? worldTransform = null;
-        if (inPrefab && !ObjectLibraryRules.TryNormalizeWorldTransform(
-                ObjectApiMapper.ToTransform(source.WorldTransform!),
-                preset.Scale,
-                out worldTransform))
-        {
-            return false;
-        }
-
-        entry = new ObjectLibraryEntry
-        {
-            Id = entryIds[source.Id],
-            Name = name,
-            FolderId = inFolder ? groupIds[source.FolderId!.Value] : null,
-            AttachmentParentEntryId = source.AttachmentParentEntryId is { } sourceParentId
-                ? entryIds[sourceParentId]
-                : null,
-            CreatedAtUtc = createdAt,
-            Preset = preset,
-            WorldTransform = worldTransform,
-        };
-        return true;
-    }
-
-    private static bool MatchesNormalizedContent(
-        ObjectLibraryContent content,
-        IReadOnlyList<ObjectLibraryEntry> entries,
-        IReadOnlyList<ObjectLibraryFolder> folders,
-        IReadOnlyList<ObjectLibraryPrefab> prefabs)
-    {
-        if (!content.Entries.SequenceEqual(entries)
-         || !content.Folders.SequenceEqual(folders)
-         || content.Prefabs.Length != prefabs.Count)
-        {
-            return false;
-        }
-
-        for (int index = 0; index < prefabs.Count; ++index)
-        {
-            if (!ObjectLibraryRules.PrefabEquals(content.Prefabs[index], prefabs[index]))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static Dictionary<Guid, Guid> CreateIdMap(IEnumerable<Guid> sourceIds)
-    {
-        Dictionary<Guid, Guid> ids = [];
-        foreach (Guid id in sourceIds)
-        {
-            if (id == Guid.Empty || !ids.TryAdd(id, Guid.NewGuid()))
-            {
-                return [];
-            }
-        }
-
-        return ids;
     }
 }

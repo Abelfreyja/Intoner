@@ -1,5 +1,7 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
+using Intoner.Scene;
+using System.Collections.Immutable;
 
 namespace Intoner.Objects.Runtime;
 
@@ -8,6 +10,9 @@ internal interface ITemporarySourceStore
 {
     /// <summary> gets the version of the complete active source set </summary>
     long Revision { get; }
+
+    /// <summary> gets environments in source key order, reusing the snapshot until the environments change </summary>
+    ImmutableArray<ImmutableArray<SceneEnvironment>> GetEnvironmentSources();
 
     /// <summary> gets immutable snapshots for all active temporary sources </summary>
     IReadOnlyList<ObjectTemporarySourceSnapshot> GetSources();
@@ -19,20 +24,8 @@ internal interface ITemporarySourceStore
     long GetRevision(string sourceKey);
 
     /// <summary>replaces a complete source and allows a new session to replace the previous session</summary>
-    ObjectTemporaryMutationResult TryReplace(
-        ObjectTemporarySourceSnapshot source,
-        out ObjectTemporarySourceSnapshot? previousSource,
-        out ObjectTemporarySourceSnapshot currentSource);
-
-    /// <summary> replaces the mapped object set of one existing source without changing its session </summary>
-    ObjectTemporaryMutationResult TryReplaceObjects(
-        string sourceKey,
-        Guid sessionId,
-        string name,
-        long revision,
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<ObjectSnapshot> runtimeObjects,
-        out ObjectTemporarySourceSnapshot currentSource);
+    ObjectTemporaryMutationResult TryReplace(ObjectTemporarySourceSnapshot source,
+        out ObjectTemporarySourceSnapshot? previousSource, ObjectTemporarySourceSnapshot? expected = null);
 
     /// <summary> removes one source and retains its revision tombstone </summary>
     ObjectTemporaryMutationResult TryRemove(
@@ -48,9 +41,11 @@ internal sealed class TemporarySourceStore : ITemporarySourceStore
 
     private readonly Lock _stateLock;
     private long _revision;
+    private IReadOnlyList<ObjectTemporarySourceSnapshot>? _sourceSnapshots;
     private readonly Dictionary<string, ObjectTemporarySourceSnapshot> _sources = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ObjectTemporarySourceState> _removedSourceStates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<(string SourceKey, ObjectTemporarySourceState State)> _removedSourceOrder = new();
+    private ImmutableArray<ImmutableArray<SceneEnvironment>> _environmentSources = [];
 
     public TemporarySourceStore(ObjectStateLock stateLock)
     {
@@ -68,14 +63,34 @@ internal sealed class TemporarySourceStore : ITemporarySourceStore
         }
     }
 
+    public ImmutableArray<ImmutableArray<SceneEnvironment>> GetEnvironmentSources()
+    {
+        lock (_stateLock)
+        {
+            if (_environmentSources.IsDefault)
+            {
+                _environmentSources = _sources.Values
+                    .Where(static source => !source.Environments.IsDefaultOrEmpty)
+                    .OrderBy(static source => source.SourceKey, StringComparer.OrdinalIgnoreCase)
+                    .Select(static source => source.Environments)
+                    .ToImmutableArray();
+
+                if (_environmentSources.IsEmpty)
+                    _environmentSources = [];
+            }
+
+            return _environmentSources;
+        }
+    }
+
     public IReadOnlyList<ObjectTemporarySourceSnapshot> GetSources()
     {
         lock (_stateLock)
         {
-            return _sources.Values
+            return _sourceSnapshots ??= _sources.Values
                 .OrderBy(static source => source.UpdatedAtUtc)
                 .ThenBy(static source => source.SourceKey, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+                .ToImmutableArray();
         }
     }
 
@@ -104,89 +119,35 @@ internal sealed class TemporarySourceStore : ITemporarySourceStore
         }
     }
 
-    public ObjectTemporaryMutationResult TryReplace(
-        ObjectTemporarySourceSnapshot source,
-        out ObjectTemporarySourceSnapshot? previousSource,
-        out ObjectTemporarySourceSnapshot currentSource)
+    public ObjectTemporaryMutationResult TryReplace(ObjectTemporarySourceSnapshot source,
+        out ObjectTemporarySourceSnapshot? previousSource, ObjectTemporarySourceSnapshot? expected = null)
     {
         string sourceKey = TemporarySourceUtility.NormalizeKey(source.SourceKey);
         lock (_stateLock)
         {
-            ObjectTemporarySourceState currentState = ResolveState(sourceKey);
-            if (!TryValidateWrite(sourceKey, source.SessionId, source.Revision, currentState, allowSessionReplacement: true, out ObjectTemporaryMutationResult error))
-            {
-                previousSource = null;
-                currentSource = _sources.GetValueOrDefault(sourceKey)!;
+            ObjectTemporarySourceState current = ResolveState(sourceKey);
+            previousSource = null;
+
+            if (!TryValidateWrite(sourceKey, source.SessionId, source.Revision, current, expected is null, out ObjectTemporaryMutationResult error))
                 return error;
-            }
 
             _sources.TryGetValue(sourceKey, out previousSource);
-            if (source.SessionId == currentState.SessionId && source.Revision == currentState.Revision)
-            {
-                currentSource = previousSource!;
-                return new ObjectTemporaryMutationResult(
-                    previousSource is null
-                        ? ObjectTemporaryMutationStatus.StaleRevision
-                        : ObjectTemporaryMutationStatus.AlreadyApplied,
-                    currentState.Revision);
-            }
 
-            currentSource = source with
+            if (source.SessionId == current.SessionId && source.Revision == current.Revision)
+                return new(previousSource is null ? ObjectTemporaryMutationStatus.StaleRevision : ObjectTemporaryMutationStatus.AlreadyApplied, current.Revision);
+
+            if (expected is not null && !ReferenceEquals(expected, previousSource))
+                return new(previousSource is null ? ObjectTemporaryMutationStatus.ObjectNotFound : ObjectTemporaryMutationStatus.StaleRevision, current.Revision);
+
+            _sources[sourceKey] = source with
             {
                 SourceKey = sourceKey,
                 Name = TemporarySourceUtility.ResolveName(previousSource?.Name, source.Name, sourceKey),
                 UpdatedAtUtc = DateTime.UtcNow,
             };
-            Commit(currentSource);
-            return new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.Success, currentSource.Revision);
-        }
-    }
-
-    public ObjectTemporaryMutationResult TryReplaceObjects(
-        string sourceKey,
-        Guid sessionId,
-        string name,
-        long revision,
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<ObjectSnapshot> runtimeObjects,
-        out ObjectTemporarySourceSnapshot currentSource)
-    {
-        ArgumentNullException.ThrowIfNull(objects);
-        ArgumentNullException.ThrowIfNull(runtimeObjects);
-        string normalizedSourceKey = TemporarySourceUtility.NormalizeKey(sourceKey);
-        lock (_stateLock)
-        {
-            ObjectTemporarySourceState currentState = ResolveState(normalizedSourceKey);
-            if (!TryValidateWrite(normalizedSourceKey, sessionId, revision, currentState, allowSessionReplacement: false, out ObjectTemporaryMutationResult error))
-            {
-                currentSource = _sources.GetValueOrDefault(normalizedSourceKey)!;
-                return error;
-            }
-
-            if (!_sources.TryGetValue(normalizedSourceKey, out ObjectTemporarySourceSnapshot? previousSource))
-            {
-                currentSource = null!;
-                return new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.ObjectNotFound, currentState.Revision);
-            }
-
-            if (revision == currentState.Revision)
-            {
-                currentSource = previousSource;
-                return new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.AlreadyApplied, currentState.Revision);
-            }
-
-            currentSource = previousSource with
-            {
-                SourceKey = normalizedSourceKey,
-                SessionId = sessionId,
-                Revision = revision,
-                Name = TemporarySourceUtility.ResolveName(previousSource.Name, name, normalizedSourceKey),
-                UpdatedAtUtc = DateTime.UtcNow,
-                Objects = TemporarySourceUtility.OrderObjects(objects),
-                RuntimeObjects = runtimeObjects,
-            };
-            Commit(currentSource);
-            return new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.Success, revision);
+            _removedSourceStates.Remove(sourceKey);
+            SourcesChanged(previousSource, source);
+            return new(ObjectTemporaryMutationStatus.Success, source.Revision);
         }
     }
 
@@ -223,12 +184,20 @@ internal sealed class TemporarySourceStore : ITemporarySourceStore
             }
 
             _sources.Remove(normalizedSourceKey);
-            ++_revision;
+            SourcesChanged(removedSource, null);
             RetainRemovedSourceState(
                 normalizedSourceKey,
                 new ObjectTemporarySourceState(sessionId, revision));
             return new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.Success, revision);
         }
+    }
+
+    private void SourcesChanged(ObjectTemporarySourceSnapshot? previous, ObjectTemporarySourceSnapshot? current)
+    {
+        ++_revision;
+        _sourceSnapshots = null;
+        if (!SceneEnvironment.EntriesMatch(previous?.Environments ?? [], current?.Environments ?? []))
+            _environmentSources = default;
     }
 
     private ObjectTemporarySourceState ResolveState(string sourceKey)
@@ -244,7 +213,7 @@ internal sealed class TemporarySourceStore : ITemporarySourceStore
         bool allowSessionReplacement,
         out ObjectTemporaryMutationResult error)
     {
-        if (sourceKey.Length == 0 || sessionId == Guid.Empty || revision <= 0)
+        if (!TemporarySourceUtility.IsValidWrite(sourceKey, sessionId, revision))
         {
             error = new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.InvalidSource, currentState.Revision);
             return false;
@@ -270,13 +239,6 @@ internal sealed class TemporarySourceStore : ITemporarySourceStore
 
         error = default;
         return true;
-    }
-
-    private void Commit(ObjectTemporarySourceSnapshot source)
-    {
-        _sources[source.SourceKey] = source;
-        ++_revision;
-        _removedSourceStates.Remove(source.SourceKey);
     }
 
     private void RetainRemovedSourceState(string sourceKey, ObjectTemporarySourceState state)

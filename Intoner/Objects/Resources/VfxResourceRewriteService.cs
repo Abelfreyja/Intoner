@@ -39,10 +39,12 @@ internal sealed unsafe class VfxResourceRewriteService : IVfxResourceRewriteServ
     private const long ReleasedPathGraceMilliseconds = 30_000;
 
     private readonly ILogger<VfxResourceRewriteService> _logger;
-    private readonly ObjectResourceLoadScope _loadScope;
-    private readonly ActiveRewritePathRegistry _activePaths = new();
-    private readonly InteropHookCollection _hooks;
+    private readonly ObjectResourceLoadScope            _loadScope;
+    private readonly ActiveRewritePathRegistry          _activePaths = new();
+    private readonly InteropHookCollection              _hooks;
+
     private readonly Hook<VfxResourceBufferLoadDelegate>? _vfxResourceBufferLoadHook;
+
     private readonly DisposalState _disposeState = new();
 
     public VfxResourceRewriteService(
@@ -51,31 +53,27 @@ internal sealed unsafe class VfxResourceRewriteService : IVfxResourceRewriteServ
         IGameInteropProvider gameInteropProvider,
         ISigScanner sigScanner)
     {
-        _logger = logger;
+        _logger    = logger;
         _loadScope = loadScope;
-        _hooks = new InteropHookCollection(logger);
-        _vfxResourceBufferLoadHook = _hooks.Add(InteropHookUtility.CreateHook<VfxResourceBufferLoadDelegate>(
-            _logger,
-            gameInteropProvider,
-            sigScanner,
-            IntonerSignatures.AvfxResourceBufferLoadHook,
-            VfxResourceBufferLoadDetour));
+        _hooks     = new InteropHookCollection(logger);
+
+        lock (_hooks.RegistrationLock)
+        {
+            _vfxResourceBufferLoadHook = _hooks.Add(InteropHookUtility.CreateHook<VfxResourceBufferLoadDelegate>(
+                _logger,
+                gameInteropProvider,
+                sigScanner,
+                IntonerSignatures.AvfxResourceBufferLoadHook,
+                VfxResourceBufferLoadDetour));
+        }
     }
 
     public void Dispose()
-    {
-        if (!_disposeState.TryBeginDispose() && _hooks.IsDisposed)
+        => _disposeState.DisposeOnce(() =>
         {
-            return;
-        }
-
-        _hooks.Dispose();
-
-        if (_hooks.IsDisposed)
-        {
+            _hooks.Dispose();
             _activePaths.Clear();
-        }
-    }
+        });
 
     public IDisposable EnterRewriteScope(ObjectResolvedRootPath rootPath, uint? isolatedResourceHash)
     {

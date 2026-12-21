@@ -3,6 +3,8 @@ using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
 using Intoner.Objects.Runtime;
 using Intoner.Objects.Utils;
+using Intoner.Scene;
+using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -50,7 +52,7 @@ internal sealed class TemporarySourceBuilder : ITemporarySourceBuilder
         }
 
         string sourceId = TemporarySourceUtility.NormalizeKey(request.SourceId);
-        if (sourceId.Length == 0 || request.SessionId == Guid.Empty || request.Revision <= 0)
+        if (!TemporarySourceUtility.IsValidWrite(sourceId, request.SessionId, request.Revision))
         {
             return CreateInvalidResult("source id, session id, and positive revision are required");
         }
@@ -58,6 +60,14 @@ internal sealed class TemporarySourceBuilder : ITemporarySourceBuilder
         if (!TryPrepareSnapshots(request.Objects, cancellationToken, out List<ObjectSnapshot> snapshots))
         {
             return CreateInvalidResult("temporary source build contains invalid objects");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!ObjectApiMapper.TryToSceneEnvironments(request.Environments, out ImmutableArray<SceneEnvironment> environments)
+            || !SceneEnvironment.TryNormalizeEntries(environments, out environments))
+        {
+            return CreateInvalidResult("temporary source build contains invalid environment data");
         }
 
         Dictionary<string, ObjectCollection?> collections = CaptureCollections(snapshots, cancellationToken);
@@ -167,7 +177,7 @@ internal sealed class TemporarySourceBuilder : ITemporarySourceBuilder
             ? TemporarySourceBuildStatus.CompletedWithWarnings
             : TemporarySourceBuildStatus.Success;
 
-        string message = $"built {payloadObjects.Count} objects, {payloadCollections.Count} temporary collections, and {localFilePaths.Count} local files";
+        string message = $"built {payloadObjects.Count} objects, {environments.Length} environments, {payloadCollections.Count} temporary collections, and {localFilePaths.Count} local files";
         return new TemporarySourceBuildResult(
             status,
             diagnostics.Count == 0 ? message : $"{message} with {diagnostics.Count} diagnostics",
@@ -177,7 +187,10 @@ internal sealed class TemporarySourceBuilder : ITemporarySourceBuilder
                 TextUtility.TrimOrEmpty(request.Name),
                 request.Revision,
                 payloadObjects,
-                payloadCollections),
+                payloadCollections)
+            {
+                Environments = ObjectApiMapper.ToWorldEnvironments(environments),
+            },
             localFilePaths.ToList(),
             diagnostics);
 

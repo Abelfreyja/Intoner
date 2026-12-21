@@ -8,7 +8,6 @@ using Intoner.Objects.Runtime;
 using Intoner.Objects.UI.Components;
 using Intoner.Objects.UI.Services;
 using Intoner.Objects.Utils;
-using Intoner.Scene;
 using Intoner.Services.Configuration;
 using Intoner.Services.Gpu;
 using Intoner.UI.Performance;
@@ -19,71 +18,49 @@ namespace Intoner.Objects.UI;
 
 internal sealed class SceneWorkspace
 {
-    private readonly IObjectFolderService         _objectFolderService;
-    private readonly IObjectLayoutManager         _layoutManager;
-    private readonly IObjectRevisionTracker       _revisionTracker;
+    private readonly PlacedSceneList              _list;
     private readonly IObjectSceneView             _sceneView;
-    private readonly ISceneItemService            _sceneItemService;
     private readonly IHistoryCoordinator          _historyCoordinator;
-    private readonly IObjectClipboardService      _objectClipboard;
     private readonly IIntonerConfigurationService _configurationService;
     private readonly WindowsCaptureTargetService  _captureTargetService;
     private readonly EditorInteraction            _interaction;
     private readonly SceneEditorCommands          _sceneCommands;
     private readonly SceneListRow                 _sceneListRow;
     private readonly SceneItemControls            _sceneItems;
+    private readonly SceneEnvironmentControls     _environmentControls;
     private readonly EditorFilterBar              _filterBar;
     private readonly LibraryDialogs               _libraryDialogs;
     private readonly EditorColumnPanel            _columnPanel;
-    private readonly HashSet<string>              _collapsedPlacedFolders = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string>              _expandedPlacedGroups = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<Guid>                _collapsedLayouts = [];
     private readonly EditorTabBar                 _layoutTabBar = new();
-    private Guid? _viewLayoutId;
-    private IReadOnlyList<EditorTabBar.Tab> _layoutTabs = [];
-    private IReadOnlyList<ObjectCatalogFilterCount> _allKindCounts = [];
-    private IReadOnlyList<EditorBadge> _headerCounts = [];
-    private IReadOnlyList<EditorBadge> _compactHeaderCounts = [];
     private string _objectFilter = string.Empty;
     private ObjectKind? _objectKindFilter;
     private const string SceneMenuPopupId = "##sceneMenu";
-    private SceneListSource _sceneListSource;
-    private IReadOnlyList<SceneListState>? _sceneListState;
-    private IReadOnlyList<Guid>? _selectableSceneRowOrder;
-    private PlacedLayoutView _rowOrderView;
-    private IReadOnlyDictionary<Guid, SceneItemSnapshot> _activeItems = new Dictionary<Guid, SceneItemSnapshot>();
 
     public SceneWorkspace(
-        IObjectFolderService objectFolderService,
-        IObjectLayoutManager layoutManager,
-        IObjectRevisionTracker revisionTracker,
+        PlacedSceneList list,
         IObjectSceneView sceneView,
-        ISceneItemService sceneItemService,
         IHistoryCoordinator historyCoordinator,
-        IObjectClipboardService objectClipboard,
         IIntonerConfigurationService configurationService,
         WindowsCaptureTargetService captureTargetService,
         EditorInteraction interaction,
         SceneEditorCommands sceneCommands,
         SceneListRow sceneListRow,
         SceneItemControls sceneItems,
+        SceneEnvironmentControls environmentControls,
         EditorFilterBar filterBar,
         LibraryDialogs libraryDialogs,
         EditorColumnPanel columnPanel)
     {
-        _objectFolderService  = objectFolderService;
-        _layoutManager        = layoutManager;
-        _revisionTracker      = revisionTracker;
+        _list                 = list;
         _sceneView            = sceneView;
-        _sceneItemService     = sceneItemService;
         _historyCoordinator   = historyCoordinator;
-        _objectClipboard      = objectClipboard;
         _configurationService = configurationService;
         _captureTargetService = captureTargetService;
         _interaction          = interaction;
         _sceneCommands        = sceneCommands;
         _sceneListRow         = sceneListRow;
         _sceneItems           = sceneItems;
+        _environmentControls  = environmentControls;
         _filterBar            = filterBar;
         _libraryDialogs       = libraryDialogs;
         _columnPanel          = columnPanel;
@@ -92,81 +69,49 @@ internal sealed class SceneWorkspace
     private void OpenClearPlacedObjectsDialog(SceneListState? owner)
     {
         _interaction.CommitPendingHistory();
-        long persistentRevision = _sceneItemService.GetRevisions().Persistent;
-        ObjectSceneItemSnapshot[] targets = _sceneItemService.GetPlacedItems()
-            .OfType<ObjectSceneItemSnapshot>()
-            .Where(item => owner is null || item.LayoutId == owner.LayoutId)
-            .ToArray();
+        if (_list.CaptureClearTargets(owner) is not { CanClear: true } targets)
+            return;
 
+        string scope = owner?.Name ?? "the current workspace";
         _interaction.OpenDialog(EditorDialog.Request.TryConfirmation(
             "placed-objects-clear",
             "Clear Placed Objects",
             "Clear Objects",
-            () => _historyCoordinator.TryClearPlacedObjects(persistentRevision, targets)) with
+            () => _historyCoordinator.TryClearPlacedObjects(targets)) with
         {
             Icon = FontAwesomeIcon.Ban,
             ConfirmIcon = FontAwesomeIcon.Trash,
             Accent = ThemeColors.DimRed,
-            Description = owner is null
-                ? "This removes every placed object from the current workspace. You can undo the clear from History."
-                : $"This removes every placed object from {owner.Name}. You can undo the clear from History.",
+            Description = DescribeClearTargets(targets, scope),
             FailureMessage = "The placed objects could not be cleared. The scene may have changed; close and reopen this dialog to try again.",
         });
     }
 
-    internal sealed record PlacedTreeNode(
-        Guid? LayoutId,
-        string FolderKey,
-        string DisplayLabel,
-        string ColorValue,
-        IReadOnlyList<ObjectSnapshot> AllObjects,
-        IReadOnlyList<ObjectSnapshot> VisibleObjects,
-        IReadOnlyList<PlacedTreeNode> Children)
+    private static string DescribeClearTargets(PlacedObjectsClearTargets targets, string scope)
     {
-        public string Id { get; init; } = $"{LayoutId?.ToString("N") ?? "standalone"}:folder:{FolderKey}";
-        public string RowId { get; } = $"placedFolderEntry:{FolderKey}";
-        public bool AllVisible { get; init; }
-        public bool AllLocked { get; init; }
-        public string Detail { get; init; } = string.Empty;
-        public SceneGroupSnapshot? SceneGroup { get; init; }
-        public Vector4 Accent => SceneGroup is null ? FolderColorPicker.ResolveAccent(ColorValue) : EditorColors.GroupAccent;
-        public IReadOnlyList<SceneItemSnapshot> AllItems { get; init; } = [];
-        public SceneListRow.FolderAction[] Actions { get; init; } = [];
+        if (targets.EnvironmentCount == 0 && targets.LockedEnvironmentCount == 0)
+            return $"This removes every placed object from {scope}. You can undo the clear from History.";
+
+        List<string> counts = [];
+        AddCount(targets.ObjectCount, "object");
+        AddCount(targets.GroupCount, "group");
+        AddCount(targets.EnvironmentCount, "Environment");
+        string contents = counts.Count == 1 ? counts[0] : $"{string.Join(", ", counts.SkipLast(1))} and {counts[^1]}";
+        string locked = targets.LockedEnvironmentCount > 0
+            ? $" {EditorTextUtility.FormatCount(targets.LockedEnvironmentCount, "locked Environment")} will remain."
+            : string.Empty;
+        return $"Remove {contents} from {scope}?{locked} You can undo the clear from History.";
+
+        void AddCount(int count, string label)
+        {
+            if (count > 0)
+                counts.Add(EditorTextUtility.FormatCount(count, label));
+        }
     }
 
-    internal sealed record SceneListState(
-        Guid? LayoutId,
-        string Name,
-        IReadOnlyList<SceneItemSnapshot> RootItems,
-        IReadOnlyList<PlacedTreeNode> RootNodes,
-        IReadOnlyList<string> Folders,
-        IReadOnlyList<ObjectSnapshot> AllObjects)
+    internal void DrawObjectListPanel(EditorSceneState.EditorSceneData scene)
     {
-        public int Count { get; init; }
-        public IReadOnlyList<ObjectCatalogFilterCount> KindCounts { get; init; } = [];
-        public IReadOnlyList<EditorBadge> Badges { get; init; } = [];
-        public IReadOnlyList<EditorBadge> ObjectCountBadges { get; init; } = [];
-    }
-
-    internal readonly record struct SceneListSource(
-        IReadOnlyList<ObjectSnapshot> Objects,
-        IReadOnlyList<DisplaySnapshot> Displays,
-        IReadOnlySet<Guid> ActiveObjectIds,
-        long PersistentRevision,
-        long SavedLayoutsRevision,
-        string Filter,
-        ObjectKind? KindFilter,
-        Vector4 Accent,
-        Vector4 DisabledText);
-
-    internal void DrawObjectListPanel(
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<DisplaySnapshot> displays,
-        IReadOnlySet<Guid> activeObjectIds,
-        IReadOnlyDictionary<Guid, SceneItemSnapshot> activeItems)
-    {
-        _activeItems = activeItems;
-        IReadOnlyList<SceneListState> listState = GetSceneListState(objects, displays, activeObjectIds);
+        IReadOnlyList<SceneListState> listState = _list.Update(scene, _objectFilter, _objectKindFilter);
         float width = EditorLayout.Positive(ImGui.GetContentRegionAvail().X);
         float height = EditorLayout.ResolveRemainingRegionHeight();
         _columnPanel.DrawPanel("placedObjects", FontAwesomeIcon.FolderOpen, "Placed Objects",
@@ -177,12 +122,12 @@ internal sealed class SceneWorkspace
                 float edge = EditorLayout.Scaled(30f);
                 float right = header.Max.X - (header.Height - edge) * 0.5f;
                 float left = right - edge;
-                float badgeLeft = EditorColumnPanel.DrawHeaderBadges(header, "Placed Objects", _headerCounts, left, _compactHeaderCounts);
+                float badgeLeft = EditorColumnPanel.DrawHeaderBadges(header, "Placed Objects", _list.HeaderCounts, left, _list.CompactHeaderCounts);
                 ImGui.SetCursorScreenPos(new Vector2(left, header.Min.Y + (header.Height - edge) * 0.5f));
                 DrawSceneHeaderActions(listState, edge);
                 return badgeLeft;
             },
-            contentHeight => DrawPlacedObjectsList(objects, displays, activeObjectIds, contentHeight),
+            contentHeight => DrawPlacedObjectsList(_list.Update(scene, _objectFilter, _objectKindFilter), contentHeight),
             navigationWidth => DrawPlacedNavigation(listState, navigationWidth),
             contentHorizontalInset: EditorLayout.Scaled(4f));
     }
@@ -198,14 +143,9 @@ internal sealed class SceneWorkspace
         if (view == PlacedLayoutView.Tabs && owners.Count > 1)
         {
             ImGui.SetCursorScreenPos(new Vector2(start.X + inset, searchY));
-            string selected = _layoutTabBar.Draw("placedLayoutTabs", _layoutTabs,
-                _viewLayoutId?.ToString("N") ?? "standalone", innerWidth, ThemeColors.AccentPrimary, "Find layout");
-            Guid? next = string.Equals(selected, "standalone", StringComparison.Ordinal) ? null : Guid.ParseExact(selected, "N");
-            if (next != _viewLayoutId)
-            {
-                _viewLayoutId = next;
-                _selectableSceneRowOrder = null;
-            }
+            string selected = _layoutTabBar.Draw("placedLayoutTabs", _list.Tabs,
+                _list.LayoutId?.ToString("N") ?? "standalone", innerWidth, ThemeColors.AccentPrimary, "Find layout");
+            _list.LayoutId = string.Equals(selected, "standalone", StringComparison.Ordinal) ? null : Guid.ParseExact(selected, "N");
             searchY += EditorTabBar.Height + gap;
         }
 
@@ -216,8 +156,8 @@ internal sealed class SceneWorkspace
             return searchY + EditorSearchField.Height + gap - start.Y;
         ImGui.SetCursorScreenPos(new Vector2(start.X + inset, searchY + EditorSearchField.Height + gap));
         IReadOnlyList<ObjectCatalogFilterCount> counts = view == PlacedLayoutView.Tabs
-            ? owners.First(owner => owner.LayoutId == _viewLayoutId).KindCounts
-            : _allKindCounts;
+            ? owners.First(owner => owner.LayoutId == _list.LayoutId).KindCounts
+            : _list.KindCounts;
         string nextFilter = _filterBar.DrawWrappedFilterButtons("placedKind", _objectKindFilter?.ToString() ?? string.Empty, counts, innerWidth);
         _objectKindFilter = Enum.TryParse(nextFilter, out ObjectKind kind) ? kind : null;
         return ImGui.GetCursorScreenPos().Y + gap - start.Y;
@@ -234,24 +174,20 @@ internal sealed class SceneWorkspace
             ThemeColors.AccentPrimary,
             "Scene Menu");
         Vector2 menuAnchor = new(ImGui.GetItemRectMin().X, ImGui.GetItemRectMax().Y);
-        using EditorContextMenu.PopupScope popup = EditorContextMenu.BeginDropdown(SceneMenuPopupId, open, menuAnchor);
+        using EditorContextMenu.PopupScope popup = EditorContextMenu.BeginDropdown(SceneMenuPopupId, open, menuAnchor, fitToContents: true);
         if (!popup)
         {
             return;
         }
 
         SceneListState? owner = _configurationService.Current.Ui.PlacedLayoutView == PlacedLayoutView.Tabs
-            ? owners.First(item => item.LayoutId == _viewLayoutId)
+            ? owners.First(item => item.LayoutId == _list.LayoutId)
             : null;
         Guid? destination = owner is null ? _sceneView.GetCreationLayoutId() : owner.LayoutId;
-        IReadOnlyList<ObjectSnapshot> objects = owner?.AllObjects ?? _sceneListSource.Objects;
-        IEnumerable<SceneItemSnapshot> children = owner?.LayoutId is null
-            ? objects.Concat<SceneItemSnapshot>(_sceneListSource.Displays)
-            : objects;
-        SceneSelectionMenu.DrawChildren(_interaction, children);
+        DrawChildSelection(owner);
 
         EditorContextMenu.DrawSectionLabel("Paste");
-        bool canPasteObjects = _objectClipboard.CanPasteObjects();
+        bool canPasteObjects = _sceneCommands.CanPasteSceneItems;
         if (EditorContextMenu.DrawItem(
                 FontAwesomeIcon.Paste,
                 "Paste Objects",
@@ -279,6 +215,8 @@ internal sealed class SceneWorkspace
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.ObjectGroup, "Create Group"))
             _ = _sceneCommands.TryCreateEmptyGroup(destination);
 
+        _environmentControls.DrawAddMenuItem(destination);
+
         bool displayToolsEnabled = owner?.LayoutId is null;
         string? displayToolsTooltip = displayToolsEnabled ? null : "Displays belong to Unassigned.";
 
@@ -288,149 +226,46 @@ internal sealed class SceneWorkspace
         }
 
         EditorContextMenu.DrawSectionLabel("Scene Tools");
+        _environmentControls.DrawPauseMenuItem();
+
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.Sync, "Refresh Capture Sources", enabled: displayToolsEnabled, tooltip: displayToolsTooltip))
         {
             _captureTargetService.RefreshTargets();
         }
 
         EditorContextMenu.DrawSectionLabel("Clear");
-        bool hasPlacedObjects = objects.Count > 0 || _sceneView.GetPlacedGroups().Any(group => owner is null || group.LayoutId == owner.LayoutId);
+        bool canClear = owner?.HasClearableItems ?? owners.Any(static item => item.HasClearableItems);
 
-        if (EditorContextMenu.DrawItem(FontAwesomeIcon.Trash, "Clear Placed Objects", enabled: hasPlacedObjects, color: ThemeColors.DimRed))
+        if (EditorContextMenu.DrawItem(FontAwesomeIcon.Trash, "Clear Placed Objects", enabled: canClear, color: ThemeColors.DimRed))
             OpenClearPlacedObjectsDialog(owner);
     }
 
-    private IReadOnlyList<SceneListState> GetSceneListState(
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<DisplaySnapshot> displays,
-        IReadOnlySet<Guid> activeObjectIds)
+    private void DrawChildSelection(SceneListState? owner)
     {
-        SceneListSource source = new(objects, displays, activeObjectIds,
-            _sceneItemService.GetRevisions().Persistent, _revisionTracker.GetSavedLayoutsRevision(), _objectFilter, _objectKindFilter,
-            ThemeColors.AccentPrimary, ThemeColors.TextDisabled);
-        if (_sceneListState is not null && _sceneListSource == source)
-        {
-            return _sceneListState;
-        }
-
-        ILookup<Guid?, ObjectSnapshot> objectsByLayout = objects.ToLookup(static snapshot => snapshot.LayoutId);
-        ILookup<Guid?, SceneGroupSnapshot> groupsByLayout = _sceneView.GetPlacedGroups().ToLookup(static group => group.LayoutId);
-        List<SceneListState> owners = [];
-        AddOwner(null, ObjectDestinationMenu.UnassignedLabel, displays);
-        foreach (ObjectLayoutSnapshot layout in _layoutManager.GetEnabledLayouts())
-        {
-            AddOwner(layout.Id, layout.Name, []);
-        }
-
-        HashSet<string> knownFolderSet = new(StringComparer.OrdinalIgnoreCase);
-        foreach (SceneListState owner in owners)
-        {
-            foreach (string folder in owner.Folders)
-            {
-                knownFolderSet.Add($"{owner.LayoutId?.ToString("N") ?? "standalone"}:folder:{folder}");
-            }
-            foreach (SceneGroupSnapshot group in groupsByLayout[owner.LayoutId])
-                knownFolderSet.Add($"{owner.LayoutId?.ToString("N") ?? "standalone"}:group:{group.Id:N}");
-        }
-
-        _collapsedPlacedFolders.RemoveWhere(folder => !knownFolderSet.Contains(folder));
-        _expandedPlacedGroups.RemoveWhere(group => !knownFolderSet.Contains(group));
-        _collapsedLayouts.RemoveWhere(id => !owners.Any(owner => (owner.LayoutId ?? Guid.Empty) == id));
-        if (!owners.Any(owner => owner.LayoutId == _viewLayoutId))
-            _viewLayoutId = null;
-        _layoutTabs = owners.Select(owner => new EditorTabBar.Tab(
-            owner.LayoutId?.ToString("N") ?? "standalone", owner.LayoutId.HasValue ? FontAwesomeIcon.LayerGroup : FontAwesomeIcon.Cubes,
-            owner.Name, owner.Count.ToString(), Badges: owner.ObjectCountBadges,
-            Accent: owner.LayoutId.HasValue ? null : ThemeColors.AccentRose)).ToList();
-        _allKindCounts = BuildKindCounts(objects);
-        int itemCount = objects.Count + displays.Count;
-        EditorBadge itemCountBadge = EditorBadge.Count(null, itemCount, "item", "items", ThemeColors.TextDisabled);
-        _headerCounts = owners.Count > 1
-            ? [itemCountBadge,
-               EditorBadge.Count(null, owners.Count - 1, "layout", "layouts", ThemeColors.AccentPrimary) with { Tooltip = "Enabled layouts" }]
-            : [itemCountBadge];
-        _compactHeaderCounts = owners.Count > 1
-            ? [EditorBadge.Label(itemCount.ToString(), FontAwesomeIcon.Cubes, ThemeColors.TextDisabled, "Placed items"),
-               EditorBadge.Label((owners.Count - 1).ToString(), FontAwesomeIcon.LayerGroup, ThemeColors.AccentPrimary, "Enabled layouts")]
-            : [EditorBadge.Label(itemCount.ToString(), FontAwesomeIcon.Cubes, ThemeColors.TextDisabled, "Placed items")];
-        _sceneListState = owners;
-        _sceneListSource = source;
-        _selectableSceneRowOrder = null;
-        return _sceneListState;
-
-        void AddOwner(Guid? id, string name, IReadOnlyList<DisplaySnapshot> ownerDisplays)
-        {
-            IReadOnlyList<string> folders = _sceneView.GetPlacedFolders(id);
-            List<ObjectSnapshot> ownerObjects = objectsByLayout[id].ToList();
-            int count = ownerObjects.Count + ownerDisplays.Count;
-            EditorBadge countBadge = EditorBadge.Count(null, count, "item", "items", ThemeColors.TextDisabled);
-            owners.Add(BuildSceneListState(id, name, ownerObjects,
-                ownerDisplays, folders, _objectFolderService.GetSceneFolderColors(id), activeObjectIds, _objectFilter, _objectKindFilter,
-                groupsByLayout[id].ToArray()) with
-            {
-                Count = count,
-                KindCounts = BuildKindCounts(ownerObjects),
-                Badges = id.HasValue
-                    ? [EditorBadge.Label("Layout", color: ThemeColors.AccentPrimary), countBadge]
-                    : [countBadge],
-                ObjectCountBadges = [EditorBadge.IconOnly(FontAwesomeIcon.Cubes, "Placed objects", string.Empty),
-                    EditorBadge.Label(ownerObjects.Count.ToString(), color: ThemeColors.TextDisabled)],
-            });
-        }
+        IEnumerable<SceneListState> owners = owner is null ? _list.Owners : [owner];
+        SceneSelectionMenu.DrawChildren(_interaction.Selection,
+            owners.SelectMany(static layout => layout.AllItems),
+            owners.SelectMany(static layout => layout.Environments, static (layout, entry) => (layout.LayoutId, entry)));
     }
 
-    private static IReadOnlyList<ObjectCatalogFilterCount> BuildKindCounts(IReadOnlyList<ObjectSnapshot> objects)
-        => Enum.GetValues<ObjectKind>()
-            .Select(kind => new ObjectCatalogFilterCount(kind.ToString(), objects.Count(snapshot => snapshot.Kind == kind)))
-            .ToArray();
-
-    private bool IsPlacedTreeNodeCollapsed(PlacedTreeNode node)
-        => node.SceneGroup is null
-            ? _collapsedPlacedFolders.Contains(node.Id)
-            : !_expandedPlacedGroups.Contains(node.Id);
-
-    private void TogglePlacedTreeNodeCollapsed(PlacedTreeNode node)
+    private void DrawPlacedObjectsList(IReadOnlyList<SceneListState> owners, float height)
     {
-        HashSet<string> states = node.SceneGroup is null ? _collapsedPlacedFolders : _expandedPlacedGroups;
-
-        if (!states.Add(node.Id))
-        {
-            states.Remove(node.Id);
-        }
-
-        _selectableSceneRowOrder = null;
-    }
-
-    private void DrawPlacedObjectsList(
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<DisplaySnapshot> displays,
-        IReadOnlySet<Guid> activeObjectIds,
-        float height)
-    {
-        IReadOnlyList<SceneListState> owners = GetSceneListState(objects, displays, activeObjectIds);
         PlacedLayoutView view = _configurationService.Current.Ui.PlacedLayoutView;
         bool sections = view == PlacedLayoutView.Sections && owners.Count > 1;
-        if (_rowOrderView != view)
-        {
-            _rowOrderView = view;
-            _selectableSceneRowOrder = null;
-        }
-        IReadOnlyList<Guid> selectableRowOrder = _selectableSceneRowOrder ??= owners
-            .Where(owner => sections ? !_collapsedLayouts.Contains(owner.LayoutId ?? Guid.Empty) : owner.LayoutId == _viewLayoutId)
-            .SelectMany(BuildSelectableSceneRowOrder).ToList();
+        var rowOrder = _list.GetRowOrder(sections);
         SceneListRow.Metrics metrics = SceneListRow.ResolveMetrics(_configurationService.Current.Ui.PlacedListRowSize);
         using var spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
         bool first = true;
         foreach (SceneListState owner in owners)
         {
-            if (!sections && owner.LayoutId != _viewLayoutId)
+            if (!sections && owner.LayoutId != _list.LayoutId)
                 continue;
 
             using var id = ImRaii.PushId(owner.LayoutId?.ToString("N") ?? "standalone");
             if (!first)
                 ImGui.Dummy(new Vector2(0f, EditorLayout.Scaled(4f)));
             first = false;
-            if (sections && (DrawLayoutSection(owner) || owner.RootItems.Count == 0 && owner.RootNodes.Count == 0))
+            if (sections && (DrawLayoutSection(owner) || !owner.HasVisibleItems))
                 continue;
             if (sections)
                 ImGui.Dummy(new Vector2(0f, metrics.ItemSpacing));
@@ -438,7 +273,7 @@ internal sealed class SceneWorkspace
             Vector2 bodyStart = ImGui.GetCursorScreenPos();
             using (ImRaii.PushIndent(sections ? EditorLayout.Scaled(16f) : 0f))
             {
-                if (owner.RootItems.Count == 0 && owner.RootNodes.Count == 0)
+                if (!owner.HasVisibleItems)
                 {
                     EditorEmptyState.Draw(_objectFilter.Length > 0 || _objectKindFilter.HasValue
                         ? "No matching items." : "No placed items.", height);
@@ -446,13 +281,14 @@ internal sealed class SceneWorkspace
                 else
                 {
                     UiVirtualList.Draw(owner.RootItems, UiVirtualListOptions.Rows(metrics.ItemHeight, metrics.ItemSpacing),
-                        (item, _) => DrawSceneRootItem(item, activeObjectIds, selectableRowOrder, metrics));
+                        (item, _) => DrawSceneItem(owner.LayoutId, item, rowOrder, metrics, 0));
+
                     if (owner.RootItems.Count > 0 && owner.RootNodes.Count > 0)
                         ImGui.Dummy(new Vector2(0f, metrics.ItemSpacing));
+
                     for (int index = 0; index < owner.RootNodes.Count; ++index)
                     {
-                        DrawPlacedTree(owner.RootNodes[index], activeObjectIds,
-                            selectableRowOrder, metrics, depth: 0);
+                        DrawPlacedTree(owner.RootNodes[index], rowOrder, metrics, depth: 0);
                         if (index + 1 < owner.RootNodes.Count)
                             ImGui.Dummy(new Vector2(0f, metrics.ItemSpacing));
                     }
@@ -471,219 +307,49 @@ internal sealed class SceneWorkspace
     private bool DrawLayoutSection(SceneListState owner)
     {
         Guid id = owner.LayoutId ?? Guid.Empty;
-        bool collapsed = _collapsedLayouts.Contains(id);
+        bool collapsed = _list.IsCollapsed(id);
         Vector4 accent = owner.LayoutId.HasValue ? ThemeColors.AccentPrimary : ThemeColors.AccentRose;
         EditorListCard.Interaction interaction = _sceneListRow.DrawSection("layoutSection", owner.Name,
             owner.LayoutId.HasValue ? FontAwesomeIcon.LayerGroup : FontAwesomeIcon.Cubes, owner.Badges, collapsed, accent);
         if (interaction.Clicked)
         {
-            if (!_collapsedLayouts.Add(id))
-                _collapsedLayouts.Remove(id);
+            _list.Toggle(id);
             collapsed = !collapsed;
-            _selectableSceneRowOrder = null;
         }
+
         using EditorContextMenu.PopupScope popup = EditorContextMenu.BeginForLastItem("##layoutSectionMenu");
         if (popup)
-        {
-            SceneSelectionMenu.DrawChildren(_interaction, owner.AllObjects);
-            EditorContextMenu.DrawSeparator();
-
-            if (EditorContextMenu.DrawItem(FontAwesomeIcon.Plus, "Create Folder"))
-                OpenCreateFolderDialog(owner.LayoutId);
-            if (EditorContextMenu.DrawItem(FontAwesomeIcon.ObjectGroup, "Create Group"))
-                _ = _sceneCommands.TryCreateEmptyGroup(owner.LayoutId);
-            if (EditorContextMenu.DrawItem(FontAwesomeIcon.Paste, "Paste Objects", enabled: _objectClipboard.CanPasteObjects()))
-                _ = _sceneCommands.PasteObjectsFromClipboard(owner.LayoutId, ObjectPasteDestination.KeepOrganization);
-        }
+            DrawLayoutSectionActions(owner);
         return collapsed;
     }
 
-    private static SceneListState BuildSceneListState(
-        Guid? layoutId,
-        string name,
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<DisplaySnapshot> displays,
-        IReadOnlyList<string> folders,
-        IReadOnlyDictionary<string, string> folderColors,
-        IReadOnlySet<Guid> activeObjectIds,
-        string filter,
-        ObjectKind? kindFilter,
-        IReadOnlyList<SceneGroupSnapshot> sceneGroups)
+    private void DrawLayoutSectionActions(SceneListState owner)
     {
-        ILookup<Guid?, ObjectSnapshot> members = objects.ToLookup(static snapshot => snapshot.GroupId);
-        ILookup<string, PlacedTreeNode> groupRows = sceneGroups
-            .Select(group => BuildPlacedGroup(group, members[group.Id].ToArray(), activeObjectIds, filter, kindFilter))
-            .OfType<PlacedTreeNode>()
-            .ToLookup(static row => row.SceneGroup!.FolderPath, StringComparer.OrdinalIgnoreCase);
-        List<SceneItemSnapshot> rootItems = objects
-            .Where(static snapshot => !snapshot.GroupId.HasValue)
-            .Where(static snapshot => string.IsNullOrWhiteSpace(snapshot.FolderPath))
-            .Where(snapshot => SceneItemPresentation.MatchesObjectFilter(snapshot, activeObjectIds.Contains(snapshot.Id), filter, kindFilter))
-            .Cast<SceneItemSnapshot>()
-            .Concat(kindFilter.HasValue ? [] : SceneItemPresentation.FilterDisplays(displays, filter))
-            .OrderBy(static snapshot => snapshot.CreatedAtUtc)
-            .ToList();
-        var groupedObjects = objects
-            .Where(static snapshot => !string.IsNullOrWhiteSpace(snapshot.FolderPath))
-            .GroupBy(static snapshot => snapshot.FolderPath, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(
-                static group => group.Key,
-                static group => group.OrderBy(static snapshot => snapshot.CreatedAtUtc).ToList(),
-                StringComparer.OrdinalIgnoreCase);
-        var orderedFolders = ObjectFolderUtility.ExpandFolders(
-            folders.Concat(objects
-                .Where(static snapshot => !string.IsNullOrWhiteSpace(snapshot.FolderPath))
-                .Select(static snapshot => snapshot.FolderPath)).Concat(sceneGroups.Select(static group => group.FolderPath)));
-
-        if (!HierarchyIndex<string, string>.TryCreate(
-                orderedFolders,
-                static folder => folder,
-                ObjectFolderUtility.GetParentFolderPath,
-                string.Empty,
-                StringComparer.OrdinalIgnoreCase,
-                out HierarchyIndex<string, string> hierarchy,
-                out _))
-        {
-            return new SceneListState(layoutId, name, rootItems, [], folders, objects);
-        }
-
-        IReadOnlyDictionary<string, IReadOnlyList<ObjectSnapshot>> subtreeObjects =
-            hierarchy.CollectSubtreeValues(folder => groupedObjects.GetValueOrDefault(folder) ?? []);
-        ILookup<string, SceneGroupSnapshot> groupsByFolder = sceneGroups.ToLookup(static group => group.FolderPath, StringComparer.OrdinalIgnoreCase);
-        IReadOnlyDictionary<string, IReadOnlyList<SceneGroupSnapshot>> subtreeGroups =
-            hierarchy.CollectSubtreeValues(folder => groupsByFolder[folder].ToArray());
-        IReadOnlyList<PlacedTreeNode> rootFolders = hierarchy.Roots
-            .Select(folder => BuildFolder(folder, ancestorMatchesSearch: false))
-            .Where(static group => group is not null)
-            .Cast<PlacedTreeNode>()
-            .Concat(groupRows[string.Empty])
-            .ToArray();
-        return new SceneListState(layoutId, name, rootItems, rootFolders, folders, objects);
-
-        PlacedTreeNode? BuildFolder(string folder, bool ancestorMatchesSearch)
-        {
-            IReadOnlyList<ObjectSnapshot> directObjects = groupedObjects.GetValueOrDefault(folder) ?? [];
-            bool folderMatchesSearch = ancestorMatchesSearch
-                || string.IsNullOrWhiteSpace(filter)
-                || folder.Contains(filter, StringComparison.OrdinalIgnoreCase);
-            IReadOnlyList<ObjectSnapshot> visibleObjects = directObjects
-                .Where(static snapshot => !snapshot.GroupId.HasValue)
-                .Where(snapshot => SceneItemPresentation.MatchesObjectKindFilter(snapshot, kindFilter))
-                .Where(snapshot => folderMatchesSearch
-                    || SceneItemPresentation.MatchesObjectSearchFilter(snapshot, activeObjectIds.Contains(snapshot.Id), filter))
-                .ToArray();
-            IReadOnlyList<PlacedTreeNode> children = hierarchy.GetChildren(folder)
-                .Select(child => BuildFolder(child, folderMatchesSearch))
-                .Where(static child => child is not null)
-                .Cast<PlacedTreeNode>()
-                .Concat(groupRows[folder])
-                .ToArray();
-            bool includeEmptyFolder = !kindFilter.HasValue && folderMatchesSearch;
-            if (visibleObjects.Count == 0 && children.Count == 0 && !includeEmptyFolder)
+        SceneListRow.DrawContextActions(
+            selection: () => DrawChildSelection(owner),
+            clipboard: () =>
             {
-                return null;
-            }
-
-            IReadOnlyList<ObjectSnapshot> allObjects = subtreeObjects[folder];
-            int lockedCount = 0;
-            int activeCount = 0;
-            foreach (ObjectSnapshot snapshot in allObjects)
+                if (EditorContextMenu.DrawItem(FontAwesomeIcon.Paste, "Paste Objects", enabled: _sceneCommands.CanPasteSceneItems))
+                    _ = _sceneCommands.PasteObjectsFromClipboard(owner.LayoutId, ObjectPasteDestination.KeepOrganization);
+            },
+            organize: () =>
             {
-                lockedCount += snapshot.Locked ? 1 : 0;
-                activeCount += activeObjectIds.Contains(snapshot.Id) ? 1 : 0;
-            }
-
-            IReadOnlyList<SceneItemSnapshot> allItems = [.. allObjects, .. subtreeGroups[folder]];
-            bool hasItems = allItems.Count > 0;
-            bool allVisible = hasItems && allItems.All(static item => item.Visible);
-            bool allLocked = hasItems && allItems.All(static item => item.Locked);
-            string visibilityTooltip = allVisible ? "Hide folder objects" : "Show folder objects";
-
-            return new PlacedTreeNode(
-                layoutId,
-                folder,
-                ObjectFolderUtility.GetFolderName(folder),
-                ObjectFolderUtility.GetFolderColorValue(folderColors, folder),
-                allObjects,
-                visibleObjects,
-                children)
-            {
-                AllItems = allItems,
-                AllVisible = allVisible,
-                AllLocked = allLocked,
-                Detail = BuildPlacedObjectCountLabel(allObjects.Count, activeCount, lockedCount),
-                Actions =
-                [
-                    SceneListRow.FolderAction.Visibility($"placedFolderVisibility:{folder}", allVisible,
-                        hasItems ? visibilityTooltip : "Folder is empty", hasItems),
-                    new($"placedFolderLock:{folder}",
-                        allLocked ? FontAwesomeIcon.Lock : FontAwesomeIcon.Unlock,
-                        allLocked ? "Unlock folder objects" : "Lock folder objects",
-                        ThemeColors.AccentYellow, allLocked, hasItems),
-                ],
-            };
-        }
+                if (EditorContextMenu.DrawItem(FontAwesomeIcon.Plus, "Create Folder"))
+                    OpenCreateFolderDialog(owner.LayoutId);
+                if (EditorContextMenu.DrawItem(FontAwesomeIcon.ObjectGroup, "Create Group"))
+                    _ = _sceneCommands.TryCreateEmptyGroup(owner.LayoutId);
+            });
     }
 
-    private static PlacedTreeNode? BuildPlacedGroup(
-        SceneGroupSnapshot group,
-        ObjectSnapshot[] members,
-        IReadOnlySet<Guid> activeObjectIds,
-        string filter,
-        ObjectKind? kindFilter)
-    {
-        bool matches = string.IsNullOrWhiteSpace(filter) || group.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
-            || group.FolderPath.Contains(filter, StringComparison.OrdinalIgnoreCase);
-        List<ObjectSnapshot> visible = [];
-        int activeCount = 0;
-        int lockedCount = 0;
-        foreach (ObjectSnapshot member in members)
+    private SceneListRow.RowGeometry DrawSceneItem(Guid? layoutId, SceneListItem item, PlacedSceneList.RowOrder order,
+        SceneListRow.Metrics metrics, int depth)
+        => item.Snapshot switch
         {
-            bool active = activeObjectIds.Contains(member.Id);
-            activeCount += active ? 1 : 0;
-            lockedCount += member.Locked ? 1 : 0;
-            if (SceneItemPresentation.MatchesObjectFilter(member, active, matches ? string.Empty : filter, kindFilter))
-                visible.Add(member);
-        }
-
-        if (visible.Count == 0 && (members.Length > 0 || kindFilter.HasValue || !matches))
-            return null;
-
-        return new PlacedTreeNode(group.LayoutId, group.Id.ToString("N"), group.Name, string.Empty, members, visible, [])
-        {
-            Id = $"{group.LayoutId?.ToString("N") ?? "standalone"}:group:{group.Id:N}",
-            SceneGroup = group,
-            AllItems = [.. members, group],
-            AllVisible = group.Visible,
-            AllLocked = group.Locked,
-            Detail = BuildPlacedObjectCountLabel(members.Length, activeCount, lockedCount),
+            DisplaySnapshot display => _sceneItems.DrawDisplayListEntry(display, order.Items, metrics),
+            ObjectSnapshot snapshot => _sceneItems.DrawPlacedObjectCard(snapshot, _list.ActiveObjectIds.Contains(snapshot.Id),
+                order.Items, metrics, depth),
+            _ => _environmentControls.DrawRow(layoutId, item.Environment!, metrics, order.Environments, depth),
         };
-    }
-
-    private void DrawSceneRootItem(
-        SceneItemSnapshot item,
-        IReadOnlySet<Guid> activeObjectIds,
-        IReadOnlyList<Guid> selectableRowOrder,
-        SceneListRow.Metrics rowMetrics)
-    {
-        switch (item)
-        {
-            case DisplaySnapshot display:
-                _sceneItems.DrawDisplayListEntry(display, selectableRowOrder, rowMetrics);
-                return;
-            case ObjectSnapshot snapshot:
-                bool isActive = activeObjectIds.Contains(snapshot.Id);
-                _ = _sceneItems.DrawPlacedObjectCard(
-                    snapshot,
-                    isActive,
-                    _interaction.Selection.Contains(snapshot.Id),
-                    selectableRowOrder,
-                    rowMetrics);
-                return;
-            default:
-                return;
-        }
-    }
 
     private void OpenCreateFolderDialog(Guid? layoutId, string? parentFolderPath = null)
     {
@@ -749,10 +415,7 @@ internal sealed class SceneWorkspace
             return "Choose a different folder name.";
         }
 
-        if (_sceneView.GetPlacedFolders(layoutId).Any(folder => string.Equals(
-                folder,
-                folderPath,
-                StringComparison.OrdinalIgnoreCase)))
+        if (_sceneView.GetPlacedFolders(layoutId).Contains(folderPath, StringComparer.OrdinalIgnoreCase))
         {
             return "A folder with this name already exists here.";
         }
@@ -760,18 +423,15 @@ internal sealed class SceneWorkspace
         return null;
     }
 
-    private SceneListRow.FolderResult DrawPlacedTreeRow(
-        PlacedTreeNode group,
-        SceneListRow.Metrics rowMetrics,
-        bool collapsed,
-        int depth)
+    private SceneListRow.RowGeometry DrawPlacedTree(PlacedTreeNode group, PlacedSceneList.RowOrder rowOrder,
+        SceneListRow.Metrics rowMetrics, int depth)
     {
+        bool collapsed = _list.IsCollapsed(group);
         SceneListRow.FolderResult result;
 
-        if (group.SceneGroup is { } sceneGroup)
+        if (group.SceneGroup is not null)
         {
-            result = _sceneItems.DrawGroupRow(sceneGroup, group.Detail, group.AllObjects.Count,
-                _activeItems.ContainsKey(sceneGroup.Id), rowMetrics, collapsed, _selectableSceneRowOrder ?? [], depth);
+            result = _sceneItems.DrawGroupRow(group, rowMetrics, rowOrder.Items, collapsed, depth);
         }
         else
         {
@@ -783,50 +443,75 @@ internal sealed class SceneWorkspace
                     ? group.Detail
                     : string.Empty,
                 Accent = group.Accent,
-                ChildCount = group.AllObjects.Count,
+                ChildCount = group.MemberCount,
                 Collapsed = collapsed,
             };
             result = _sceneListRow.DrawFolder(
                 folder, rowMetrics, (Workspace: this, Group: group),
                 static context => context.Workspace.DrawPlacedFolderContextMenu(context.Group),
                 group.Actions,
-                leftInset: depth == 0 ? null : rowMetrics.ChildInset * depth,
-                rightInset: depth == 0 ? null : rowMetrics.ChildRightInset);
+                depth: depth);
         }
 
         if (result.Collapsed != collapsed)
         {
-            TogglePlacedTreeNodeCollapsed(group);
+            _list.Toggle(group);
         }
 
         if (result.ClickedAction == 0)
         {
-            _ = _sceneCommands.TrySetSceneItemsVisibleWithHistory(group.AllItems, !group.AllVisible);
+            _ = _sceneCommands.TrySetSceneItemsVisibleWithHistory(group.GetActionItems(), !group.AllVisible);
         }
         else if (result.ClickedAction == 1)
         {
-            _ = _sceneCommands.TrySetSceneItemsLockedWithHistory(group.AllItems, !group.AllLocked);
+            _ = _sceneCommands.TrySetSceneItemsLockedWithHistory(group.GetActionItems(), !group.AllLocked);
         }
 
-        return result;
+        if (!result.Collapsed)
+        {
+            SceneListRow.DrawFolderChildren(group.VisibleItems, group.Children, rowMetrics, group.Accent, depth,
+                (Workspace: this, LayoutId: group.LayoutId, Order: rowOrder, Metrics: rowMetrics),
+                static (item, childDepth, context) => context.Workspace.DrawSceneItem(context.LayoutId, item, context.Order, context.Metrics, childDepth),
+                static (child, childDepth, context) => context.Workspace.DrawPlacedTree(child, context.Order, context.Metrics, childDepth));
+        }
+
+        return result.Geometry;
     }
 
     private void DrawPlacedFolderContextMenu(PlacedTreeNode group)
     {
-        SceneSelectionMenu.DrawChildren(_interaction, group.AllObjects);
+        SceneListRow.DrawContextActions(
+            selection: () => SceneSelectionMenu.DrawChildren(_interaction.Selection, group.AllObjects,
+                    ObjectFolderUtility.EnvironmentsInFolder(_sceneView.GetPlacedEnvironments(group.LayoutId), group.FolderKey)
+                        .Select(entry => (group.LayoutId, entry))),
+            clipboard: () => DrawFolderClipboardActions(group),
+            organize: () => DrawFolderOrganization(group),
+            removal: () =>
+            {
+                if (EditorContextMenu.DrawItem(
+                        FontAwesomeIcon.Unlink,
+                        "Dissolve Folder",
+                        color: ThemeColors.DimRed))
+                {
+                    _ = _sceneCommands.TryDissolveFolderWithHistory(group.LayoutId, group.FolderKey);
+                }
+            });
+    }
 
-        EditorContextMenu.DrawSeparator();
+    private void DrawFolderClipboardActions(PlacedTreeNode group)
+    {
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.Copy, "Copy Folder"))
         {
-            _ = _objectClipboard.CopyFolder(group.LayoutId, group.FolderKey, group.AllItems);
+            _ = _sceneCommands.CopyPlacedFolder(group.LayoutId, group.FolderKey, cut: false);
         }
 
-        if (EditorContextMenu.DrawItem(FontAwesomeIcon.Cut, "Cut Folder"))
+        if (EditorContextMenu.DrawItem(FontAwesomeIcon.Cut, "Cut Folder", enabled: !group.HasLockedEnvironment,
+                tooltip: group.HasLockedEnvironment ? "Unlock the Environments in this folder before cutting it." : null))
         {
-            _ = _sceneCommands.TryCutPlacedFolderToClipboard(group.LayoutId, group.FolderKey, group.AllObjects);
+            _ = _sceneCommands.CopyPlacedFolder(group.LayoutId, group.FolderKey, cut: true);
         }
 
-        bool canPasteIntoFolder = _objectClipboard.CanPasteObjects();
+        bool canPasteIntoFolder = _sceneCommands.CanPasteSceneItems;
         if (EditorContextMenu.DrawItem(
                 FontAwesomeIcon.Paste,
                 "Paste into Folder",
@@ -837,15 +522,16 @@ internal sealed class SceneWorkspace
         {
             _ = _sceneCommands.PasteObjectsFromClipboard(group.LayoutId, ObjectPasteDestination.Folder(group.FolderKey));
         }
+    }
 
-        EditorContextMenu.DrawSeparator();
-
+    private void DrawFolderOrganization(PlacedTreeNode group)
+    {
         if (EditorContextMenu.DrawItem(
                 FontAwesomeIcon.LayerGroup,
                 "Save Folder to Library",
-                enabled: _sceneCommands.TryGetPrefabSaveContext(group.AllObjects.Count, out _)))
+                enabled: _sceneCommands.TryGetPrefabSaveContext(group.MemberCount, out _)))
         {
-            _libraryDialogs.OpenSaveLibraryPrefabDialog(group.LayoutId, group.FolderKey, group.DisplayLabel, group.AllObjects.Count);
+            _libraryDialogs.OpenSaveLibraryPrefabDialog(group);
         }
 
         DrawPlacedFolderMoveMenu(group);
@@ -861,115 +547,12 @@ internal sealed class SceneWorkspace
             OpenRenameFolderDialog(group.LayoutId, group.FolderKey);
         }
 
-        EditorContextMenu.DrawSeparator();
-        if (EditorContextMenu.DrawItem(
-                FontAwesomeIcon.Unlink,
-                "Dissolve Folder",
-                color: ThemeColors.DimRed))
-        {
-            _ = _sceneCommands.TryDissolveFolderWithHistory(group.LayoutId, group.FolderKey);
-        }
-
         EditorContextMenu.DrawSectionLabel("Folder Color");
         if (FolderColorPicker.Draw($"placedFolderColor:{group.FolderKey}", group.ColorValue) is { } colorValue
          && _sceneCommands.TrySetFolderColorWithHistory(group.LayoutId, group.FolderKey, colorValue))
         {
             ImGui.CloseCurrentPopup();
         }
-    }
-
-    private void DrawPlacedTree(
-        PlacedTreeNode group,
-        IReadOnlySet<Guid> activeObjectIds,
-        IReadOnlyList<Guid> selectableRowOrder,
-        SceneListRow.Metrics rowMetrics,
-        int depth)
-    {
-        SceneListRow.FolderResult row = DrawPlacedTreeRow(
-            group,
-            rowMetrics,
-            IsPlacedTreeNodeCollapsed(group),
-            depth);
-        if (row.Collapsed || group.VisibleObjects.Count == 0 && group.Children.Count == 0)
-        {
-            return;
-        }
-
-        DrawPlacedTreeChildren(
-            group,
-            activeObjectIds,
-            selectableRowOrder,
-            rowMetrics,
-            depth);
-    }
-
-    private void DrawPlacedTreeChildren(
-        PlacedTreeNode group,
-        IReadOnlySet<Guid> activeObjectIds,
-        IReadOnlyList<Guid> selectableRowOrder,
-        SceneListRow.Metrics rowMetrics,
-        int depth)
-        => SceneListRow.DrawFolderChildren(
-            group.VisibleObjects, group.Children, rowMetrics,
-            group.Accent, depth, rowMetrics.ItemHeight,
-            (Workspace: this, Active: activeObjectIds, Order: selectableRowOrder, Metrics: rowMetrics),
-            static (snapshot, childDepth, context) => context.Workspace._sceneItems.DrawPlacedObjectCard(snapshot,
-                context.Active.Contains(snapshot.Id), context.Workspace._interaction.Selection.Contains(snapshot.Id),
-                context.Order, context.Metrics, context.Metrics.ChildInset * childDepth, context.Metrics.ChildRightInset),
-            static (child, childDepth, context) => context.Workspace.DrawPlacedTreeRow(child, context.Metrics,
-                context.Workspace.IsPlacedTreeNodeCollapsed(child), childDepth),
-            static (child, childDepth, context) => context.Workspace.DrawPlacedTreeChildren(child, context.Active, context.Order, context.Metrics, childDepth));
-
-    private IReadOnlyList<Guid> BuildSelectableSceneRowOrder(SceneListState listState)
-    {
-        var itemIds = new List<Guid>(listState.RootItems.Count);
-        foreach (SceneItemSnapshot item in listState.RootItems)
-        {
-            if (!item.Locked)
-            {
-                itemIds.Add(item.Id);
-            }
-        }
-
-        foreach (PlacedTreeNode group in listState.RootNodes)
-        {
-            AddSelectableTreeItems(group, itemIds);
-        }
-
-        return itemIds;
-    }
-
-    private void AddSelectableTreeItems(PlacedTreeNode group, ICollection<Guid> itemIds)
-    {
-        if (group.SceneGroup is { Locked: false } sceneGroup)
-            itemIds.Add(sceneGroup.Id);
-        if (IsPlacedTreeNodeCollapsed(group))
-        {
-            return;
-        }
-
-        foreach (ObjectSnapshot snapshot in group.VisibleObjects.Where(static snapshot => !snapshot.Locked))
-        {
-            itemIds.Add(snapshot.Id);
-        }
-
-        foreach (PlacedTreeNode child in group.Children)
-        {
-            AddSelectableTreeItems(child, itemIds);
-        }
-    }
-
-    private static string BuildPlacedObjectCountLabel(int objectCount, int activeCount, int lockedCount)
-    {
-        var placedLabel = objectCount == 1 ? "1 placed" : $"{objectCount} placed";
-        var activeLabel = activeCount == 1 ? "1 active" : $"{activeCount} active";
-        if (lockedCount == 0)
-        {
-            return $"{placedLabel} | {activeLabel}";
-        }
-
-        var lockedLabel = lockedCount == 1 ? "1 locked" : $"{lockedCount} locked";
-        return $"{placedLabel} | {activeLabel} | {lockedLabel}";
     }
 
     private void DrawPlacedFolderMoveMenu(PlacedTreeNode group)
@@ -988,17 +571,7 @@ internal sealed class SceneWorkspace
             .ToArray();
         string currentParent = ObjectFolderUtility.GetParentFolderPath(group.FolderKey);
         string folderName = ObjectFolderUtility.GetFolderName(group.FolderKey);
-        FolderSelectionMenu.Draw(
-            folders,
-            currentParent.Length == 0,
-            folder => string.Equals(folder, currentParent, StringComparison.OrdinalIgnoreCase),
-            static folder => folder,
-            ObjectFolderUtility.GetParentFolderPath,
-            ObjectFolderUtility.GetFolderName,
-            () => _ = _sceneCommands.TryRenameFolderWithHistory(group.LayoutId, group.FolderKey, folderName),
-            folder => _ = _sceneCommands.TryRenameFolderWithHistory(
-                group.LayoutId,
-                group.FolderKey,
-                ObjectFolderUtility.CombineFolderPath(folder, folderName)));
+        FolderSelectionMenu.DrawPaths(folders, currentParent, folder => _sceneCommands.TryRenameFolderWithHistory(
+            group.LayoutId, group.FolderKey, ObjectFolderUtility.CombineFolderPath(folder, folderName)));
     }
 }

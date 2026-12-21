@@ -2,10 +2,17 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using Intoner.Objects.Api;
+using Intoner.Objects.Assets;
 using Intoner.Objects.Runtime;
 using Intoner.Objects.Utils;
 using Intoner.Utils;
+using Lumina.Excel;
+using Microsoft.Extensions.Logging;
 using System.Diagnostics.CodeAnalysis;
+using PlaceName = Lumina.Excel.Sheets.PlaceName;
+using TerritoryType = Lumina.Excel.Sheets.TerritoryType;
+using Weather = Lumina.Excel.Sheets.Weather;
+using WeatherRate = Lumina.Excel.Sheets.WeatherRate;
 using World = Lumina.Excel.Sheets.World;
 using WorldDCGroupType = Lumina.Excel.Sheets.WorldDCGroupType;
 
@@ -13,13 +20,19 @@ namespace Intoner.Scene;
 
 internal sealed class SceneLocationService : ISceneLocationService, IDisposable
 {
-    private readonly IDataManager _gameData;
-    private readonly IClientState _clientState;
-    private readonly ICondition _condition;
-    private readonly IFramework _framework;
-    private readonly IPlayerState _playerState;
+    private readonly ILogger<SceneLocationService> _logger;
+    private readonly IDataManager                  _gameData;
+    private readonly IClientState                  _clientState;
+    private readonly ICondition                    _condition;
+    private readonly IFramework                    _framework;
+    private readonly IPlayerState                  _playerState;
+
     private readonly Dictionary<ushort, SceneWorldInfo> _worlds = [];
     private readonly Dictionary<uint, string> _dataCenters = [];
+    private readonly Dictionary<byte, SceneWeatherInfo> _weather = [];
+    private readonly Dictionary<(string Path, uint Rate), Task<TerritoryWeather>> _territoryWeather = [];
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly Lazy<IReadOnlyList<SceneTerritoryInfo>> _territories;
 
     private volatile uint _observedTerritoryId;
     private bool _locationInvalidationScheduled;
@@ -33,28 +46,36 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
         IClientState clientState,
         ICondition condition,
         IFramework framework,
-        IPlayerState playerState)
+        IPlayerState playerState,
+        ILogger<SceneLocationService> logger)
     {
-        _gameData = gameData;
+        _logger      = logger;
+        _gameData    = gameData;
         _clientState = clientState;
-        _condition = condition;
-        _framework = framework;
+        _condition   = condition;
+        _framework   = framework;
         _playerState = playerState;
+
         PublicWorlds = BuildWorldCatalog();
+        _territories = new(BuildTerritoryCatalog);
 
         _condition.ConditionChange += HandleConditionChange;
         _clientState.TerritoryChanged += HandleTerritoryChanged;
         _clientState.Login += HandleLogin;
         _clientState.Logout += HandleLogout;
-        _ = _framework.RunOnTick(PublishInitialLocation, delayTicks: 1);
+        _ = _framework.RunOnTick(PublishInitialLocation, delayTicks: 1, cancellationToken: _shutdown.Token);
     }
 
     public event Action? TransitionStarted;
     public event Action? LocationInvalidated;
 
+    private bool CanReadLocation => !_disposed && !_isLoggingOut && _clientState.IsLoggedIn;
+
     public uint ObservedTerritoryId => _observedTerritoryId;
 
     public IReadOnlyList<SceneWorldInfo> PublicWorlds { get; }
+
+    public IReadOnlyList<SceneTerritoryInfo> Territories => _territories.Value;
 
     public bool TryResolveWorld(ushort worldId, [NotNullWhen(true)] out SceneWorldInfo? world)
         => _worlds.TryGetValue(worldId, out world);
@@ -94,6 +115,61 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
     public ObjectTerritoryMetadata GetTerritoryMetadata(uint territoryId)
         => ObjectTerritoryMetadata.FromId(territoryId, _gameData);
 
+    public SceneWeatherInfo GetWeather(byte weatherId)
+    {
+        lock (_weather)
+        {
+            if (_weather.TryGetValue(weatherId, out var cached))
+                return cached;
+
+            if (_gameData.GetExcelSheet<Weather>(_gameData.Language)?.TryGetRow(weatherId, out Weather weather) == true
+                && weather.Name.ToString() is { Length: > 0 } weatherName)
+                return _weather[weatherId] = new(weatherId, weatherName, (uint)weather.Icon);
+
+            return _weather[weatherId] = new(weatherId, $"Weather #{weatherId}", 0);
+        }
+    }
+
+    public Task<TerritoryWeather> GetTerritoryWeatherAsync(uint territoryId)
+    {
+        if (_gameData.GetExcelSheet<TerritoryType>(_gameData.Language)?.TryGetRow(territoryId, out var territory) != true
+            || territory.WeatherRate.ValueNullable is not WeatherRate rate)
+            return Task.FromResult(TerritoryWeather.Empty);
+
+        string path = GameDataAssetPathUtility.BuildTerritoryLayoutPath(territory.Bg.ExtractText());
+        if (path.Length == 0)
+            return Task.FromResult(TerritoryWeather.Empty);
+
+        lock (_territoryWeather)
+        {
+            if (_disposed)
+                return Task.FromResult(TerritoryWeather.Empty);
+
+            var key = (path, rate.RowId);
+            if (!_territoryWeather.TryGetValue(key, out var task) || task is { IsCompletedSuccessfully: true, Result.ShouldRetry: true })
+                _territoryWeather[key] = task = LoadWeatherAsync(path, rate, _shutdown.Token);
+
+            return task;
+        }
+    }
+
+    private async Task<TerritoryWeather> LoadWeatherAsync(string path, WeatherRate rate, CancellationToken token)
+    {
+        try
+        {
+            return await TerritoryWeather.LoadAsync(_gameData, path, rate, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return TerritoryWeather.Empty;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "could not load weather for {Layout}", path);
+            return new([], 0) { RetryAt = Environment.TickCount64 + (long)ObjectAssetFileUtility.AssetReadRetryDelay.TotalMilliseconds };
+        }
+    }
+
     public SceneCreationContext GetCurrentCreationContext()
         => FrameworkThreadUtility.Run(_framework, BuildCurrentCreationContext);
 
@@ -102,12 +178,16 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_territoryWeather)
         {
-            return;
+            if (_disposed)
+                return;
+
+            _disposed = true;
         }
 
-        _disposed = true;
+        _shutdown.Cancel();
+        _shutdown.Dispose();
         _observedTerritoryId = 0;
         _condition.ConditionChange -= HandleConditionChange;
         _clientState.TerritoryChanged -= HandleTerritoryChanged;
@@ -123,7 +203,7 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
 
     private unsafe SceneLocationScope BuildCurrentLocationScope()
     {
-        if (_isTransitioning || IsBetweenAreas())
+        if (!CanReadLocation || _isTransitioning || IsBetweenAreas())
         {
             return default;
         }
@@ -179,6 +259,30 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
             wardId,
             houseId,
             roomId);
+    }
+
+    private IReadOnlyList<SceneTerritoryInfo> BuildTerritoryCatalog()
+    {
+        if (_gameData.GetExcelSheet<TerritoryType>(_gameData.Language) is not { } territories)
+            return [];
+
+        ExcelSheet<PlaceName>? placeNames = _gameData.GetExcelSheet<PlaceName>(_gameData.Language);
+        List<SceneTerritoryInfo> catalog = [];
+
+        foreach (TerritoryType territory in territories)
+        {
+            if (territory.RowId == 0)
+                continue;
+
+            string name = ObjectTerritoryMetadata.GetDisplayName(territory, placeNames);
+
+            if (!string.IsNullOrWhiteSpace(name))
+                catalog.Add(new(territory.RowId, name));
+        }
+
+        return catalog.OrderBy(static territory => territory.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(static territory => territory.Id)
+            .ToArray();
     }
 
     private IReadOnlyList<SceneWorldInfo> BuildWorldCatalog()
@@ -268,7 +372,7 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
         }
 
         _locationInvalidationScheduled = true;
-        _ = _framework.RunOnTick(PublishLocationInvalidation, delayTicks: 1);
+        _ = _framework.RunOnTick(PublishLocationInvalidation, delayTicks: 1, cancellationToken: _shutdown.Token);
     }
 
     private void PublishLocationInvalidation()
@@ -287,7 +391,7 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
     private void HandleLogin()
     {
         _isLoggingOut = false;
-        _ = _framework.RunOnTick(PublishObservedTerritory, delayTicks: 1);
+        _ = _framework.RunOnTick(PublishObservedTerritory, delayTicks: 1, cancellationToken: _shutdown.Token);
     }
 
     private void HandleLogout(int type, int code)
@@ -301,7 +405,7 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
 
     private void PublishObservedTerritory()
     {
-        if (_disposed || _isLoggingOut || !_clientState.IsLoggedIn)
+        if (!CanReadLocation)
         {
             _observedTerritoryId = 0;
             return;
@@ -316,7 +420,7 @@ internal sealed class SceneLocationService : ISceneLocationService, IDisposable
         if (_observedTerritoryId == 0 && !_territoryRetryScheduled && !_isTransitioning && !IsBetweenAreas())
         {
             _territoryRetryScheduled = true;
-            _ = _framework.RunOnTick(RetryObservedTerritory, delay: TimeSpan.FromMilliseconds(250));
+            _ = _framework.RunOnTick(RetryObservedTerritory, delay: TimeSpan.FromMilliseconds(250), cancellationToken: _shutdown.Token);
         }
     }
 

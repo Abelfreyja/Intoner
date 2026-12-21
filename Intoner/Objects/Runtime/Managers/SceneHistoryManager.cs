@@ -61,7 +61,6 @@ internal sealed class SceneHistoryStep
 
     public SceneHistoryEntry ToEntry(int stateIndex)
         => new(stateIndex, Kind, Title, CheckpointLabel, RecordedAtUtc);
-
 }
 
 /// <summary> provides shared labels for scene history description </summary>
@@ -173,6 +172,27 @@ internal abstract class SceneHistoryActionBase : ISceneHistoryAction
     protected abstract SceneHistoryResult RevertCore();
 }
 
+/// <summary> rechecks undo or redo availability when the state used for validation changes </summary>
+internal abstract class RevisionCheckedHistoryAction<TRevision>(string title, SceneHistoryKind kind) : SceneHistoryActionBase(title, kind)
+    where TRevision : struct, IEquatable<TRevision>
+{
+    private (TRevision Revision, bool Apply, SceneHistoryResult Result)? _validation;
+
+    protected abstract TRevision Revision { get; }
+    protected abstract SceneHistoryResult Check(bool apply);
+
+    public sealed override SceneHistoryResult Validate(bool apply)
+    {
+        TRevision revision = Revision;
+        if (_validation is { } cached && cached.Apply == apply && revision.Equals(cached.Revision))
+            return cached.Result;
+
+        SceneHistoryResult result = Check(apply);
+        _validation = (revision, apply, result);
+        return result;
+    }
+}
+
 /// <summary> manages scene undo, redo, checkpoints, and timeline navigation </summary>
 internal interface ISceneHistoryManager
 {
@@ -196,7 +216,8 @@ internal interface ISceneHistoryManager
 
     /// <summary> applies a history action and stores it in undo history </summary>
     /// <param name="action">the history action to apply</param>
-    void Apply(ISceneHistoryAction action);
+    /// <returns>true when the change was applied and recorded</returns>
+    bool Apply(ISceneHistoryAction action);
 
     /// <summary> records a history action that has already been applied live </summary>
     /// <param name="action">the completed history action to store</param>
@@ -322,7 +343,7 @@ internal sealed class SceneHistoryManager : ISceneHistoryManager
         return Validate(_historySteps[index].Action!, apply: !undo);
     }
 
-    public void Apply(ISceneHistoryAction action)
+    public bool Apply(ISceneHistoryAction action)
     {
         using Lock.Scope scope = _stateLock.EnterScope();
         EnsureIdle();
@@ -340,6 +361,8 @@ internal sealed class SceneHistoryManager : ISceneHistoryManager
                 LastResult = SceneHistoryResult.RecoveryRequired($"{result.Message} Recover the workspace and clear history before trying again.");
                 _recoveryFailure = LastResult;
             }
+
+            return result.IsSuccess;
         }
         finally
         {

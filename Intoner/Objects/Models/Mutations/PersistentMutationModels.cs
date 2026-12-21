@@ -1,4 +1,12 @@
+using System.Runtime.InteropServices;
+
 namespace Intoner.Objects.Models;
+
+[StructLayout(LayoutKind.Auto)]
+internal readonly record struct ObjectRevisionSnapshot(
+    long SceneRevision,
+    long PersistentSceneRevision,
+    long SavedLayoutsRevision);
 
 internal enum PersistentMutationStatus
 {
@@ -16,12 +24,18 @@ internal readonly record struct PersistentMutationResult(
     bool IsAccepted,
     Guid? EntityId = null,
     string Message = "",
-    long SceneRevision = 0,
-    long PersistentRevision = 0,
-    long SavedLayoutsRevision = 0)
+    ObjectRevisionSnapshot? Revisions = null)
 {
     public bool IsSuccess
         => Status == PersistentMutationStatus.Success;
+
+    public static PersistentMutationResult? CheckRevision(long expected, long current, string? name = null)
+    {
+        if (expected <= 0)
+            return Failed(PersistentMutationStatus.InvalidRequest, $"expected {name ?? "revision"} must be positive");
+
+        return expected == current ? null : Failed(PersistentMutationStatus.Conflict, $"{name ?? "persistent scene revision"} has changed");
+    }
 
     public static PersistentMutationResult Success(Guid? entityId = null)
         => new(PersistentMutationStatus.Success, true, entityId);
@@ -31,15 +45,4 @@ internal readonly record struct PersistentMutationResult(
 
     public static PersistentMutationResult AcceptedRuntimeFailure(Guid? entityId, string message)
         => new(PersistentMutationStatus.RuntimeApplyFailed, true, entityId, message);
-
-    public PersistentMutationResult WithRevisions(
-        long sceneRevision,
-        long persistentRevision,
-        long savedLayoutsRevision)
-        => this with
-        {
-            SceneRevision = sceneRevision,
-            PersistentRevision = persistentRevision,
-            SavedLayoutsRevision = savedLayoutsRevision,
-        };
 }

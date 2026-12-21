@@ -27,11 +27,7 @@ internal sealed unsafe class LightObjectRuntime : DrawObjectRuntime
     public override bool NeedsFrameworkUpdates
         => true;
 
-    public override nint Address
-        => (nint)_light;
-
-    protected override DrawObject* DrawObjectPointer
-        => _light != null ? (DrawObject*)_light : null;
+    protected override DrawObject* DrawObjectPointer => (DrawObject*)_light;
 
     internal LightObjectRuntime(
         IFramework framework,
@@ -72,8 +68,8 @@ internal sealed unsafe class LightObjectRuntime : DrawObjectRuntime
         drawObject->UpdateMaterials();
     }
 
-    protected override bool CanResolveDrawObjectBounds(DrawObject* drawObject)
-        => drawObject != null && _light != null && _light->RenderLight != null;
+    public override ObjectRuntimeBounds GetBounds()
+        => _light != null && _light->RenderLight != null ? base.GetBounds() : default;
 
     public override void AppendSelectionDraws(SceneSelectionCollector collector)
     {

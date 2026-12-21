@@ -10,6 +10,8 @@ namespace Intoner.UI.Tooltips;
 [StructLayout(LayoutKind.Auto)]
 internal readonly record struct IntonerTooltipOptions
 {
+    public static readonly IntonerTooltipOptions Compact = new() { MaxWidth = 260f };
+
     public Vector4? Accent { get; init; }
     public Vector4? TitleColor { get; init; }
     public Vector4? Background { get; init; }
@@ -52,6 +54,12 @@ internal static class IntonerTooltip
         }
 
         return new SuppressionScope(suppress);
+    }
+
+    public static void Attach(Action drawTooltip, ImGuiHoveredFlags hoverFlags = ImGuiHoveredFlags.AllowWhenDisabled)
+    {
+        if (!IsSuppressed && ImGui.IsItemHovered(hoverFlags))
+            drawTooltip();
     }
 
     public static void Attach(

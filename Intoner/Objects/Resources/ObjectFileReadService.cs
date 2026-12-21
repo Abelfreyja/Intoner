@@ -58,22 +58,23 @@ internal sealed unsafe class ObjectFileReadService : IDisposable
         ulong HandleCrc64);
 
     private readonly ILogger<ObjectFileReadService> _logger;
-    private readonly ObjectResourceLoadScope _loadScope;
-    private readonly ObjectResourceTracker _resourceTracker;
-    private readonly IObjectMemoryResourceService _memoryResourceService;
-    private readonly ObjectTextureLodService _lodService;
-    private readonly ObjectResourceReadBindings _readBindings;
+    private readonly ObjectResourceLoadScope        _loadScope;
+    private readonly ObjectResourceTracker          _resourceTracker;
+    private readonly IObjectMemoryResourceService   _memoryResourceService;
+    private readonly ObjectTextureLodService        _lodService;
+    private readonly ObjectResourceReadBindings     _readBindings;
 
-    private readonly ObjectResourceCreateFileHook _createFileHook;
+    private readonly ObjectResourceCreateFileHook     _createFileHook;
     private readonly ThreadLocal<ActiveLocalFileJob?> _activeLocalFileJob = new(static () => default);
-    private readonly InteropHookCollection _hooks;
+    private readonly InteropHookCollection            _hooks;
 
-    private readonly Hook<ClientFileThread.Delegates.DoFileJob>? _fileJobHook;
-    private readonly Hook<CheckFileStateDelegate>? _checkFileStateHook;
-    private readonly Hook<LoadMdlFileExternDelegate>? _loadMdlFileExternHook;
-    private readonly Hook<TextureOnLoadDelegate>? _textureOnLoadHook;
+    private readonly Hook<ClientFileThread.Delegates.DoFileJob>?         _fileJobHook;
+    private readonly Hook<CheckFileStateDelegate>?                       _checkFileStateHook;
+    private readonly Hook<LoadMdlFileExternDelegate>?                    _loadMdlFileExternHook;
+    private readonly Hook<TextureOnLoadDelegate>?                        _textureOnLoadHook;
     private readonly Hook<ObjectResourceReadBindings.LoadSoundDelegate>? _soundOnLoadHook;
-    private readonly ClientFileThread.Delegates.DoFileJob? _readFile;
+    private readonly ClientFileThread.Delegates.DoFileJob?               _readFile;
+
     private readonly DisposalState _disposeState = new();
 
     public ObjectFileReadService(
@@ -86,51 +87,55 @@ internal sealed unsafe class ObjectFileReadService : IDisposable
         IGameInteropProvider gameInteropProvider,
         ISigScanner sigScanner)
     {
-        _logger = logger;
-        _loadScope = loadScope;
-        _resourceTracker = resourceTracker;
+        _logger                = logger;
+        _loadScope             = loadScope;
+        _resourceTracker       = resourceTracker;
         _memoryResourceService = memoryResourceService;
-        _lodService = lodService;
-        _readBindings = readBindings;
-        _hooks = new InteropHookCollection(logger);
+        _lodService            = lodService;
+        _readBindings          = readBindings;
+        _hooks                 = new InteropHookCollection(logger);
+
         try
         {
             _createFileHook = new ObjectResourceCreateFileHook(gameInteropProvider, logger);
 
-            _fileJobHook = _hooks.Add(InteropHookUtility.CreateHookFromAddress<ClientFileThread.Delegates.DoFileJob>(
-                _logger,
-                gameInteropProvider,
-                IntonerSignatures.ResourceFileJob,
-                FileJobDetour));
-            _checkFileStateHook = _hooks.Add(InteropHookUtility.CreateHook<CheckFileStateDelegate>(
-                _logger,
-                gameInteropProvider,
-                sigScanner,
-                IntonerSignatures.ResourceCheckFileState,
-                CheckFileStateDetour));
-            _loadMdlFileExternHook = _hooks.Add(InteropHookUtility.CreateHook<LoadMdlFileExternDelegate>(
-                _logger,
-                gameInteropProvider,
-                sigScanner,
-                IntonerSignatures.ResourceLoadMdlFileExtern,
-                LoadMdlFileExternDetour));
-            _textureOnLoadHook = _hooks.Add(InteropHookUtility.CreateHook<TextureOnLoadDelegate>(
-                _logger,
-                gameInteropProvider,
-                sigScanner,
-                IntonerSignatures.ResourceTextureOnLoad,
-                TextureOnLoadDetour));
-            _soundOnLoadHook = _hooks.Add(InteropHookUtility.CreateHook<ObjectResourceReadBindings.LoadSoundDelegate>(
-                _logger,
-                gameInteropProvider,
-                sigScanner,
-                IntonerSignatures.ResourceSoundOnLoad,
-                SoundOnLoadDetour));
+            lock (_hooks.RegistrationLock)
+            {
+                _fileJobHook           = _hooks.Add(InteropHookUtility.CreateHookFromAddress<ClientFileThread.Delegates.DoFileJob>(
+                    _logger,
+                    gameInteropProvider,
+                    IntonerSignatures.ResourceFileJob,
+                    FileJobDetour));
+                _checkFileStateHook    = _hooks.Add(InteropHookUtility.CreateHook<CheckFileStateDelegate>(
+                    _logger,
+                    gameInteropProvider,
+                    sigScanner,
+                    IntonerSignatures.ResourceCheckFileState,
+                    CheckFileStateDetour));
+                _loadMdlFileExternHook = _hooks.Add(InteropHookUtility.CreateHook<LoadMdlFileExternDelegate>(
+                    _logger,
+                    gameInteropProvider,
+                    sigScanner,
+                    IntonerSignatures.ResourceLoadMdlFileExtern,
+                    LoadMdlFileExternDetour));
+                _textureOnLoadHook     = _hooks.Add(InteropHookUtility.CreateHook<TextureOnLoadDelegate>(
+                    _logger,
+                    gameInteropProvider,
+                    sigScanner,
+                    IntonerSignatures.ResourceTextureOnLoad,
+                    TextureOnLoadDetour));
+                _soundOnLoadHook       = _hooks.Add(InteropHookUtility.CreateHook<ObjectResourceReadBindings.LoadSoundDelegate>(
+                    _logger,
+                    gameInteropProvider,
+                    sigScanner,
+                    IntonerSignatures.ResourceSoundOnLoad,
+                    SoundOnLoadDetour));
 
-            _readFile = InteropHookUtility.CreateDelegate<ClientFileThread.Delegates.DoFileJob>(
-                _logger,
-                sigScanner,
-                IntonerSignatures.ResourceReadFile);
+                _readFile = InteropHookUtility.CreateDelegate<ClientFileThread.Delegates.DoFileJob>(
+                    _logger,
+                    sigScanner,
+                    IntonerSignatures.ResourceReadFile);
+            }
         }
         catch
         {
@@ -140,26 +145,12 @@ internal sealed unsafe class ObjectFileReadService : IDisposable
     }
 
     public void Dispose()
-    {
-        if (!_disposeState.TryBeginDispose() && _hooks.IsDisposed && _createFileHook?.IsDisposed != false)
+        => _disposeState.DisposeOnce(() =>
         {
-            return;
-        }
-
-        _hooks.Dispose();
-
-        if (!_hooks.IsDisposed)
-        {
-            return;
-        }
-
-        _createFileHook?.Dispose();
-
-        if (_createFileHook?.IsDisposed != false)
-        {
+            _hooks.Dispose();
+            _createFileHook?.Dispose();
             _activeLocalFileJob.Dispose();
-        }
-    }
+        });
 
     public bool CanLoadLocalFilePath(string localFilePath, ResourceType resourceType)
         => !IsDisposing

@@ -4,6 +4,7 @@ using Intoner.Objects.Runtime;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Collections.Frozen;
+using System.Collections.Immutable;
 using System.Numerics;
 
 namespace Intoner.Objects.UI.Services;
@@ -11,10 +12,9 @@ namespace Intoner.Objects.UI.Services;
 /// <summary> coordinates scene editor undo and redo recording around editor mutations </summary>
 internal interface IHistoryCoordinator : IDisposable
 {
-    /// <summary> applies and records checked item and folder changes together </summary>
-    bool TryApplyFolderChange(SceneHistoryKind kind, string title, IReadOnlyList<SceneItemSnapshot> beforeSnapshots,
-        IReadOnlyList<SceneItemSnapshot> requestedSnapshots, ObjectFolderSceneState beforeFolders, ObjectFolderSceneState afterFolders,
-        IReadOnlyList<Guid>? selectionAfterApply = null, IReadOnlyList<Guid>? selectionAfterRevert = null);
+    /// <summary> applies and records checked scene changes together </summary>
+    bool TryApplySceneEdit(SceneHistoryKind kind, string title, SceneEdit change,
+        SceneSelectionSnapshot? selectionAfter = null);
     /// <summary> centers the group pivot on its members </summary>
     bool TryCenterGroupPivot(SceneGroupSnapshot group);
     /// <summary> edits pivot position and orientation </summary>
@@ -23,14 +23,6 @@ internal interface IHistoryCoordinator : IDisposable
     bool TryApplySceneChanges(SceneHistoryKind kind, string title, IReadOnlyList<SceneItemSnapshot> before,
         IReadOnlyList<SceneItemSnapshot> after, IReadOnlyList<Guid> selectionAfter, long? expectedPersistentRevision = null);
 
-    /// <summary> connects selection callbacks used for history restore and capture </summary>
-    /// <param name="captureSelectionIds">reads the current editor selection ids</param>
-    /// <param name="applySelectionIds">applies a restored editor selection</param>
-    void ConnectSelectionHandlers(Func<IReadOnlyList<Guid>> captureSelectionIds, Action<IReadOnlyList<Guid>?> applySelectionIds);
-
-    /// <summary> clears any connected selection callbacks </summary>
-    void DisconnectSelectionHandlers();
-
     /// <summary> finishes inspector edits when the current location changes, retaining history </summary>
     /// <param name="currentContext">the latest object creation context</param>
     /// <returns>true when the location context changed</returns>
@@ -38,6 +30,9 @@ internal interface IHistoryCoordinator : IDisposable
 
     /// <summary> starts a reversible runtime preview for a selection of placed objects </summary>
     SceneEditSession? BeginInspectorPreview(IReadOnlyList<SceneItemSnapshot> snapshots, long? expectedRevision = null);
+
+    /// <summary> registers the action that finishes the current inspector edit </summary>
+    void BeginInspectorEdit(Action finish);
 
     /// <summary> forces any pending inspector edits to become one history step </summary>
     void CommitPendingInspectorEdits();
@@ -107,11 +102,10 @@ internal interface IHistoryCoordinator : IDisposable
     /// <returns>true when the remove batch succeeded and was recorded</returns>
     bool TryRemoveSceneItems(IReadOnlyList<SceneItemSnapshot> selectedSnapshots);
 
-    /// <summary> tries to clear the confirmed placed objects and groups and record the change </summary>
-    /// <param name="persistentRevision">the persistent scene revision shown when the clear was confirmed</param>
-    /// <param name="targets">the objects and groups included in the clear confirmation</param>
+    /// <summary> clears the confirmed placed objects, groups, and unlocked environments in one history step </summary>
+    /// <param name="targets">the snapshots and revisions shown in the clear confirmation</param>
     /// <returns>true when the clear succeeded and was recorded</returns>
-    bool TryClearPlacedObjects(long persistentRevision, IReadOnlyList<ObjectSceneItemSnapshot> targets);
+    bool TryClearPlacedObjects(PlacedObjectsClearTargets targets);
 
     /// <summary> commits and records a completed scene preview together </summary>
     bool TryCommitSceneEdit(SceneEditSession edit, SceneHistoryKind kind, string title,
@@ -122,6 +116,48 @@ internal interface IHistoryCoordinator : IDisposable
     bool TryCreateDisplay(SceneTransform transform);
 }
 
+internal sealed class PlacedObjectsClearTargets
+{
+    public PlacedObjectsClearTargets(
+        long persistentRevision,
+        long storedRevision,
+        IReadOnlyList<ObjectSceneItemSnapshot> items,
+        SceneContentState? organization = null)
+    {
+        PersistentRevision = persistentRevision;
+        StoredRevision = storedRevision;
+        Items = items;
+        ObjectCount = items.Count(static item => item is ObjectSnapshot);
+        List<SceneLayoutChange> changes = [];
+        organization ??= SceneContentState.Empty;
+
+        foreach (Guid? owner in organization.GetOwners())
+        {
+            var entries = organization[owner].Environments;
+            ImmutableArray<SceneEnvironment> locked = entries.RemoveAll(static entry => !entry.Locked);
+            LockedEnvironmentCount += locked.Length;
+
+            if (locked.Length == entries.Length)
+                continue;
+
+            EnvironmentCount += entries.Length - locked.Length;
+            changes.Add(SceneEnvironmentChanges.Between(owner, entries, locked));
+        }
+
+        LayoutChanges = changes;
+    }
+
+    public long PersistentRevision { get; }
+    public long StoredRevision { get; }
+    public IReadOnlyList<ObjectSceneItemSnapshot> Items { get; }
+    public IReadOnlyList<SceneLayoutChange> LayoutChanges { get; }
+    public int EnvironmentCount { get; }
+    public int ObjectCount { get; }
+    public int GroupCount => Items.Count - ObjectCount;
+    public int LockedEnvironmentCount { get; }
+    public bool CanClear => Items.Count > 0 || LayoutChanges.Count > 0;
+}
+
 internal sealed class HistoryCoordinator : IHistoryCoordinator
 {
     private sealed class PendingInspectorEdit(
@@ -130,7 +166,7 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         SceneHistoryKind kind,
         Guid itemId,
         IReadOnlyList<SceneItemSnapshot> startSnapshots,
-        Guid[] selectionIds,
+        SceneSelectionSnapshot selection,
         bool editGroupPivot,
         IReadOnlyList<SceneItemSnapshot> storedItems)
     {
@@ -140,25 +176,25 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         public Guid ItemId { get; } = itemId;
         public IReadOnlyList<SceneItemSnapshot> StartSnapshots { get; } = startSnapshots;
         public IReadOnlyList<SceneItemSnapshot> LatestSnapshots { get; set; } = startSnapshots;
-        public Guid[] SelectionIds { get; } = selectionIds;
+        public SceneSelectionSnapshot Selection { get; } = selection;
         public bool EditGroupPivot { get; } = editGroupPivot;
         public IReadOnlyList<SceneItemSnapshot> StoredItems { get; } = storedItems;
         public long HistoryRevision { get; set; }
     }
 
-    private readonly Lock _stateLock;
-    private readonly ISceneHistoryManager _historyManager;
-    private readonly IObjectMutationService _mutationService;
+    private readonly Lock                       _stateLock;
+    private readonly ISceneHistoryManager       _historyManager;
+    private readonly IObjectMutationService     _mutationService;
     private readonly IObjectOrganizationService _organizationService;
-    private readonly IObjectSceneView _sceneView;
-    private readonly ISceneItemService _sceneItemService;
-    private readonly IDisplayService _displayService;
-    private readonly IScenePlacementService _placementService;
-    private PendingInspectorEdit? _pendingInspectorEdit;
-    private SceneEditSession? _inspectorPreview;
+    private readonly IObjectSceneView           _sceneView;
+    private readonly ISceneItemService          _sceneItemService;
+    private readonly IDisplayService            _displayService;
+    private readonly IScenePlacementService     _placementService;
+    private readonly EditorSelectionService     _selection;
 
-    private Func<IReadOnlyList<Guid>>? _captureSelectionIds;
-    private Action<IReadOnlyList<Guid>?>? _applySelectionIds;
+    private PendingInspectorEdit? _pendingInspectorEdit;
+    private Action? _finishInspectorPreview;
+
     private SceneCreationContext? _currentContext;
 
     public HistoryCoordinator(
@@ -169,36 +205,21 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         ISceneItemService sceneItemService,
         IDisplayService displayService,
         IScenePlacementService placementService,
-        ObjectStateLock stateLock)
+        ObjectStateLock stateLock,
+        EditorSelectionService selection)
     {
-        _stateLock = stateLock.Value;
-        _historyManager = historyManager;
-        _mutationService = mutationService;
+        _stateLock           = stateLock.Value;
+        _historyManager      = historyManager;
+        _mutationService     = mutationService;
         _organizationService = organizationService;
-        _sceneView = sceneView;
-        _sceneItemService = sceneItemService;
-        _displayService = displayService;
-        _placementService = placementService;
+        _sceneView           = sceneView;
+        _sceneItemService    = sceneItemService;
+        _displayService      = displayService;
+        _placementService    = placementService;
+        _selection           = selection;
 
         _historyManager.ActionApplied += HandleHistoryActionApplied;
         _historyManager.ActionReverted += HandleHistoryActionReverted;
-    }
-
-    public void ConnectSelectionHandlers(Func<IReadOnlyList<Guid>> captureSelectionIds, Action<IReadOnlyList<Guid>?> applySelectionIds)
-    {
-        using Lock.Scope scope = _stateLock.EnterScope();
-        ArgumentNullException.ThrowIfNull(captureSelectionIds);
-        ArgumentNullException.ThrowIfNull(applySelectionIds);
-
-        _captureSelectionIds = captureSelectionIds;
-        _applySelectionIds = applySelectionIds;
-    }
-
-    public void DisconnectSelectionHandlers()
-    {
-        using Lock.Scope scope = _stateLock.EnterScope();
-        _captureSelectionIds = null;
-        _applySelectionIds = null;
     }
 
     public bool RefreshContext(SceneCreationContext currentContext)
@@ -223,14 +244,23 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         if (expectedRevision.HasValue && expectedRevision != _sceneItemService.GetRevisions().Persistent)
             return null;
 
-        return _inspectorPreview = _sceneItemService.BeginEdit(snapshots);
+        var edit = _sceneItemService.BeginEdit(snapshots);
+        if (edit is not null)
+            _finishInspectorPreview = edit.Dispose;
+        return edit;
+    }
+
+    public void BeginInspectorEdit(Action finish)
+    {
+        using Lock.Scope scope = _stateLock.EnterScope();
+        CommitPendingInspectorEdits();
+        _finishInspectorPreview = finish;
     }
 
     public void CommitPendingInspectorEdits()
     {
         using Lock.Scope scope = _stateLock.EnterScope();
-        _inspectorPreview?.Dispose();
-        _inspectorPreview = null;
+        FinishInspectorPreview();
 
         if (_pendingInspectorEdit is not { } edit)
         {
@@ -239,7 +269,7 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
 
         _pendingInspectorEdit = null;
         RecordItemHistory(edit.Kind, CaptureItemHistory(edit.Title, edit.StartSnapshots, edit.LatestSnapshots, edit.StoredItems),
-            edit.SelectionIds, edit.SelectionIds);
+            edit.Selection, edit.Selection);
     }
 
     public void ApplyInspectorSnapshotEdit(string editId, SceneHistoryKind kind, string title, SceneItemSnapshot startSnapshot, SceneItemSnapshot? nextSnapshot, bool recordImmediately = false)
@@ -305,7 +335,7 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
                     kind,
                     startSnapshot.Id,
                     before,
-                    [.. CaptureCurrentSelectionIds()],
+                    _selection.Capture(),
                     editGroupPivot,
                     storedItems);
             }
@@ -333,48 +363,26 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
     {
         using Lock.Scope scope = _stateLock.EnterScope();
         CommitPendingInspectorEdits();
-        var selectionBefore = CaptureCurrentSelectionIds();
+        var selectionBefore = _selection.Capture();
         var createdId = _mutationService.CreateObjectAtPlayer(kind, out var createdSnapshot, overrides);
         if (!createdId.HasValue)
         {
             return false;
         }
 
-        return TryRecordCompletedAction(SceneHistoryKind.Create, title, [], [createdSnapshot], [createdId.Value], selectionBefore);
+        return TryRecordCompletedAction(SceneHistoryKind.Create, title, [], [createdSnapshot], SceneSelectionSnapshot.ForItems([createdId.Value]), selectionBefore);
     }
 
     public bool TryAssignObjectCollection(string title, string collectionId, IReadOnlyList<ObjectSnapshot> snapshots)
     {
         using Lock.Scope scope = _stateLock.EnterScope();
-        string normalizedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(collectionId);
-        IReadOnlyList<ObjectSnapshot> beforeSnapshots = snapshots
-            .Where(snapshot => !string.Equals(
-                ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId),
-                normalizedCollectionId,
-                StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        if (beforeSnapshots.Count == 0)
-        {
-            return false;
-        }
-
         CommitPendingInspectorEdits();
-        if (!_organizationService.AssignCollection(
-                normalizedCollectionId,
-                beforeSnapshots,
-                out IReadOnlyList<ObjectSnapshot> afterSnapshots).IsApplied())
-        {
+        if (!_organizationService.AssignCollection(collectionId, snapshots, out var changes).IsApplied() || changes.Count == 0)
             return false;
-        }
 
-        IReadOnlyList<Guid> selectionIds = CaptureCurrentSelectionIds();
-        return TryRecordCompletedAction(
-            SceneHistoryKind.Organization,
-            title,
-            beforeSnapshots,
-            afterSnapshots,
-            selectionIds,
-            selectionIds);
+        var selection = _selection.Capture();
+        SceneItemHistoryChange items = new(_sceneItemService, title, changes, [], _sceneItemService.GetStoredItems());
+        return RecordItemHistory(SceneHistoryKind.Organization, items, selection, selection);
     }
 
     public bool TryMoveItemsToPlayer(IReadOnlyList<SceneItemSnapshot> items)
@@ -519,7 +527,7 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
             }
         }
 
-        IReadOnlyList<Guid> selection = CaptureCurrentSelectionIds();
+        var selection = _selection.Capture();
         return TryApplySnapshotChanges(beforeSnapshots, requestedSnapshots, out var applied, expectedRevision, unchanged)
             && TryRecordCompletedAction(kind, title, beforeSnapshots, applied, selection, selection);
     }
@@ -533,7 +541,7 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         }
 
         CommitPendingInspectorEdits();
-        var selectionBefore = CaptureCurrentSelectionIds();
+        var selectionBefore = _selection.Capture();
         if (!_sceneItemService.DuplicateMany(
                 selectedSnapshots,
                 out IReadOnlyList<SceneItemSnapshot> duplicateSnapshots).IsApplied()
@@ -542,9 +550,7 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
             return false;
         }
 
-        var selectionAfterApply = duplicateSnapshots
-            .Select(static snapshot => snapshot.Id)
-            .ToArray();
+        var selectionAfterApply = SceneSelectionSnapshot.ForItems(duplicateSnapshots.Select(static snapshot => snapshot.Id));
         return TryRecordCompletedAction(
             SceneHistoryKind.Create,
             duplicateSnapshots.Count == 1 ? "Duplicate Item" : "Duplicate Items",
@@ -559,9 +565,10 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
     {
         using Lock.Scope scope = _stateLock.EnterScope();
         CommitPendingInspectorEdits();
-        IReadOnlyList<Guid> selectionBefore = CaptureCurrentSelectionIds();
+        var selectionBefore = _selection.Capture();
+        var next = SceneSelectionSnapshot.ForItems(selectionAfter);
         return TryApplySnapshotChanges(before, after, out IReadOnlyList<SceneItemSnapshot> applied, expectedPersistentRevision)
-            && TryRecordCompletedAction(kind, title, before, applied, selectionAfter, selectionBefore);
+            && TryRecordCompletedAction(kind, title, before, applied, next, selectionBefore);
     }
 
     private bool TryApplySnapshotChanges(IReadOnlyList<SceneItemSnapshot> before,
@@ -584,73 +591,80 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         => TryApplySceneChanges(SceneHistoryKind.Remove, selectedSnapshots.Count == 1 ? "Remove Item" : "Remove Items",
             selectedSnapshots, [], []);
 
-    public bool TryClearPlacedObjects(long persistentRevision, IReadOnlyList<ObjectSceneItemSnapshot> targets)
+    public bool TryClearPlacedObjects(PlacedObjectsClearTargets targets)
     {
         using Lock.Scope scope = _stateLock.EnterScope();
         CommitPendingInspectorEdits();
 
-        if (_sceneItemService.GetRevisions().Persistent != persistentRevision || targets.Count == 0)
+        if (!targets.CanClear || _sceneItemService.GetRevisions().Persistent != targets.PersistentRevision
+            || _sceneItemService.GetStoredRevision() != targets.StoredRevision)
         {
             return false;
         }
 
-        IReadOnlyList<Guid> selectionBefore = CaptureCurrentSelectionIds();
-        HashSet<Guid> removedIds = targets.Select(static item => item.Id).ToHashSet();
-        Guid[] selectionAfter = selectionBefore.Where(id => !removedIds.Contains(id)).ToArray();
-        return TryApplySnapshotChanges(targets, [], out IReadOnlyList<SceneItemSnapshot> applied, persistentRevision)
-            && TryRecordCompletedAction(SceneHistoryKind.Clear, "Clear Placed Objects", targets, applied, selectionAfter, selectionBefore);
+        const string title = "Clear Placed Objects";
+        var selection = _selection.Capture();
+
+        if (targets.LayoutChanges.Count == 0)
+        {
+            return TryApplySnapshotChanges(targets.Items, [], out IReadOnlyList<SceneItemSnapshot> applied, targets.PersistentRevision)
+                && TryRecordCompletedAction(SceneHistoryKind.Clear, title, targets.Items, applied, selection, selection);
+        }
+
+        var items = targets.Items.Count == 0 ? null : CaptureItemHistory(title, targets.Items, []);
+        var action = _organizationService.CreateHistoryAction(title, SceneHistoryKind.Clear, targets.LayoutChanges, items);
+        var clear = new SelectionHistoryAction(action, selection, selection);
+        return items is null ? _historyManager.Apply(clear) : TryReplayHistory(() => _historyManager.Apply(clear));
     }
 
-    public bool TryApplyFolderChange(SceneHistoryKind kind, string title, IReadOnlyList<SceneItemSnapshot> beforeSnapshots,
-        IReadOnlyList<SceneItemSnapshot> requestedSnapshots, ObjectFolderSceneState beforeFolders, ObjectFolderSceneState afterFolders,
-        IReadOnlyList<Guid>? selectionAfterApply = null, IReadOnlyList<Guid>? selectionAfterRevert = null)
+    public bool TryApplySceneEdit(SceneHistoryKind kind, string title, SceneEdit change,
+        SceneSelectionSnapshot? selectionAfter = null)
     {
         using Lock.Scope scope = _stateLock.EnterScope();
 
-        bool foldersChanged = !ObjectFolderSceneStateUtility.StatesMatch(beforeFolders, afterFolders);
-
-        if (!foldersChanged && SceneItemHistoryChanges.Build(beforeSnapshots, requestedSnapshots).Count == 0)
-        {
+        if (change.LayoutChanges.Count == 0 && change.ItemChanges.Count == 0)
             return false;
-        }
 
         CommitPendingInspectorEdits();
-        IReadOnlyList<SceneItemSnapshot> stored = _sceneItemService.GetStoredItems();
+        var selectionBefore = selectionAfter is null ? null : _selection.Capture();
 
-        if (!_organizationService.ApplyFolderChange(beforeSnapshots, requestedSnapshots, beforeFolders, afterFolders,
-                out IReadOnlyList<SceneItemSnapshot> applied).IsApplied())
+        if (change.ItemChanges.Count == 0)
         {
-            return false;
+            var edit = _organizationService.CreateHistoryAction(title, kind, change.LayoutChanges);
+            return _historyManager.Apply(SelectionHistoryAction.Attach(edit, selectionAfter, selectionBefore));
         }
 
-        SceneItemHistoryChange items = CaptureItemHistory(title, beforeSnapshots, applied, stored);
+        var stored = _sceneItemService.GetStoredItems();
 
-        if (!items.HasChanges && !foldersChanged)
-        {
+        if (!_organizationService.ApplySceneEdit(change, out var applied).IsApplied())
             return false;
-        }
 
-        ISceneHistoryAction action = new ObjectOrganizationHistoryAction(_organizationService, items, kind, beforeFolders, afterFolders);
+        var items = new SceneItemHistoryChange(_sceneItemService, title, applied, [], stored);
 
-        RecordCompletedAction(action, selectionAfterApply, selectionAfterRevert);
+        var action = _organizationService.CreateHistoryAction(title, kind, change.LayoutChanges, items);
+        RecordCompletedAction(action, selectionAfter, selectionBefore);
         return true;
     }
 
     private SceneItemHistoryChange CaptureItemHistory(string title, IReadOnlyList<SceneItemSnapshot> before,
-        IReadOnlyList<SceneItemSnapshot> after, IReadOnlyList<SceneItemSnapshot> stored)
+        IReadOnlyList<SceneItemSnapshot> after, IReadOnlyList<SceneItemSnapshot>? stored = null)
     {
         List<SceneItemSnapshot> unchanged = [];
-        var changes = SceneItemHistoryChanges.Build(before, after, unchanged);
-        return new(_sceneItemService, title, changes, unchanged, stored);
+        IReadOnlyList<SceneItemSnapshotChange> changes = SceneItemHistoryChanges.Build(before, after, unchanged);
+
+        if (stored is null && (changes.Count > 0 || unchanged.Count > 0))
+            stored = _sceneItemService.GetStoredItems();
+
+        return new(_sceneItemService, title, changes, unchanged, stored ?? []);
     }
 
     public bool TryCreateDisplay(SceneTransform transform)
     {
         using Lock.Scope scope = _stateLock.EnterScope();
         CommitPendingInspectorEdits();
-        IReadOnlyList<Guid> selectionBefore = CaptureCurrentSelectionIds();
+        var selectionBefore = _selection.Capture();
         return _displayService.TryCreate(new DisplaySettings(), transform, true, out DisplaySnapshot created)
-            && TryRecordCompletedAction(SceneHistoryKind.Create, "Create Display", [], [created], [created.Id], selectionBefore);
+            && TryRecordCompletedAction(SceneHistoryKind.Create, "Create Display", [], [created], SceneSelectionSnapshot.ForItems([created.Id]), selectionBefore);
     }
 
     public bool TryCommitSceneEdit(SceneEditSession edit, SceneHistoryKind kind, string title,
@@ -658,11 +672,13 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         IReadOnlyList<Guid>? selectionAfterApply, IReadOnlyList<Guid>? selectionAfterRevert)
     {
         using Lock.Scope scope = _stateLock.EnterScope();
-        if (ReferenceEquals(edit, _inspectorPreview))
-            _inspectorPreview = null;
+        if (_finishInspectorPreview == edit.Dispose)
+            _finishInspectorPreview = null;
 
-        SceneItemHistoryChange change = CaptureItemHistory(title, beforeSnapshots, afterSnapshots, _sceneItemService.GetStoredItems());
-        return edit.Commit().IsApplied() && RecordItemHistory(kind, change, selectionAfterApply, selectionAfterRevert);
+        SceneItemHistoryChange change = CaptureItemHistory(title, beforeSnapshots, afterSnapshots);
+        return edit.Commit().IsApplied() && RecordItemHistory(kind, change,
+            selectionAfterApply is null ? null : SceneSelectionSnapshot.ForItems(selectionAfterApply),
+            selectionAfterRevert is null ? null : SceneSelectionSnapshot.ForItems(selectionAfterRevert));
     }
 
     private bool TryRecordCompletedAction(
@@ -670,13 +686,13 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
         string title,
         IReadOnlyList<SceneItemSnapshot> beforeSnapshots,
         IReadOnlyList<SceneItemSnapshot> afterSnapshots,
-        IReadOnlyList<Guid>? selectionAfterApply,
-        IReadOnlyList<Guid>? selectionAfterRevert)
-        => RecordItemHistory(kind, CaptureItemHistory(title, beforeSnapshots, afterSnapshots, _sceneItemService.GetStoredItems()),
+        SceneSelectionSnapshot? selectionAfterApply,
+        SceneSelectionSnapshot? selectionAfterRevert)
+        => RecordItemHistory(kind, CaptureItemHistory(title, beforeSnapshots, afterSnapshots),
             selectionAfterApply, selectionAfterRevert);
 
     private bool RecordItemHistory(SceneHistoryKind kind, SceneItemHistoryChange change,
-        IReadOnlyList<Guid>? selectionAfterApply, IReadOnlyList<Guid>? selectionAfterRevert)
+        SceneSelectionSnapshot? selectionAfterApply, SceneSelectionSnapshot? selectionAfterRevert)
     {
         if (!change.HasChanges)
         {
@@ -688,19 +704,23 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
     }
 
     private void RecordCompletedAction(ISceneHistoryAction action,
-        IReadOnlyList<Guid>? selectionAfterApply, IReadOnlyList<Guid>? selectionAfterRevert)
-        => _historyManager.RecordCompleted(selectionAfterApply is null && selectionAfterRevert is null
-            ? action : new SelectionHistoryAction(action, selectionAfterApply, selectionAfterRevert));
+        SceneSelectionSnapshot? selectionAfterApply, SceneSelectionSnapshot? selectionAfterRevert)
+        => _historyManager.RecordCompleted(SelectionHistoryAction.Attach(action, selectionAfterApply, selectionAfterRevert));
 
     public void Dispose()
     {
         using Lock.Scope scope = _stateLock.EnterScope();
         _historyManager.ActionApplied -= HandleHistoryActionApplied;
         _historyManager.ActionReverted -= HandleHistoryActionReverted;
-        _inspectorPreview?.Dispose();
-        _inspectorPreview = null;
+        FinishInspectorPreview();
         _pendingInspectorEdit = null;
-        DisconnectSelectionHandlers();
+    }
+
+    private void FinishInspectorPreview()
+    {
+        var finish = _finishInspectorPreview;
+        _finishInspectorPreview = null;
+        finish?.Invoke();
     }
 
     private void HandleHistoryActionApplied(ISceneHistoryAction action)
@@ -709,30 +729,11 @@ internal sealed class HistoryCoordinator : IHistoryCoordinator
     private void HandleHistoryActionReverted(ISceneHistoryAction action)
         => ApplyHistorySelection((action as SelectionHistoryAction)?.SelectionAfterRevert);
 
-    private void ApplyHistorySelection(IReadOnlyList<Guid>? selectionIds)
+    private void ApplyHistorySelection(SceneSelectionSnapshot? selection)
     {
-        if (selectionIds is null || _applySelectionIds is null)
-        {
-            return;
-        }
-
-        if (selectionIds.Count == 0)
-        {
-            _applySelectionIds(Array.Empty<Guid>());
-            return;
-        }
-
-        var validItemIds = _sceneItemService.GetPlacedItems()
-            .Select(static snapshot => snapshot.Id)
-            .ToHashSet();
-        var resolvedSelection = selectionIds
-            .Where(validItemIds.Contains)
-            .ToArray();
-        _applySelectionIds(resolvedSelection);
+        if (selection is not null)
+            _selection.Apply(selection, new SelectionRestoreContext(_sceneItemService, _sceneView));
     }
-
-    private IReadOnlyList<Guid> CaptureCurrentSelectionIds()
-        => _captureSelectionIds?.Invoke() ?? Array.Empty<Guid>();
 
     private bool TryReplayHistory(Func<bool> replay)
     {

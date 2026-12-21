@@ -80,12 +80,15 @@ internal sealed unsafe class SceneRenderScheduler : IDisposable
                         throw new InvalidOperationException("framework address for scene render frame tracking was unavailable");
                     }
 
-                    _recordTargetHook = _hooks.CreateRequired<Context.Delegates.SetRenderTargets>(
-                        _gameInteropProvider, IntonerSignatures.SceneRenderSetRenderTargets.Address,
-                        SetRenderTargetsDetour, IntonerSignatures.SceneRenderSetRenderTargets.Label);
-                    _bindTargetHook = _hooks.CreateRequired<ImmediateContext.Delegates.DoSetTargetCommand>(
-                        _gameInteropProvider, IntonerSignatures.SceneRenderSetTargetCommand.Address,
-                        SetTargetCommandDetour, IntonerSignatures.SceneRenderSetTargetCommand.Label);
+                    lock (_hooks.RegistrationLock)
+                    {
+                        _recordTargetHook = _hooks.CreateRequired<Context.Delegates.SetRenderTargets>(
+                            _gameInteropProvider, IntonerSignatures.SceneRenderSetRenderTargets.Address,
+                            SetRenderTargetsDetour, IntonerSignatures.SceneRenderSetRenderTargets.Label);
+                        _bindTargetHook = _hooks.CreateRequired<ImmediateContext.Delegates.DoSetTargetCommand>(
+                            _gameInteropProvider, IntonerSignatures.SceneRenderSetTargetCommand.Address,
+                            SetTargetCommandDetour, IntonerSignatures.SceneRenderSetTargetCommand.Label);
+                    }
                 }
 
                 if (!_hooks.Enable())

@@ -50,6 +50,20 @@ internal static class NativeAddressResolver
         }
     }
 
+    public static nint TryResolveStaticPointerSlot(ILogger logger, ISigScanner scanner, NativeStaticAddressTarget target)
+    {
+        nint address = TryResolveStaticAddress(logger, scanner, target);
+        if (address == 0)
+            return 0;
+
+        long offset = address - scanner.Module.BaseAddress - scanner.DataSectionOffset;
+        if (offset >= 0 && offset <= scanner.DataSectionSize - nint.Size && address % nint.Size == 0)
+            return address;
+
+        logger.LogWarning("pointer for {Label} is outside aligned game data", target.Label);
+        return 0;
+    }
+
     public static nint TryResolveStaticAddress(
         ILogger logger,
         ISigScanner sigScanner,

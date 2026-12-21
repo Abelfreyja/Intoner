@@ -1,11 +1,13 @@
-using System.Numerics;
+using Intoner.Objects.Assets;
 using Intoner.Objects.Utils;
+using System.Numerics;
 
 namespace Intoner.Objects.Models;
 
 internal sealed record BgObjectModel : ObjectData
 {
     internal override ObjectKind Kind => ObjectKind.BgObject;
+    internal override string RootResourcePath { get => ModelPath; init => ModelPath = value; }
 
     public string ModelPath { get; init; } = string.Empty;
     public BgColliderDefinition? ColliderDefinition { get; init; }
@@ -27,5 +29,18 @@ internal sealed record BgObjectModel : ObjectData
             && (!NumericsUtility.IsNearlyEqual(previousModel.Transparency, Transparency)
                 || !NumericsUtility.IsNearlyEqual(previousModel.DyeColor, DyeColor)
                 || previousModel.IsCoveredFromRain != IsCoveredFromRain);
+    }
+
+    internal override BgObjectModel? Sanitize()
+    {
+        if (!float.IsFinite(Transparency) || !NumericsUtility.IsFinite(DyeColor)
+         || ColliderDefinition is not null && !BgColliderDefinitionUtility.IsValid(ColliderDefinition, ModelPath))
+            return null;
+
+        return this with
+        {
+            Transparency = Math.Clamp(Transparency, 0f, 1f),
+            DyeColor = ColorUtility.ClampNormalizedColor(DyeColor),
+        };
     }
 }

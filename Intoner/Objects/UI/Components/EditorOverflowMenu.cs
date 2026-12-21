@@ -7,19 +7,17 @@ namespace Intoner.Objects.UI.Components
 {
     internal sealed class EditorOverflowMenu<TItem>
     {
-        private readonly Func<TItem, string> _getId;
-        private readonly Func<TItem, string> _getLabel;
-        private readonly StringComparison _idComparison;
-        private readonly List<int> _filteredIndices = [];
-        private IReadOnlyList<TItem>? _filteredSource;
+        private readonly Func<TItem, string>                  _getId;
+        private readonly EditorSearchField.LabelFilter<TItem> _choices;
+        private readonly StringComparison                     _idComparison;
+
         private string _search = string.Empty;
-        private string _lastSearch = string.Empty;
 
         public EditorOverflowMenu(Func<TItem, string> getId, Func<TItem, string> getLabel,
             StringComparison idComparison = StringComparison.Ordinal)
         {
-            _getId = getId;
-            _getLabel = getLabel;
+            _getId        = getId;
+            _choices      = new(getLabel);
             _idComparison = idComparison;
         }
 
@@ -63,7 +61,7 @@ namespace Intoner.Objects.UI.Components
             ImGui.SetCursorScreenPos(searchStart);
             bool filterChanged = EditorSearchField.Draw("overflowSearch", ref _search,
                 new EditorSearchFieldOptions(searchHint, accent, Width: contentWidth));
-            UpdateFilter(items);
+            var matches = _choices.Match(items, _search);
 
             float rowHeight = EditorContextMenu.ItemHeight;
             float rowSpacing = EditorLayout.Scaled(2f);
@@ -86,21 +84,21 @@ namespace Intoner.Objects.UI.Components
                         ImGui.SetScrollY(0f);
                     }
 
-                    int focusIndex = revealSelected && !filterChanged ? FindSelectedIndex(items, selectedId) : -1;
+                    int focusIndex = revealSelected && !filterChanged ? FindSelectedIndex(matches, selectedId) : -1;
 
-                    if (_filteredIndices.Count == 0)
+                    if (matches.Count == 0)
                     {
                         EditorEmptyState.Draw("No matching items", listHeight);
                     }
 
-                    using UiVirtualList.Scope rows = UiVirtualList.Begin(_filteredIndices.Count,
+                    using UiVirtualList.Scope rows = UiVirtualList.Begin(matches.Count,
                         UiVirtualListOptions.Rows(rowHeight, rowSpacing) with { FocusIndex = focusIndex });
 
                     while (rows.Step())
                     {
                         for (int index = rows.DisplayStart; index < rows.DisplayEnd; ++index)
                         {
-                            TItem item = items[_filteredIndices[index]];
+                            TItem item = matches[index];
                             string itemId = _getId(item);
 
                             bool selected = string.Equals(itemId, selectedId, _idComparison);
@@ -125,32 +123,11 @@ namespace Intoner.Objects.UI.Components
             return selectedId;
         }
 
-        private void UpdateFilter(IReadOnlyList<TItem> items)
+        private int FindSelectedIndex(IReadOnlyList<TItem> matches, string selectedId)
         {
-            if (ReferenceEquals(_filteredSource, items) && string.Equals(_lastSearch, _search, StringComparison.Ordinal))
+            for (int index = 0; index < matches.Count; ++index)
             {
-                return;
-            }
-
-            _filteredIndices.Clear();
-
-            for (int index = 0; index < items.Count; ++index)
-            {
-                if (_getLabel(items[index]).Contains(_search, StringComparison.OrdinalIgnoreCase))
-                {
-                    _filteredIndices.Add(index);
-                }
-            }
-
-            _filteredSource = items;
-            _lastSearch = _search;
-        }
-
-        private int FindSelectedIndex(IReadOnlyList<TItem> items, string selectedId)
-        {
-            for (int index = 0; index < _filteredIndices.Count; ++index)
-            {
-                if (string.Equals(_getId(items[_filteredIndices[index]]), selectedId, _idComparison))
+                if (string.Equals(_getId(matches[index]), selectedId, _idComparison))
                 {
                     return index;
                 }

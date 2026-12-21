@@ -16,6 +16,7 @@ internal sealed class SceneTransformEditor
     private readonly IObjectClipboardService _objectClipboard;
     private readonly Gizmo                   _gizmo;
     private (InspectorTransformTargets? Targets, SceneEditSession? Edit, SceneScaleEdit[]? ScaleEdits) _preview;
+    private readonly SelectionAxisEditor<ObjectSceneItemSnapshot> _axes = new();
     private SceneItemSnapshot? _scaleStart;
     private SceneScaleEdit? _scaleEdit;
 
@@ -147,7 +148,7 @@ internal sealed class SceneTransformEditor
         }
     }
 
-    internal void DrawInspectorRows(InspectorTransformTargets targets, SelectionAxisEditor<ObjectSceneItemSnapshot> axes,
+    internal void DrawInspectorRows(InspectorTransformTargets targets,
         IReadOnlyDictionary<Guid, SceneItemSnapshot> activeItems)
     {
         var selection = targets.Roots;
@@ -169,7 +170,7 @@ internal sealed class SceneTransformEditor
                     uniformScale: scale && targets.RequiresUniformScale) is { } paste)
                 ApplySelectionTransform(field, targets, -1, paste, InspectorAxisAction.Set, activeItems);
 
-            axes.Draw(field.Label, EditorPropertyTable.AxisLabels, selection, values,
+            _axes.Draw(field.Label, EditorPropertyTable.AxisLabels, selection, values,
                 (axis, value, action) => ApplySelectionTransform(field, targets, axis, new Vector3(value), action, activeItems),
                 field.Drag, ResolveDrag);
 
@@ -323,8 +324,12 @@ internal sealed class SceneTransformEditor
         return edits;
     }
 
+    internal void EndFrame()
+        => _axes.EndFrame();
+
     internal void Reset()
     {
+        _axes.Reset();
         EndInspectorScaleEdit();
         ResetSelectionPreview();
     }

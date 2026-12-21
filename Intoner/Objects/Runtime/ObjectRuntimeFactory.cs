@@ -1,7 +1,5 @@
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using Intoner.Logging;
 using Intoner.Objects.Assets;
 using Intoner.Objects.Catalog;
@@ -182,8 +180,7 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
             return failure;
         }
 
-        BgObject* bgObject;
-        bgObject = BgObjectSceneInterop.Create(resolvedResource.CreatePath);
+        BgObject* bgObject = BgObjectSceneInterop.Create(resolvedResource.CreatePath);
 
         if (bgObject == null)
         {
@@ -202,12 +199,13 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                     CameraCollision = bgObjectModel.CameraCollision,
                 } },
                 bgObject,
+                _nativeBindings.BgObjects,
                 _resourceTracker,
-                resolvedResource,
+                resolvedResource.ToResourceScope(),
                 _resourceLoader,
                 _cameraCollision,
                 collisionRevision),
-            () => BgObjectSceneInterop.Destroy(bgObject),
+            () => _nativeBindings.BgObjects.Destroy(bgObject),
             snapshot,
             createdObject => LogCreatedRootResource(
                 _bgObjectLogger,
@@ -261,14 +259,15 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
         var pathBytes = Encoding.UTF8.GetBytes(resolvedResource.CreatePath + '\0');
         FurnitureNativeInstance native = _cameraCollision.CreateRoot(snapshot.Visible, furnitureModel.CameraCollision);
         native.Sound.Enabled = furnitureModel.SoundEnabled;
+        native.Wallpaper.Variant = material?.Variant ?? 0;
+        bool handedOff = false;
         try
         {
-            using ObjectNativeOwnership.Scope collisionScope = _cameraCollision.EnterCreation(native);
-            SharedGroupLayoutInstance* instance;
             FurnitureCreateResult result;
+            using (_cameraCollision.EnterCreation(native))
             fixed (byte* pathPtr = pathBytes)
             {
-                result = _nativeBindings.Furniture.Create(&layoutTransform, pathPtr, out instance);
+                result = _nativeBindings.Furniture.Create(&layoutTransform, pathPtr, native);
             }
 
             if (result != FurnitureCreateResult.Created)
@@ -280,44 +279,28 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                     : ObjectRuntimeFailureCodes.CreateFailed);
             }
 
-            if (!IsVisualSharedGroup(instance, out InstanceType instanceType))
+            if (!native.OwnsRoot(native.Instance))
             {
-                try
-                {
-                    _furnitureLogger.LogDebug(
-                        "furniture create returned native layout type {InstanceType} for path {SharedGroupPath}, destroying rejected instance",
-                        instanceType,
-                        furnitureModel.SharedGroupPath);
-                }
-                finally
-                {
-                    _nativeBindings.Furniture.Destroy(instance);
-                }
-
+                _furnitureLogger.LogDebug("furniture creation returned an unexpected layout instance for path {SharedGroupPath}",
+                    furnitureModel.SharedGroupPath);
                 return ObjectRuntimeCreateResult.Failed(ObjectRuntimeFailureCodes.NativeLayoutRejected);
             }
 
-            try
+            if (!_cameraCollision.IsRootRegistered(native))
             {
-                _cameraCollision.AttachRoot(native, instance);
-            }
-            catch
-            {
-                _nativeBindings.Furniture.Destroy(instance);
-                throw;
+                throw new InvalidOperationException("furniture ownership was not initialized");
             }
 
+            native.BindResources(_resourceTracker, resolvedResource.ToResourceScope());
+            handedOff = true;
             return FinalizeRuntimeCreate(
                 () => new FurnitureObjectRuntime(
                     _framework,
                     _furnitureLogger,
-                    snapshot with { Model = new FurnitureModel { SharedGroupPath = furnitureModel.SharedGroupPath, CameraCollision = furnitureModel.CameraCollision, SoundEnabled = furnitureModel.SoundEnabled } },
+                    snapshot,
                     native,
-                    resolvedResource.ResolvedPath,
-                    _resourceTracker,
                     _emoteGuard,
                     _frameworkDiagnostics,
-                    resolvedResource.ResourceCollectionId,
                     _layouts,
                     _materials),
                 native.Dispose,
@@ -326,24 +309,15 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                     _furnitureLogger,
                     "furniture shared group",
                     createdObject.Address,
-                    resolvedResource),
-                createdObject => createdObject.RefreshCreatedVisualState());
+                    resolvedResource));
         }
         finally
         {
-            if (native.Instance == null)
+            if (!handedOff)
             {
                 native.Dispose();
             }
         }
-    }
-
-    private static bool IsVisualSharedGroup(SharedGroupLayoutInstance* instance, out InstanceType instanceType)
-    {
-        instanceType = instance != null
-            ? ((ILayoutInstance*)instance)->Id.Type
-            : default;
-        return instanceType == InstanceType.SharedGroup;
     }
 
     private ObjectRuntimeCreateResult TryCreateLightUnsafe(ObjectSnapshot snapshot, ObjectCollectionResolveData? collection)
@@ -449,10 +423,9 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                 snapshot with { Model = new VfxModel { VfxPath = vfxModel.VfxPath, SoundEnabled = vfxModel.SoundEnabled } },
                 vfxObject,
                 sound,
-                resolvedResource.ResolvedPath,
+                resolvedResource.ToResourceScope(),
                 _nativeBindings.Vfx,
-                _resourceTracker,
-                resolvedResource.ResourceCollectionId),
+                _resourceTracker),
             () => DrawObjectRuntime.DestroyNative((DrawObject*)vfxObject),
             snapshot,
             createdObject => LogCreatedRootResource(
@@ -462,21 +435,18 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                 resolvedResource));
     }
 
-    private static ObjectRuntimeCreateResult FinalizeRuntimeCreate<TRuntime>(
-        Func<TRuntime> createRuntime,
+    private static ObjectRuntimeCreateResult FinalizeRuntimeCreate(
+        Func<ObjectRuntime> createRuntime,
         Action destroyNative,
         ObjectSnapshot snapshot,
-        Action<TRuntime> onCreated,
-        Action<TRuntime>? initializeNative = null)
-        where TRuntime : ObjectRuntime
+        Action<ObjectRuntime> onCreated)
     {
-        TRuntime? runtime = null;
+        ObjectRuntime? runtime = null;
         bool transferred = false;
         try
         {
             runtime = createRuntime();
             runtime.Initialize();
-            initializeNative?.Invoke(runtime);
             if (runtime.TryUpdate(snapshot) != ObjectRuntimeUpdateResult.Applied)
             {
                 return ObjectRuntimeCreateResult.Failed(ObjectRuntimeFailureCodes.UpdateRejected);

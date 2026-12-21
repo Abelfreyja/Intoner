@@ -55,6 +55,9 @@ internal readonly record struct ObjectResolvedRootPath
     public bool IsReady
         => Status == ObjectResolvedRootPathStatus.Ready;
 
+    public ObjectResourceScope ToResourceScope()
+        => new(ResourceCollectionId, ResolvedPath);
+
     public ObjectResolvedPath ToResolvedPath()
         => ResolvedPathKind switch
         {

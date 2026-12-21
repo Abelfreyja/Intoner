@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using Intoner.Objects.UI.Services;
 using Intoner.Services.Configuration;
 using Intoner.UI.Performance;
 using System.Numerics;
@@ -12,9 +13,17 @@ namespace Intoner.Objects.UI.Components;
 
 internal sealed class SceneListRow(EditorListCard listCard)
 {
+    public static bool Select<T>(OrderedSelection<T> selection, T id, IReadOnlyList<T> rowOrder) where T : struct
+    {
+        ImGuiIOPtr io = ImGui.GetIO();
+        return io.KeyShift
+            ? selection.TrySelectRange(id, rowOrder, preserveSelection: io.KeyCtrl)
+            : selection.TrySelect(id, toggleSelection: io.KeyCtrl);
+    }
+
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct FolderResult(bool Collapsed, RowGeometry Geometry, int ClickedAction = -1,
-        bool Clicked = false, bool RightClicked = false);
+        bool Clicked = false);
 
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct FolderAction(
@@ -37,8 +46,11 @@ internal sealed class SceneListRow(EditorListCard listCard)
         float FolderHeight,
         float ItemSpacing,
         float ChildInset,
-        float ChildRightInset,
-        float TreeLineInset);
+        float EdgeInset,
+        float TreeLineInset)
+    {
+        public float LeftInset(int depth) => depth == 0 ? EdgeInset : ChildInset * depth;
+    }
 
     public readonly record struct ColorMarker(Vector4 Color, string Label, string Tooltip);
 
@@ -59,6 +71,7 @@ internal sealed class SceneListRow(EditorListCard listCard)
         public required string Id { get; init; }
         public required string Name { get; init; }
         public required string Detail { get; init; }
+        public IReadOnlyList<EditorBadge>? NameBadges { get; init; }
         public required string TypeLabel { get; init; }
         public required FontAwesomeIcon TypeIcon { get; init; }
         public IDalamudTextureWrap? ItemIcon { get; init; }
@@ -66,11 +79,9 @@ internal sealed class SceneListRow(EditorListCard listCard)
         public Status? Status { get; init; }
         public ColorMarker? ColorMarker { get; init; }
         public required bool Emphasized { get; init; }
-        public required bool Visible { get; init; }
+        public bool? Visible { get; init; }
         public required bool Locked { get; init; }
         public required bool Selected { get; init; }
-        public float? LeftInset { get; init; }
-        public float? RightInset { get; init; }
     }
 
     public readonly record struct Folder
@@ -89,33 +100,54 @@ internal sealed class SceneListRow(EditorListCard listCard)
         public Status? Status { get; init; }
     }
 
+    public static void DrawContextActions(Action clipboard, Action organize, Action? selection = null, Action? state = null, Action? removal = null)
+    {
+        if (selection is not null)
+        {
+            selection();
+            EditorContextMenu.DrawSeparator();
+        }
+
+        clipboard();
+        DrawSection(organize);
+        DrawSection(state);
+        DrawSection(removal);
+
+        static void DrawSection(Action? draw)
+        {
+            if (draw is null)
+                return;
+
+            EditorContextMenu.DrawSeparator();
+            draw();
+        }
+    }
+
     public static Metrics ResolveMetrics(SceneListRowSize size)
     {
         float scale = ImGuiHelpers.GlobalScale;
         float lineHeight = ImGui.GetTextLineHeight();
-        return size switch
-        {
-            SceneListRowSize.Compact => new Metrics(
-                size,
-                MathF.Max(34f * scale, lineHeight + (14f * scale)),
-                MathF.Max(38f * scale, lineHeight + (16f * scale)),
-                2f * scale,
-                32f * scale,
-                4f * scale,
-                18f * scale),
-            _ => new Metrics(
-                size,
-                MathF.Max(52f * scale, (lineHeight * 2f) + (20f * scale)),
-                MathF.Max(44f * scale, (lineHeight * 2f) + (14f * scale)),
-                2f * scale,
-                32f * scale,
-                4f * scale,
-                18f * scale),
-        };
+        bool compact = size == SceneListRowSize.Compact;
+        float itemHeight = compact ? MathF.Max(34f * scale, lineHeight + 14f * scale) : MathF.Max(52f * scale, lineHeight * 2f + 20f * scale);
+        float folderHeight = compact ? MathF.Max(38f * scale, lineHeight + 16f * scale) : MathF.Max(44f * scale, lineHeight * 2f + 14f * scale);
+        return new(size, itemHeight, folderHeight, 2f * scale, 32f * scale, 4f * scale, 18f * scale);
     }
 
-    public static EditorListCard.Interaction DrawInteraction(Item item, Metrics metrics)
-        => DrawInteraction(item.Id, item.Selected, metrics.ItemHeight, item.LeftInset, item.RightInset);
+    public EditorListCard.Interaction DrawItem<TContext>(Item item, Metrics metrics, TContext context, Action<TContext> drawContextMenu, int depth = 0)
+    {
+        var input = DrawInteraction(item.Id, item.Selected, metrics.ItemHeight, metrics.LeftInset(depth), metrics.EdgeInset);
+        DrawContextMenu(item.Id, context, drawContextMenu);
+        DrawContent(item, metrics, input);
+        return input;
+    }
+
+    private static void DrawContextMenu<TContext>(string id, TContext context, Action<TContext> draw)
+    {
+        using var menu = EditorContextMenu.BeginForLastItem($"##{id}:context");
+
+        if (menu)
+            draw(context);
+    }
 
     public EditorListCard.Interaction DrawSection(
         string id,
@@ -127,7 +159,7 @@ internal sealed class SceneListRow(EditorListCard listCard)
     {
         float scale = ImGuiHelpers.GlobalScale;
         float height = MathF.Max(36f * scale, ImGui.GetTextLineHeight() + 16f * scale);
-        EditorListCard.Interaction interaction = DrawInteraction(id, false, height, null, null);
+        EditorListCard.Interaction interaction = DrawInteraction(id, false, height, 4f * scale, 4f * scale);
 
         if (!ImGui.IsRectVisible(interaction.Min, interaction.Max))
         {
@@ -147,9 +179,8 @@ internal sealed class SceneListRow(EditorListCard listCard)
         EditorIcon.DrawCentered(drawList, icon,
             new Vector2(interaction.Min.X + 29f * scale, centerY - 8f * scale),
             new Vector2(interaction.Min.X + 45f * scale, centerY + 8f * scale), accent, 0.88f);
-        float right = EditorBadgeRenderer.DrawRightAligned(drawList, badges, null,
-            interaction.Max.X - 8f * scale, centerY - EditorBadgeRenderer.Height * 0.5f,
-            selected: false, contentAlpha: 1f, panelSurface: true);
+        float right = new EditorBadgeRenderer(badges).DrawRightAligned(drawList,
+            new(interaction.Max.X - 8f * scale, centerY - EditorBadgeRenderer.Height * 0.5f), EditorBadgeRenderer.Frame.Panel);
         float textX = interaction.Min.X + 53f * scale;
         EditorTextUtility.ClippedText label = EditorTextUtility.ClipTextToWidthResult(name, MathF.Max(1f, right - textX - 8f * scale));
         drawList.AddText(new Vector2(textX, centerY - ImGui.GetTextLineHeight() * 0.5f), ImGui.GetColorU32(ThemeColors.Text), label.Text);
@@ -165,20 +196,13 @@ internal sealed class SceneListRow(EditorListCard listCard)
         Action<TContext> drawContextMenu,
         ReadOnlySpan<FolderAction> actions = default,
         bool allowCollapse = true,
-        float? leftInset = null,
-        float? rightInset = null)
+        int depth = 0)
     {
         EditorListCard.Interaction interaction = DrawInteraction(folder.Id, folder.Selected, metrics.FolderHeight,
-            leftInset, rightInset, ImGuiSelectableFlags.AllowItemOverlap);
+            metrics.LeftInset(depth), metrics.EdgeInset, ImGuiSelectableFlags.AllowItemOverlap);
         ImGuiContextPtr imgui = ImGui.GetCurrentContext();
         bool clickedByPointer = interaction.Clicked && imgui.NavActivatePressedId != imgui.LastItemData.ID;
-        using (EditorContextMenu.PopupScope menu = EditorContextMenu.BeginForLastItem($"##{folder.Id}:context"))
-        {
-            if (menu)
-            {
-                drawContextMenu(context);
-            }
-        }
+        DrawContextMenu(folder.Id, context, drawContextMenu);
 
         DrawFolderChrome(folder, interaction);
         float scale = ImGuiHelpers.GlobalScale;
@@ -228,24 +252,21 @@ internal sealed class SceneListRow(EditorListCard listCard)
         float contentRight = actions.IsEmpty ? right : actionStart.X - 8f * scale;
         DrawFolderContent(folder, metrics, interaction, contentRight);
         return new FolderResult(folder.Collapsed, new RowGeometry(interaction.Min, interaction.Max),
-            clickedAction, clickedSelection, interaction.RightClicked);
+            clickedAction, clickedSelection);
     }
 
     private static EditorListCard.Interaction DrawInteraction(
         string id,
         bool selected,
         float height,
-        float? leftInset,
-        float? rightInset,
+        float leftInset,
+        float rightInset,
         ImGuiSelectableFlags flags = ImGuiSelectableFlags.None)
     {
-        float scale = ImGuiHelpers.GlobalScale;
         Vector2 startPos = ImGui.GetCursorPos();
-        float resolvedLeftInset = leftInset ?? (4f * scale);
-        float resolvedRightInset = rightInset ?? (4f * scale);
-        float width = MathF.Max(1f, ImGui.GetContentRegionAvail().X - resolvedLeftInset - resolvedRightInset);
+        float width = MathF.Max(1f, ImGui.GetContentRegionAvail().X - leftInset - rightInset);
 
-        ImGui.SetCursorPosX(startPos.X + resolvedLeftInset);
+        ImGui.SetCursorPosX(startPos.X + leftInset);
         EditorListCard.Interaction interaction = EditorListCard.DrawInteraction(
             id,
             selected,
@@ -257,7 +278,7 @@ internal sealed class SceneListRow(EditorListCard listCard)
         return interaction;
     }
 
-    public void DrawContent(Item item, Metrics metrics, EditorListCard.Interaction interaction)
+    private void DrawContent(Item item, Metrics metrics, EditorListCard.Interaction interaction)
     {
         if (!ImGui.IsRectVisible(interaction.Min, interaction.Max))
         {
@@ -463,11 +484,9 @@ internal sealed class SceneListRow(EditorListCard listCard)
         Metrics metrics,
         Vector4 accent,
         int depth,
-        float itemHeight,
         TContext context,
         Func<TItem, int, TContext, RowGeometry> drawItem,
-        Func<TFolder, int, TContext, FolderResult> drawFolder,
-        Action<TFolder, int, TContext> drawChildren)
+        Func<TFolder, int, TContext, RowGeometry> drawTree)
     {
         if (items.Count == 0 && folders.Count == 0)
         {
@@ -477,7 +496,7 @@ internal sealed class SceneListRow(EditorListCard listCard)
         int childDepth = depth + 1;
         using FolderChildrenScope children = new(metrics, accent, childDepth);
         using (UiVirtualList.Scope list = UiVirtualList.Begin(items.Count,
-                   UiVirtualListOptions.Rows(itemHeight, metrics.ItemSpacing) with { DrawTrailingSpacing = folders.Count > 0 }))
+                   UiVirtualListOptions.Rows(metrics.ItemHeight, metrics.ItemSpacing) with { DrawTrailingSpacing = folders.Count > 0 }))
         {
             while (list.Step())
             {
@@ -491,14 +510,7 @@ internal sealed class SceneListRow(EditorListCard listCard)
 
         for (int index = 0; index < folders.Count; ++index)
         {
-            TFolder folder = folders[index];
-            FolderResult row = drawFolder(folder, childDepth, context);
-            children.Add(row.Geometry);
-            if (!row.Collapsed)
-            {
-                drawChildren(folder, childDepth, context);
-            }
-
+            children.Add(drawTree(folders[index], childDepth, context));
             children.AddSpacing(index + 1 < folders.Count);
         }
     }
@@ -616,15 +628,14 @@ internal sealed class SceneListRow(EditorListCard listCard)
             ? MathF.Min(110f * scale, MathF.Max(0f, availableNameWidth - EditorListCard.MinimumTextWidth))
             : 0f;
         float nameWidth = MathF.Max(1f, availableNameWidth - colorBadgeReserve);
-        string renderedName = EditorTextUtility.ClipTextToWidth(item.Name, nameWidth);
-        drawList.AddText(new Vector2(nameX, interaction.Min.Y + padY), ImGui.GetColorU32(textColor), renderedName);
+        float nameEnd = EditorBadgeRenderer.DrawLabeled(item.Name, item.NameBadges, new(nameX, interaction.Min.Y + padY), nameWidth, textColor, item.Selected);
 
         if (item.ColorMarker is { } colorMarker)
         {
             DrawLargeColorMarker(
                 drawList,
                 colorMarker,
-                nameX + ImGui.CalcTextSize(renderedName).X + (8f * scale),
+                nameEnd + (8f * scale),
                 right,
                 interaction.Min.Y + padY,
                 item.Accent,
@@ -633,16 +644,22 @@ internal sealed class SceneListRow(EditorListCard listCard)
         }
 
         float detailY = interaction.Min.Y + padY + lineHeight + (4f * scale);
-        FontAwesomeIcon visibilityIcon = item.Visible ? FontAwesomeIcon.Eye : FontAwesomeIcon.EyeSlash;
-        float visibilityWidth = MathF.Max(lineHeight, EditorIcon.Measure(visibilityIcon).Size.X);
-        // center on visible text bounds instead of the font's line padding
-        ImFontPtr font = ImGui.GetFont();
-        ImFontGlyphPtr ascender = (ImFontGlyphPtr)font.FindGlyph('A');
-        ImFontGlyphPtr descender = (ImFontGlyphPtr)font.FindGlyph('g');
-        float textCenterY = detailY + ((ascender.Y0 + descender.Y1) * ImGui.GetFontSize() / font.FontSize * 0.5f);
-        _ = DrawVisibilityState(drawList, nameX + visibilityWidth, textCenterY - (lineHeight * 0.5f),
-            item.Visible, lineHeight, textColor.W);
-        float detailX = nameX + visibilityWidth + (8f * scale);
+        float detailX = nameX;
+
+        if (item.Visible is bool visible)
+        {
+            FontAwesomeIcon visibilityIcon = visible ? FontAwesomeIcon.Eye : FontAwesomeIcon.EyeSlash;
+            float visibilityWidth = MathF.Max(lineHeight, EditorIcon.Measure(visibilityIcon).Size.X);
+            // center on visible text bounds instead of the font's line padding
+            ImFontPtr font = ImGui.GetFont();
+            ImFontGlyphPtr ascender = (ImFontGlyphPtr)font.FindGlyph('A');
+            ImFontGlyphPtr descender = (ImFontGlyphPtr)font.FindGlyph('g');
+            float textCenterY = detailY + ((ascender.Y0 + descender.Y1) * ImGui.GetFontSize() / font.FontSize * 0.5f);
+            _ = DrawVisibilityState(drawList, nameX + visibilityWidth, textCenterY - (lineHeight * 0.5f),
+                visible, lineHeight, textColor.W);
+            detailX += visibilityWidth + (8f * scale);
+        }
+
         drawList.AddText(
             new Vector2(detailX, detailY),
             ImGui.GetColorU32(detailColor),
@@ -675,22 +692,20 @@ internal sealed class SceneListRow(EditorListCard listCard)
         }
 
         right = DrawLockState(drawList, right, stateIconY, item.Locked, lineHeight, textColor.W);
-        right = DrawVisibilityState(drawList, right, stateIconY, item.Visible, lineHeight, textColor.W);
+
+        if (item.Visible is bool visible)
+            right = DrawVisibilityState(drawList, right, stateIconY, visible, lineHeight, textColor.W);
 
         float nameX = iconMax.X + (7f * scale);
         float markerWidth = item.ColorMarker.HasValue ? 18f * scale : 0f;
         float nameWidth = MathF.Max(1f, right - nameX - markerWidth - (6f * scale));
-        string renderedName = EditorTextUtility.ClipTextToWidth(item.Name, nameWidth);
-        drawList.AddText(
-            new Vector2(nameX, centerY - (lineHeight * 0.5f)),
-            ImGui.GetColorU32(textColor),
-            renderedName);
+        float nameEnd = EditorBadgeRenderer.DrawLabeled(item.Name, item.NameBadges, new(nameX, centerY - lineHeight * 0.5f), nameWidth, textColor, item.Selected);
 
         if (item.ColorMarker is { } colorMarker)
         {
             float swatchEdge = 10f * scale;
             Vector2 swatchMin = new(
-                nameX + ImGui.CalcTextSize(renderedName).X + (6f * scale),
+                nameEnd + (6f * scale),
                 centerY - (swatchEdge * 0.5f));
             Vector2 swatchMax = swatchMin + new Vector2(swatchEdge);
             drawList.AddRectFilled(swatchMin, swatchMax, ImGui.GetColorU32(colorMarker.Color), 2f * scale);

@@ -51,37 +51,22 @@ internal sealed class SharedGroupAssetResolver(IObjectAssetFiles gameData, Layou
 
     public static AssetDependencyPaths AnalyzeSharedGroupDependencies(
         IObjectAssetFiles gameData,
-        string requestedSharedGroupPath,
         ObjectResolvedPath effectivePath,
         CancellationToken cancellationToken = default)
-        => AnalyzeSharedGroupDependencies(gameData, requestedSharedGroupPath, effectivePath, includeWallpaperModel: false, cancellationToken).Dependencies;
-
-    public static (AssetDependencyPaths Dependencies, string WallpaperModelPath) AnalyzeSharedGroupDependencies(
-        IObjectAssetFiles gameData,
-        string requestedSharedGroupPath,
-        ObjectResolvedPath effectivePath,
-        bool includeWallpaperModel,
-        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string normalizedRequestedPath = ObjectResolvedPath.FromGamePath(requestedSharedGroupPath).Path;
-
-        if (!GameAssetPathRules.IsFileKind(normalizedRequestedPath, GameAssetFileKind.Sgb))
-        {
-            return (AssetDependencyPaths.Empty, string.Empty);
-        }
 
         if (effectivePath.Kind == ObjectResolvedPathKind.GamePath && !gameData.FileExists(effectivePath.Path))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return (AssetDependencyPaths.Empty, string.Empty);
+            return AssetDependencyPaths.Empty;
         }
 
         SharedGroupFile? file = ReadSharedGroupFile(gameData, LayoutDiscoveryMode.ModelsAndVfx, ReadPurpose.Dependencies, effectivePath,
-            cancellationToken, includeWallpaperModel, out string wallpaperModelPath);
+            cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        return file is null ? (AssetDependencyPaths.Incomplete, string.Empty)
-            : (new AssetDependencyPaths(file.Dependencies, file.IsComplete), wallpaperModelPath);
+        return file is null ? AssetDependencyPaths.Incomplete
+            : new AssetDependencyPaths(file.Dependencies, file.IsComplete) { WallpaperModelPath = file.WallpaperModelPath };
     }
 
     private bool FileExists(string path)
@@ -108,8 +93,7 @@ internal sealed class SharedGroupAssetResolver(IObjectAssetFiles gameData, Layou
             return file;
         }
 
-        file = ReadSharedGroupFile(_gameData, _mode, _purpose, ObjectResolvedPath.FromGamePath(path),
-            cancellationToken, includeWallpaperModel: false, out _);
+        file = ReadSharedGroupFile(_gameData, _mode, _purpose, ObjectResolvedPath.FromGamePath(path), cancellationToken);
 
         if (file is { IsComplete: true })
         {
@@ -120,10 +104,9 @@ internal sealed class SharedGroupAssetResolver(IObjectAssetFiles gameData, Layou
     }
 
     private static SharedGroupFile? ReadSharedGroupFile(IObjectAssetFiles gameData, LayoutDiscoveryMode mode, ReadPurpose purpose,
-        ObjectResolvedPath effectivePath, CancellationToken cancellationToken, bool includeWallpaperModel, out string wallpaperModelPath)
+        ObjectResolvedPath effectivePath, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        wallpaperModelPath = string.Empty;
         try
         {
             using ObjectAssetFileData file = ObjectAssetFileUtility.ReadResolvedFile(gameData, effectivePath, cancellationToken);
@@ -134,9 +117,9 @@ internal sealed class SharedGroupAssetResolver(IObjectAssetFiles gameData, Layou
                 return null;
             }
 
-            LayoutFileReader reader = new(bytes.Span, effectivePath.Path);
+            LayoutFileReader.SectionReader sections = new(new(bytes.Span, effectivePath.Path), cancellationToken);
 
-            if (reader.Read<FileHeader>(0).Magic != LayoutFileReader.SharedGroupMagic)
+            if (!sections.IsSharedGroup)
             {
                 return null;
             }
@@ -149,22 +132,23 @@ internal sealed class SharedGroupAssetResolver(IObjectAssetFiles gameData, Layou
             List<Matrix4x4>? previewTransforms = null;
             bool bgObjectsComplete = file.IsComplete;
             bool vfxComplete = file.IsComplete;
-            HousingMaterialUtility.WallpaperSlots wallpaper = default;
-            byte dependencyWallpaperId = includeWallpaperModel ? HousingMaterialUtility.GetWallpaperInstanceId(reader, cancellationToken) : (byte)0;
-            string dependencyWallpaperPath = string.Empty;
+            byte wallpaperId = 0;
+            string? wallpaperModelPath = null;
             LayoutInstanceVisitor collectInstance = CollectInstance;
-            bool hasScene = reader.VisitSections((scene, _) =>
+            bool hasScene = false;
+            while (sections.TryRead(LayoutFileReader.SceneSection, out LayoutFileReader scene))
             {
-                scene.VisitSceneInstances(collectInstance, cancellationToken);
-
-                if (collectPreview)
+                if (!hasScene && (collectPreview || collectDependencies))
                 {
-                    wallpaper.VisitScene(scene);
+                    wallpaperId = HousingMaterialUtility.ReadWallpaperSlot(scene);
                 }
-            }, cancellationToken, LayoutFileReader.SceneSection);
-            wallpaperModelPath = dependencyWallpaperPath;
+
+                hasScene = true;
+                scene.VisitSceneInstances(collectInstance, cancellationToken);
+            }
+
             return new(instances is null ? [] : instances, previewTransforms, colliders?.ToArray() ?? [], dependencies?.ToArray() ?? [],
-                wallpaper.InstanceId, hasScene && bgObjectsComplete, hasScene && vfxComplete);
+                wallpaperModelPath, hasScene && bgObjectsComplete, hasScene && vfxComplete);
 
             void CollectInstance(LayoutFileReader scene, int offset, FileLayerGroupInstance instance)
             {
@@ -222,16 +206,19 @@ internal sealed class SharedGroupAssetResolver(IObjectAssetFiles gameData, Layou
                     return;
                 }
 
+                bool wallpaper = wallpaperId != 0 && kind == GameAssetFileKind.Mdl && instance.Key == wallpaperId;
+
+                if (wallpaper)
+                {
+                    wallpaperId = 0;
+                    wallpaperModelPath = path;
+                }
+
                 dependencies?.Add(path);
 
                 if (!collectDependencies)
                 {
-                    (instances ??= []).Add(new(path, kind, instance.Key, autoPlay));
-                }
-                else if (dependencyWallpaperId != 0 && instance.Key == dependencyWallpaperId && kind == GameAssetFileKind.Mdl
-                    && dependencyWallpaperPath.Length == 0)
-                {
-                    dependencyWallpaperPath = path;
+                    (instances ??= []).Add(new(path, kind, wallpaper, autoPlay));
                 }
 
                 if (collectPreview)
@@ -282,14 +269,14 @@ internal sealed class SharedGroupAssetResolver(IObjectAssetFiles gameData, Layou
         List<Matrix4x4>? PreviewTransforms,
         IReadOnlyList<BgColliderDefinition> ColliderDefinitions,
         IReadOnlyList<string> Dependencies,
-        byte WallpaperInstanceId,
+        string? WallpaperModelPath,
         bool BgObjectsComplete,
         bool VfxComplete)
     {
         public bool IsComplete => BgObjectsComplete && VfxComplete;
     }
 
-    private readonly record struct SharedGroupInstance(string Path, GameAssetFileKind Kind, uint Id, bool AutoPlay);
+    private readonly record struct SharedGroupInstance(string Path, GameAssetFileKind Kind, bool Wallpaper, bool AutoPlay);
 
     private sealed class SharedGroupAssetCollector(
         SharedGroupAssetResolver resolver,
@@ -366,7 +353,6 @@ internal sealed class SharedGroupAssetResolver(IObjectAssetFiles gameData, Layou
                 return;
             }
 
-            byte wallpaperInstanceId = _recursionStack.Count == 1 ? file.WallpaperInstanceId : (byte)0;
             for (int i = 0; i < file.Instances.Count; ++i)
             {
                 _cancellationToken.ThrowIfCancellationRequested();
@@ -374,7 +360,7 @@ internal sealed class SharedGroupAssetResolver(IObjectAssetFiles gameData, Layou
                 switch (instance.Kind)
                 {
                     case GameAssetFileKind.Mdl:
-                        CollectBgObject(instance.Path, WorldTransform(i), wallpaperInstanceId != 0 && instance.Id == wallpaperInstanceId);
+                        CollectBgObject(instance.Path, WorldTransform(i), instance.Wallpaper && _recursionStack.Count == 1);
                         break;
                     case GameAssetFileKind.Sgb:
                         CollectNestedSharedGroup(instance.Path, WorldTransform(i));

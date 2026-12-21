@@ -114,7 +114,7 @@ internal sealed partial class ObjectCreateActions
     internal bool TryOpenLibraryEntry(ObjectLibrarySnapshot library, Guid entryId)
     {
         ObjectLibraryEntry? currentEntry = ObjectLibraryQuery.FindEntry(library, entryId);
-        if (currentEntry is null || !CanUseLibraryPreset(currentEntry.Preset))
+        if (currentEntry is null || currentEntry.Preset is { } preset && !CanUseLibraryPreset(preset))
         {
             return false;
         }

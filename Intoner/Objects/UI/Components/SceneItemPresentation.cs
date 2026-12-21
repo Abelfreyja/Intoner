@@ -8,33 +8,39 @@ using Intoner.Objects.UI.Components;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
 using Intoner.Services.Gpu;
+using Intoner.UI.Performance;
+using System.Collections.Immutable;
 
 namespace Intoner.Objects.UI;
 
 internal static class SceneItemPresentation
 {
+    private const string PlaceSeparator = " - ";
 
-    internal static List<DisplaySnapshot> FilterDisplays(
-        IReadOnlyList<DisplaySnapshot> displays,
-        string filter)
+    internal sealed record EnvironmentRow(SceneEnvironment Environment, string Id, EditorBadge[] LocationBadges, string Detail);
+
+    internal static IEnumerable<EnvironmentRow> FilterEnvironments(ImmutableArray<SceneEnvironment> entries, string[] tokens,
+        ISceneLocationService locations)
     {
-        string[] searchTokens = SearchTermUtility.BuildSearchTokens(filter);
-        if (searchTokens.Length == 0)
+        foreach (SceneEnvironment environment in entries)
         {
-            return [.. displays];
-        }
+            var metadata = locations.GetTerritoryMetadata(environment.Location.TerritoryId);
+            if (string.IsNullOrWhiteSpace(metadata.TerritoryName))
+                metadata = metadata with { TerritoryName = TerritoryLabel(environment.Location) };
 
-        return displays
-            .Where(display => SearchTermUtility.MatchesSearchText(
-                SearchTermUtility.BuildSearchText(
-                [
-                    display.Name,
-                    display.Settings.Target.Name,
-                    display.Settings.Target.Kind.ToString(),
-                ]),
-                searchTokens))
-            .ToList();
+            string world = DescribeWorldSelection(environment.Location.Worlds, locations).Worlds;
+            string time = environment.MinuteOfDay is int minute ? $" | {minute / 60:00}:{minute % 60:00}" : string.Empty;
+            string weather = environment.WeatherId is byte id ? $" | {locations.GetWeather(id).Name}" : string.Empty;
+            string detail = world + time + weather;
+
+            if (SearchTermUtility.MatchesFields(tokens, environment.Name, metadata.TerritoryName, detail, environment.FolderPath))
+                yield return new(environment, $"environmentEntry:{environment.Id:N}", BuildTerritoryBadges(metadata), detail);
+        }
     }
+
+    internal static IEnumerable<DisplaySnapshot> FilterDisplays(IReadOnlyList<DisplaySnapshot> displays, string[] tokens)
+        => tokens.Length == 0 ? displays : displays.Where(display => SearchTermUtility.MatchesFields(tokens,
+            display.Name, display.Settings.Target.Name, display.Settings.Target.Kind.ToString()));
 
     internal static string BuildDisplayStatus(DisplaySnapshot display)
         => $"{(display.Visible ? "visible" : "hidden")} | {BuildDisplaySourceStatus(display, includeKind: false)}";
@@ -59,6 +65,78 @@ internal static class SceneItemPresentation
         => target.Kind == WindowsCaptureTargetKind.Monitor
             ? "Monitor"
             : "Window";
+
+    internal static EditorBadge[] BuildTerritoryBadges(ObjectTerritoryMetadata territory)
+    {
+        string name = territory.TerritoryName;
+        return
+        [
+            EditorBadge.IconOnly(FontAwesomeIcon.MapMarkerAlt, "Territory", name, ThemeColors.AccentPrimary),
+            EditorBadge.Label(name) with { CompactText = CompactPlace(territory) },
+        ];
+    }
+
+    private static UiText.CompactLabel CompactPlace(ObjectTerritoryMetadata territory)
+    {
+        if (territory.PlaceName is not { } place)
+            return new(territory.TerritoryName);
+
+        int dot = place.IndexOf('・');
+        int colon = place.IndexOf('：');
+
+        if (dot > 0 && colon > dot)
+            return new(place, place.Remove(dot, colon - dot));
+
+        int quote = place.IndexOf('「');
+
+        if (quote > 0 && place.IndexOf('」', quote) > quote)
+            return new(place, place[quote..]);
+
+        int divider = place.IndexOf(PlaceSeparator, StringComparison.Ordinal);
+
+        if (ObjectHousingAddress.TryResolveDistrict(territory.TerritoryId, out _))
+            return CompactHousingPlace(place, divider);
+
+        if (divider > 0)
+            return new(place, place[(divider + PlaceSeparator.Length)..]);
+
+        int first = place.IndexOf(' ');
+
+        if (first > 0 && place.LastIndexOf(' ') > first && territory.TerritoryName.StartsWith(place[..first] + PlaceSeparator, StringComparison.Ordinal))
+            return new(place, place[(first + 1)..], keepEnd: false);
+
+        return new(place);
+    }
+
+    private static UiText.CompactLabel CompactHousingPlace(string place, int divider)
+    {
+        if (divider > 0)
+        {
+            // english has "Private Cottage", french has "Chambre individuelle"...
+            int space = place.AsSpan(0, divider).IndexOf(' ');
+
+            if (space <= 0)
+                return new(place);
+
+            string kind = place[..space] is "Private" or "Company" ? place[(space + 1)..divider] : place[..space];
+            string district = place[(divider + PlaceSeparator.Length)..];
+
+            if (district.StartsWith("The ", StringComparison.Ordinal))
+                district = district[4..];
+
+            return new(place, $"{kind}{PlaceSeparator}{district}", keepEnd: false);
+        }
+
+        // german housing labels put the district in parentheses
+        const string prefix = "Privat";
+        int open = place.IndexOf(" (", StringComparison.Ordinal);
+
+        if (open <= prefix.Length || !place.StartsWith(prefix, StringComparison.Ordinal) || !place.EndsWith(')'))
+            return new(place);
+
+        string type = place[prefix.Length..open];
+        return new(place, $"{char.ToUpperInvariant(type[0])}{type[1..]}{PlaceSeparator}{place[(open + 2)..^1]}", keepEnd: false);
+    }
 
     internal static EditorBadge[] BuildLocationBadges(IReadOnlyList<SceneCreationContext> locations, ISceneLocationService worldNames)
     {
@@ -158,7 +236,7 @@ internal static class SceneItemPresentation
         return (string.Join(", ", dataCenters.Order(StringComparer.Ordinal)), string.Join(", ", worlds));
     }
 
-    private static string TerritoryLabel(SceneCreationContext location)
+    internal static string TerritoryLabel(SceneCreationContext location)
     {
         if (!string.IsNullOrWhiteSpace(location.TerritoryName))
             return location.TerritoryName;

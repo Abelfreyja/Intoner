@@ -78,8 +78,9 @@ internal static class CategoryRail
         Vector4 textColor = selected ? ThemeColors.Text : ThemeColors.TextDisabled;
 
         EditorIcon.DrawCentered(drawList, ResolveCategoryIcon(category.Tab), iconPos, iconPos + new Vector2(Scaled(16f), ImGui.GetTextLineHeight()), accent);
-        float badgeLeft = EditorBadgeRenderer.DrawRightAligned(drawList, null, countBadge, rowMax.X - Scaled(8f),
-            rowMin.Y + (rowSize.Y - EditorBadgeRenderer.Height) * 0.5f, selected, 1f, panelSurface: true);
+        float badgeLeft = new EditorBadgeRenderer(null, countBadge).DrawRightAligned(drawList,
+            new(rowMax.X - Scaled(8f), rowMin.Y + (rowSize.Y - EditorBadgeRenderer.Height) * 0.5f),
+            new(selected, PanelSurface: true));
         float labelWidth = MathF.Max(0f, badgeLeft - Scaled(4f) - labelPos.X);
         EditorTextUtility.ClippedText label = EditorTextUtility.ClipTextToWidthResult(category.Label, labelWidth);
         drawList.AddText(labelPos, ImGui.GetColorU32(textColor), label.Text);
