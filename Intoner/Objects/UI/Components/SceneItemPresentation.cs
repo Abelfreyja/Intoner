@@ -10,6 +10,7 @@ using Intoner.Scene;
 using Intoner.Services.Gpu;
 using Intoner.UI.Performance;
 using System.Collections.Immutable;
+using System.Numerics;
 
 namespace Intoner.Objects.UI;
 
@@ -17,7 +18,7 @@ internal static class SceneItemPresentation
 {
     private const string PlaceSeparator = " - ";
 
-    internal sealed record EnvironmentRow(SceneEnvironment Environment, string Id, EditorBadge[] LocationBadges, string Detail);
+    internal sealed record EnvironmentRow(SceneEnvironment Environment, string Id, Vector4 Accent, EditorBadge[] LocationBadges, string Detail);
 
     internal static IEnumerable<EnvironmentRow> FilterEnvironments(ImmutableArray<SceneEnvironment> entries, string[] tokens,
         ISceneLocationService locations)
@@ -34,7 +35,10 @@ internal static class SceneItemPresentation
             string detail = world + time + weather;
 
             if (SearchTermUtility.MatchesFields(tokens, environment.Name, metadata.TerritoryName, detail, environment.FolderPath))
-                yield return new(environment, $"environmentEntry:{environment.Id:N}", BuildTerritoryBadges(metadata), detail);
+            {
+                Vector4 accent = EditorColors.EnvironmentAccent(environment.RowColor);
+                yield return new(environment, $"environmentEntry:{environment.Id:N}", accent, BuildTerritoryBadges(metadata, accent), detail);
+            }
         }
     }
 
@@ -66,13 +70,13 @@ internal static class SceneItemPresentation
             ? "Monitor"
             : "Window";
 
-    internal static EditorBadge[] BuildTerritoryBadges(ObjectTerritoryMetadata territory)
+    internal static EditorBadge[] BuildTerritoryBadges(ObjectTerritoryMetadata territory, Vector4 accent)
     {
         string name = territory.TerritoryName;
         return
         [
-            EditorBadge.IconOnly(FontAwesomeIcon.MapMarkerAlt, "Territory", name, ThemeColors.AccentPrimary),
-            EditorBadge.Label(name) with { CompactText = CompactPlace(territory) },
+            EditorBadge.IconOnly(FontAwesomeIcon.MapMarkerAlt, "Territory", name, accent),
+            EditorBadge.Label(name, color: accent) with { CompactText = CompactPlace(territory) },
         ];
     }
 

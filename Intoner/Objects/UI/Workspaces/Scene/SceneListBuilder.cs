@@ -65,7 +65,7 @@ internal sealed record PlacedTreeNode(
     public bool HasLockedEnvironment { get; init; }
     public string Detail { get; init; } = string.Empty;
     public SceneGroupSnapshot? SceneGroup { get; init; }
-    public Vector4 Accent => SceneGroup is null ? FolderColorPicker.ResolveAccent(ColorValue) : EditorColors.GroupAccent;
+    public Vector4 Accent => SceneGroup is null ? EditorColors.FolderAccent(ColorValue) : EditorColors.GroupAccent;
     public IReadOnlyList<SceneGroupSnapshot> Groups { get; init; } = [];
     public IReadOnlyList<SceneItemSnapshot> GetActionItems() => Groups.Count == 0 ? AllObjects : [.. AllObjects, .. Groups];
     public SceneListRow.FolderAction[] Actions { get; init; } = [];

@@ -226,6 +226,9 @@ internal ref struct EditorBadgeRenderer
     {
         public static Frame Panel => new(false, PanelSurface: true);
 
+        public static Frame InteractivePanel(bool selected, bool hovered, Vector4 accent)
+            => new(selected, PanelSurface: true, Border: selected || hovered ? accent : null);
+
         public void DrawBackground(ImDrawListPtr drawList, Vector2 min, Vector2 max)
         {
             float rounding = Scaled(5f);
@@ -252,7 +255,7 @@ internal ref struct EditorBadgeRenderer
     }
 
     public static float DrawLabeled(string label, IReadOnlyList<EditorBadge>? badges, Vector2 position, float width,
-        Vector4 color, bool selected = false)
+        Vector4 color, Frame? frame = null)
     {
         var draw = ImGui.GetWindowDrawList();
         EditorBadgeRenderer group = badges is { Count: > 0 } ? new(badges) : default;
@@ -279,7 +282,7 @@ internal ref struct EditorBadgeRenderer
 
         float top = position.Y + (ImGui.GetTextLineHeight() - Height) * 0.5f;
         float left = end + gap;
-        return group.DrawAt(draw, new(left, top), position.X + width - left, new(selected, color.W, PanelSurface: true));
+        return group.DrawAt(draw, new(left, top), position.X + width - left, (frame ?? Frame.Panel) with { Alpha = color.W });
     }
 
     public static bool DrawInline(IReadOnlyList<EditorBadge> badges, float maxWidth = float.PositiveInfinity,

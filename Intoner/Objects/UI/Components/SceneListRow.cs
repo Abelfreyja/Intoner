@@ -137,7 +137,7 @@ internal sealed class SceneListRow(EditorListCard listCard)
     {
         var input = DrawInteraction(item.Id, item.Selected, metrics.ItemHeight, metrics.LeftInset(depth), metrics.EdgeInset);
         DrawContextMenu(item.Id, context, drawContextMenu);
-        DrawContent(item, metrics, input);
+        DrawContent(item, metrics.Size, input);
         return input;
     }
 
@@ -217,8 +217,7 @@ internal sealed class SceneListRow(EditorListCard listCard)
             if (folder.Status is { } status)
                 right = DrawStatusIndicator(drawList, right, centerY, status, 1f);
 
-            float lineHeight = ImGui.GetTextLineHeight();
-            right = DrawLockState(drawList, right, centerY - lineHeight * 0.5f, folder.Locked, lineHeight, 1f);
+            right = DrawLockState(drawList, new(right, centerY), folder.Locked, 1f);
         }
 
         float edge = MathF.Max(22f * scale, ImGui.GetTextLineHeight() + 6f * scale);
@@ -276,25 +275,6 @@ internal sealed class SceneListRow(EditorListCard listCard)
         Vector2 endPos = ImGui.GetCursorPos();
         ImGui.SetCursorPos(new Vector2(startPos.X, endPos.Y));
         return interaction;
-    }
-
-    private void DrawContent(Item item, Metrics metrics, EditorListCard.Interaction interaction)
-    {
-        if (!ImGui.IsRectVisible(interaction.Min, interaction.Max))
-        {
-            return;
-        }
-
-        DrawChrome(interaction, item);
-
-        if (metrics.Size == SceneListRowSize.Compact)
-        {
-            DrawCompactContent(interaction, item);
-        }
-        else
-        {
-            DrawLargeContent(interaction, item);
-        }
     }
 
     private void DrawFolderChrome(Folder folder, EditorListCard.Interaction interaction)
@@ -572,7 +552,7 @@ internal sealed class SceneListRow(EditorListCard listCard)
         }
     }
 
-    private void DrawChrome(EditorListCard.Interaction interaction, Item item)
+    private void DrawChrome(EditorListCard.Interaction interaction, in Item item)
     {
         float contentAlpha = (item.Emphasized, item.Locked) switch
         {
@@ -592,126 +572,67 @@ internal sealed class SceneListRow(EditorListCard listCard)
             item.Selected ? 0.95f : 0.62f);
     }
 
-    private static unsafe void DrawLargeContent(EditorListCard.Interaction interaction, Item item)
+    private void DrawContent(in Item item, SceneListRowSize size, EditorListCard.Interaction interaction)
     {
+        if (!ImGui.IsRectVisible(interaction.Min, interaction.Max))
+            return;
+
+        DrawChrome(interaction, item);
+
         ImDrawListPtr drawList = ImGui.GetWindowDrawList();
+        bool compact = size == SceneListRowSize.Compact;
         float scale = ImGuiHelpers.GlobalScale;
-        float padX = 10f * scale;
-        float padY = 8f * scale;
+        float padX = (compact ? 9f : 10f) * scale;
         float lineHeight = ImGui.GetTextLineHeight();
+        float centerY = interaction.Min.Y + (interaction.Max.Y - interaction.Min.Y) * 0.5f;
         float contentAlpha = item.Locked ? 0.72f : 1f;
         Vector4 textColor = ThemeColors.Text with { W = ThemeColors.Text.W * contentAlpha };
         Vector4 detailColor = ThemeColors.TextDisabled with { W = 0.88f * contentAlpha };
 
-        float iconEdge = item.ItemIcon is null ? 18f * scale : 36f * scale;
-        Vector2 iconMin = new(
-            interaction.Min.X + padX,
-            interaction.Min.Y + (((interaction.Max.Y - interaction.Min.Y) - iconEdge) * 0.5f));
+        float imageEdge = compact ? 24f : 36f;
+        float iconEdge = (item.ItemIcon is null ? 18f : imageEdge) * scale;
+        Vector2 iconMin = new(interaction.Min.X + padX, centerY - iconEdge * 0.5f);
         Vector2 iconMax = iconMin + new Vector2(iconEdge);
         DrawItemIcon(drawList, iconMin, iconMax, item, textColor.W);
 
         float right = interaction.Max.X - padX;
-        float centerY = interaction.Min.Y + ((interaction.Max.Y - interaction.Min.Y) * 0.5f);
         if (item.Status is { } status)
-        {
             right = DrawStatusIndicator(drawList, right, centerY, status, textColor.W);
-        }
 
-        if (item.Locked)
-        {
-            right = DrawLockState(drawList, right - (6f * scale), centerY - (lineHeight * 0.5f), true, lineHeight, textColor.W);
-        }
+        float lockGap = !compact && item.Locked ? 6f * scale : 0f;
+        right = DrawLockState(drawList, new(right - lockGap, centerY), item.Locked, textColor.W);
+        if (compact && item.Visible is bool visible)
+            right = DrawVisibilityState(drawList, new(right, centerY), visible, textColor.W);
 
-        float nameX = iconMax.X + (7f * scale);
-        float availableNameWidth = right - nameX - (8f * scale);
-        float colorBadgeReserve = item.ColorMarker.HasValue
-            ? MathF.Min(110f * scale, MathF.Max(0f, availableNameWidth - EditorListCard.MinimumTextWidth))
-            : 0f;
-        float nameWidth = MathF.Max(1f, availableNameWidth - colorBadgeReserve);
-        float nameEnd = EditorBadgeRenderer.DrawLabeled(item.Name, item.NameBadges, new(nameX, interaction.Min.Y + padY), nameWidth, textColor, item.Selected);
+        Vector2 name = new(iconMax.X + 7f * scale, compact ? centerY - lineHeight * 0.5f : interaction.Min.Y + 8f * scale);
+        float gap = (compact ? 6f : 8f) * scale;
+        float width = right - name.X - gap;
+        if (item.ColorMarker.HasValue)
+            width -= compact ? 18f * scale : Math.Clamp(width - EditorListCard.MinimumTextWidth, 0f, 110f * scale);
 
-        if (item.ColorMarker is { } colorMarker)
-        {
-            DrawLargeColorMarker(
-                drawList,
-                colorMarker,
-                nameEnd + (8f * scale),
-                right,
-                interaction.Min.Y + padY,
-                item.Accent,
-                item.Selected,
-                detailColor);
-        }
+        var frame = EditorBadgeRenderer.Frame.InteractivePanel(item.Selected, interaction.Hovered, item.Accent);
+        float end = EditorBadgeRenderer.DrawLabeled(item.Name, item.NameBadges, name, MathF.Max(1f, width), textColor, frame);
+        DrawColorMarker(item, new(end + gap, name.Y), right, compact, detailColor);
 
-        float detailY = interaction.Min.Y + padY + lineHeight + (4f * scale);
-        float detailX = nameX;
-
-        if (item.Visible is bool visible)
-        {
-            FontAwesomeIcon visibilityIcon = visible ? FontAwesomeIcon.Eye : FontAwesomeIcon.EyeSlash;
-            float visibilityWidth = MathF.Max(lineHeight, EditorIcon.Measure(visibilityIcon).Size.X);
-            // center on visible text bounds instead of the font's line padding
-            ImFontPtr font = ImGui.GetFont();
-            ImFontGlyphPtr ascender = (ImFontGlyphPtr)font.FindGlyph('A');
-            ImFontGlyphPtr descender = (ImFontGlyphPtr)font.FindGlyph('g');
-            float textCenterY = detailY + ((ascender.Y0 + descender.Y1) * ImGui.GetFontSize() / font.FontSize * 0.5f);
-            _ = DrawVisibilityState(drawList, nameX + visibilityWidth, textCenterY - (lineHeight * 0.5f),
-                visible, lineHeight, textColor.W);
-            detailX += visibilityWidth + (8f * scale);
-        }
-
-        drawList.AddText(
-            new Vector2(detailX, detailY),
-            ImGui.GetColorU32(detailColor),
-            EditorTextUtility.ClipTextToWidth(
-                item.Detail,
-                MathF.Max(1f, right - detailX)));
+        if (!compact)
+            DrawDetail(item, new(name.X, name.Y + lineHeight + 4f * scale), right, detailColor, textColor.W);
     }
 
-    private static void DrawCompactContent(EditorListCard.Interaction interaction, Item item)
+    private static void DrawDetail(in Item item, Vector2 position, float right, Vector4 color, float iconAlpha)
     {
         ImDrawListPtr drawList = ImGui.GetWindowDrawList();
-        float scale = ImGuiHelpers.GlobalScale;
-        float padX = 9f * scale;
-        float lineHeight = ImGui.GetTextLineHeight();
-        float centerY = interaction.Min.Y + ((interaction.Max.Y - interaction.Min.Y) * 0.5f);
-        float iconEdge = item.ItemIcon is null ? 18f * scale : 24f * scale;
-        float iconY = centerY - (iconEdge * 0.5f);
-        float stateIconY = centerY - (lineHeight * 0.5f);
-        float contentAlpha = item.Locked ? 0.72f : 1f;
-        Vector4 textColor = ThemeColors.Text with { W = ThemeColors.Text.W * contentAlpha };
-
-        Vector2 iconMin = new(interaction.Min.X + padX, iconY);
-        Vector2 iconMax = iconMin + new Vector2(iconEdge);
-        DrawItemIcon(drawList, iconMin, iconMax, item, textColor.W);
-
-        float right = interaction.Max.X - padX;
-        if (item.Status is { } status)
-        {
-            right = DrawStatusIndicator(drawList, right, centerY, status, textColor.W);
-        }
-
-        right = DrawLockState(drawList, right, stateIconY, item.Locked, lineHeight, textColor.W);
-
         if (item.Visible is bool visible)
-            right = DrawVisibilityState(drawList, right, stateIconY, visible, lineHeight, textColor.W);
-
-        float nameX = iconMax.X + (7f * scale);
-        float markerWidth = item.ColorMarker.HasValue ? 18f * scale : 0f;
-        float nameWidth = MathF.Max(1f, right - nameX - markerWidth - (6f * scale));
-        float nameEnd = EditorBadgeRenderer.DrawLabeled(item.Name, item.NameBadges, new(nameX, centerY - lineHeight * 0.5f), nameWidth, textColor, item.Selected);
-
-        if (item.ColorMarker is { } colorMarker)
         {
-            float swatchEdge = 10f * scale;
-            Vector2 swatchMin = new(
-                nameEnd + (6f * scale),
-                centerY - (swatchEdge * 0.5f));
-            Vector2 swatchMax = swatchMin + new Vector2(swatchEdge);
-            drawList.AddRectFilled(swatchMin, swatchMax, ImGui.GetColorU32(colorMarker.Color), 2f * scale);
-            drawList.AddRect(swatchMin, swatchMax, ImGui.GetColorU32(item.Accent with { W = 0.62f }), 2f * scale);
-            DrawTooltip(swatchMin, swatchMax, colorMarker.Tooltip, item.Accent);
+            // center on visible text bounds instead of the font's line padding
+            ImFontPtr font = ImGui.GetFont();
+            ImFontGlyphPtr ascender = ImGui.FindGlyph(font, 'A');
+            ImFontGlyphPtr descender = ImGui.FindGlyph(font, 'g');
+            float textCenterY = position.Y + ((ascender.Y0 + descender.Y1) * ImGui.GetFontSize() / font.FontSize * 0.5f);
+            position.X = DrawVisibilityState(drawList, new(position.X, textCenterY), visible, iconAlpha, leading: true);
         }
+
+        drawList.AddText(position, ImGui.GetColorU32(color),
+            EditorTextUtility.ClipTextToWidth(item.Detail, MathF.Max(1f, right - position.X)));
     }
 
     private static void DrawTypeIcon(
@@ -731,7 +652,7 @@ internal sealed class SceneListRow(EditorListCard listCard)
         ImDrawListPtr drawList,
         Vector2 min,
         Vector2 max,
-        Item item,
+        in Item item,
         float contentAlpha)
     {
         if (item.ItemIcon is not { } itemIcon)
@@ -778,65 +699,55 @@ internal sealed class SceneListRow(EditorListCard listCard)
         return center.X - radius - (8f * scale);
     }
 
-    private static float DrawLockState(ImDrawListPtr drawList, float right, float y, bool locked, float edge, float alpha)
-        => locked ? DrawStateIcon(drawList, right, y, FontAwesomeIcon.Lock, "Locked", ThemeColors.DimRed, edge, alpha) : right;
+    private static float DrawLockState(ImDrawListPtr drawList, Vector2 position, bool locked, float alpha)
+        => locked ? DrawStateIcon(drawList, position, FontAwesomeIcon.Lock, "Locked", ThemeColors.DimRed, alpha) : position.X;
 
-    private static float DrawVisibilityState(ImDrawListPtr drawList, float right, float y, bool visible, float edge, float alpha)
-        => DrawStateIcon(drawList, right, y, visible ? FontAwesomeIcon.Eye : FontAwesomeIcon.EyeSlash,
-            visible ? "Visible" : "Hidden", visible ? ThemeColors.TextDisabled : ThemeColors.DimRed, edge, alpha);
+    private static float DrawVisibilityState(ImDrawListPtr drawList, Vector2 position, bool visible, float alpha, bool leading = false)
+        => DrawStateIcon(drawList, position, visible ? FontAwesomeIcon.Eye : FontAwesomeIcon.EyeSlash,
+            visible ? "Visible" : "Hidden", visible ? ThemeColors.TextDisabled : ThemeColors.DimRed, alpha, leading);
 
-    private static float DrawStateIcon(
-        ImDrawListPtr drawList,
-        float right,
-        float y,
-        FontAwesomeIcon icon,
-        string tooltip,
-        Vector4 color,
-        float edge,
-        float contentAlpha)
+    private static float DrawStateIcon(ImDrawListPtr drawList, Vector2 position, FontAwesomeIcon icon,
+        string tooltip, Vector4 color, float alpha, bool leading = false)
     {
-        Vector2 iconSize = EditorIcon.Measure(icon).Size;
-        float width = MathF.Max(edge, iconSize.X);
-        float height = MathF.Max(edge, iconSize.Y);
-        Vector2 min = new(right - width, y + ((edge - height) * 0.5f));
-        Vector2 max = min + new Vector2(width, height);
-        EditorIcon.DrawCentered(drawList, icon, min, max, color with { W = contentAlpha });
+        EditorIcon.Metrics metrics = EditorIcon.Measure(icon);
+        Vector2 size = Vector2.Max(new Vector2(ImGui.GetTextLineHeight()), metrics.Size);
+        Vector2 min = new(leading ? position.X : position.X - size.X, position.Y - size.Y * 0.5f);
+        Vector2 max = min + size;
+        EditorIcon.DrawCentered(drawList, icon, metrics, min, max, color with { W = alpha });
         DrawTooltip(min, max, icon, tooltip, color);
-        return min.X - (5f * ImGuiHelpers.GlobalScale);
+        return leading ? max.X + 8f * ImGuiHelpers.GlobalScale : min.X - 5f * ImGuiHelpers.GlobalScale;
     }
 
-    private static void DrawLargeColorMarker(
-        ImDrawListPtr drawList,
-        ColorMarker marker,
-        float left,
-        float right,
-        float y,
-        Vector4 accent,
-        bool selected,
-        Vector4 textColor)
+    private static void DrawColorMarker(in Item item, Vector2 position, float right, bool compact, Vector4 textColor)
     {
-        float scale = ImGuiHelpers.GlobalScale;
-        float swatchEdge = MathF.Max(12f * scale, ImGui.GetTextLineHeight() - (2f * scale));
-        if (left + swatchEdge > right)
-        {
+        if (item.ColorMarker is not { } marker)
             return;
-        }
 
-        Vector2 swatchMin = new(left, y + MathF.Max(0f, (ImGui.GetTextLineHeight() - swatchEdge) * 0.5f));
-        Vector2 swatchMax = swatchMin + new Vector2(swatchEdge);
-        drawList.AddRectFilled(swatchMin, swatchMax, ImGui.GetColorU32(marker.Color), 3f * scale);
-        drawList.AddRect(swatchMin, swatchMax, ImGui.GetColorU32(accent with { W = selected ? 0.78f : 0.58f }), 3f * scale);
+        float scale = ImGuiHelpers.GlobalScale;
+        float lineHeight = ImGui.GetTextLineHeight();
+        float edge = compact ? 10f * scale : MathF.Max(12f * scale, lineHeight - 2f * scale);
+        if (!compact && position.X + edge > right)
+            return;
 
-        float labelX = swatchMax.X + (6f * scale);
-        if (labelX < right)
+        ImDrawListPtr drawList = ImGui.GetWindowDrawList();
+        float rounding = (compact ? 2f : 3f) * scale;
+        float borderAlpha = (compact, item.Selected) switch
         {
-            drawList.AddText(
-                new Vector2(labelX, y),
-                ImGui.GetColorU32(textColor),
-                EditorTextUtility.ClipTextToWidth(marker.Label, right - labelX));
-        }
+            (true, _) => 0.62f,
+            (_, true) => 0.78f,
+            _         => 0.58f,
+        };
+        Vector2 min = new(position.X, EditorLayout.CenterY(position.Y, lineHeight, edge));
+        Vector2 max = min + new Vector2(edge);
+        drawList.AddRectFilled(min, max, ImGui.GetColorU32(marker.Color), rounding);
+        drawList.AddRect(min, max, ImGui.GetColorU32(item.Accent with { W = borderAlpha }), rounding);
 
-        DrawTooltip(swatchMin, new Vector2(right, swatchMax.Y), marker.Tooltip, accent);
+        float labelX = max.X + 6f * scale;
+        if (!compact && labelX < right)
+            drawList.AddText(new Vector2(labelX, position.Y), ImGui.GetColorU32(textColor),
+                EditorTextUtility.ClipTextToWidth(marker.Label, right - labelX));
+
+        DrawTooltip(min, compact ? max : new Vector2(right, max.Y), marker.Tooltip, item.Accent);
     }
 
     private static void DrawTooltip(Vector2 min, Vector2 max, string text, Vector4 accent)

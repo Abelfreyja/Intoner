@@ -1,5 +1,3 @@
-using Intoner.Objects.Utils;
-
 namespace Intoner.Objects.Library;
 
 /// <summary> owns reusable object presets, folders, and prefabs </summary>
@@ -396,12 +394,13 @@ internal sealed class ObjectLibrary : IObjectLibrary, IDisposable
 
     public bool TrySetGroupColor(Guid groupId, string color)
     {
-        string normalized = ObjectFolderUtility.SanitizeFolderColorValue(color);
         lock (_stateLock)
         {
-            return ObjectLibraryHierarchy.Create(_current).TryGetGroup(groupId, out ObjectLibraryGroup group)
-                && !string.Equals(group.Color, normalized, StringComparison.OrdinalIgnoreCase)
-                && TryPublishGroup(group with { Color = normalized });
+            if (!ObjectLibraryHierarchy.Create(_current).TryGetGroup(groupId, out ObjectLibraryGroup group))
+                return false;
+
+            var updated = group with { Color = color };
+            return !string.Equals(group.Color, updated.Color, StringComparison.Ordinal) && TryPublishGroup(updated);
         }
     }
 

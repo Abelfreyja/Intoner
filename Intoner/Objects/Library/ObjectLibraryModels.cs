@@ -1,4 +1,5 @@
 using Intoner.Objects.Models;
+using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -48,7 +49,13 @@ internal abstract record ObjectLibraryGroup
     public required Guid Id { get; init; }
     public required string Name { get; init; }
     public Guid? ParentFolderId { get; init; }
-    public string Color { get; init; } = string.Empty;
+
+    public string Color
+    {
+        get;
+        init => field = ColorUtility.NormalizeHexColor(value) ?? string.Empty;
+    } = string.Empty;
+
     public required DateTimeOffset CreatedAtUtc { get; init; }
 }
 

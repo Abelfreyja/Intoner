@@ -1,5 +1,4 @@
 using Intoner.Objects.Models;
-using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Collections.Immutable;
 
@@ -75,7 +74,7 @@ internal static class ObjectLibraryPrefabFactory
         {
             Id = Guid.NewGuid(),
             Name = normalizedName,
-            Color = ObjectFolderUtility.SanitizeFolderColorValue(source.Color),
+            Color = source.Color,
             CreatedAtUtc = createdAt,
             CapturedIn = source.Location,
             EntryIds = entries.Select(static entry => entry.Id).ToArray(),

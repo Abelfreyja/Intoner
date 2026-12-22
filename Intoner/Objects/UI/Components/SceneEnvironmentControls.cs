@@ -128,7 +128,7 @@ internal sealed class SceneEnvironmentControls(
             Detail = entry.Detail,
             TypeLabel = "Environment",
             TypeIcon = Icon,
-            Accent = ThemeColors.AccentPrimary,
+            Accent = entry.Accent,
             Status = GetStatus(activity, layoutId, environment),
             Emphasized = activity.Contributes(layoutId, environment.Id),
             Locked = environment.Locked,
@@ -192,6 +192,19 @@ internal sealed class SceneEnvironmentControls(
 
             if (EditorContextMenu.DrawItem(unlocked ? FontAwesomeIcon.Lock : FontAwesomeIcon.Unlock, $"{(unlocked ? "Lock" : "Unlock")} {noun}"))
                 ToggleLock(lockedRow);
+
+            if (unlocked && EditorAccentPicker.Draw("Environment Color", selection.RowColor, EditorColors.EnvironmentAccent()) is { } color)
+            {
+                var targets = commands.PrepareEnvironmentAction();
+
+                if (targets.IsEmpty)
+                    return;
+
+                var edits = targets.Select(target => target with { After = target.Before with { RowColor = color } }).ToArray();
+
+                if (_inspection.TrySave(edits))
+                    ImGui.CloseCurrentPopup();
+            }
         }, removal: () =>
         {
             if (EditorContextMenu.DrawItem(FontAwesomeIcon.Trash, $"Delete {noun}", enabled: unlocked, color: ThemeColors.DimRed))
@@ -235,7 +248,7 @@ internal sealed class SceneEnvironmentControls(
             titleBadges = [environment.Enabled && awayBadge is { } locationBadge ? locationBadge : EditorBadge.Label(status.Label, Icon, status.Color)];
         }
 
-        EditorHeroCard.DrawCompact("environment-inspector-hero", Icon, title, ThemeColors.AccentPrimary,
+        EditorHeroCard.DrawCompact("environment-inspector-hero", Icon, title, EditorColors.EnvironmentAccent(presets.RowColor),
             new EditorHeroCard.Actions(
                 [new("environmentLock", FontAwesomeIcon.Unlock, $"Lock {noun}"),
                     new("environmentRemove", FontAwesomeIcon.Trash, $"Delete {noun}", IconColor: ThemeColors.DimRed, TooltipTitleColor: ThemeColors.DimRed)],

@@ -147,7 +147,7 @@ internal sealed class EnvironmentInspection(
         if (changed && input == 0 && preview is null)
         {
             history.CommitPendingInspectorEdits();
-            Save(_targets);
+            TrySave(_targets);
         }
         else if (changed)
         {
@@ -175,7 +175,7 @@ internal sealed class EnvironmentInspection(
 
         try
         {
-            Save(preview.Edits);
+            TrySave(preview.Edits);
         }
         finally
         {
@@ -183,8 +183,12 @@ internal sealed class EnvironmentInspection(
         }
     }
 
-    private void Save(IReadOnlyList<SceneEnvironmentEdit> edits)
-        => FailedUpdate = environments.TryUpdate(edits) ? null : edits[0].Key;
+    public bool TrySave(IReadOnlyList<SceneEnvironmentEdit> edits)
+    {
+        bool saved = environments.TryUpdate(edits);
+        FailedUpdate = saved ? null : edits[0].Key;
+        return saved;
+    }
 
     private SceneEnvironmentPreview? CreatePreview(bool switchedInput)
     {

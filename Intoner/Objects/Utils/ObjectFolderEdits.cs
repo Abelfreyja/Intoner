@@ -43,22 +43,20 @@ internal static class ObjectFolderEdits
 
     public static SceneContentState SetFolderColor(SceneContentState state, Guid? layoutId, string folderPath, string colorValue)
     {
-        var sanitizedFolderPath = ObjectFolderUtility.SanitizeFolderPath(folderPath);
-        if (string.IsNullOrEmpty(sanitizedFolderPath))
-        {
-            return state;
-        }
+        string path = ObjectFolderUtility.SanitizeFolderPath(folderPath);
 
-        string color = ObjectFolderUtility.SanitizeFolderColorValue(colorValue);
+        if (path.Length == 0)
+            return state;
+
+        string? color = ColorUtility.NormalizeHexColor(colorValue);
         IEnumerable<ObjectFolderSnapshot> folders = state[layoutId].Folders;
 
-        if (color.Length > 0)
-            folders = folders.Append(new(sanitizedFolderPath));
+        if (color is not null)
+            folders = folders.Append(new(path));
 
-        string? value = color.Length > 0 ? color : null;
         return state.WithFolders(layoutId, ObjectFolderUtility.OrderFolderEntries(folders.Select(folder =>
-            string.Equals(ObjectFolderUtility.SanitizeFolderPath(folder.Path), sanitizedFolderPath, StringComparison.OrdinalIgnoreCase)
-                ? folder with { Color = value }
+            string.Equals(ObjectFolderUtility.SanitizeFolderPath(folder.Path), path, StringComparison.OrdinalIgnoreCase)
+                ? folder with { Color = color }
                 : folder)));
     }
 

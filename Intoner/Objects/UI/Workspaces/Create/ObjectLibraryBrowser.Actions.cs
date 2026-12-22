@@ -117,6 +117,14 @@ internal sealed partial class ObjectLibraryBrowser
             _dialogs.RenameGroup(libraryGroup);
         }
 
+        string label = prefab is null ? "Folder Color" : "Prefab Color";
+
+        if (EditorAccentPicker.Draw(label, libraryGroup.Color, EditorColors.FolderAccent()) is { } color
+         && _objectLibrary.TrySetGroupColor(libraryGroup.Id, color))
+        {
+            ImGui.CloseCurrentPopup();
+        }
+
         EditorContextMenu.DrawSeparator();
         if (EditorContextMenu.DrawItem(
                 FontAwesomeIcon.Unlink,
@@ -130,13 +138,6 @@ internal sealed partial class ObjectLibraryBrowser
             {
                 _browserSelection.Library.SetExpanded(libraryGroup.Id, false);
             }
-        }
-
-        EditorContextMenu.DrawSectionLabel($"{groupType} Color");
-        if (FolderColorPicker.Draw($"objectLibraryGroupColor:{libraryGroup.Id}", libraryGroup.Color) is { } color
-         && _objectLibrary.TrySetGroupColor(libraryGroup.Id, color))
-        {
-            ImGui.CloseCurrentPopup();
         }
     }
 

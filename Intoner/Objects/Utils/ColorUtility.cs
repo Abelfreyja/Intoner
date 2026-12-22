@@ -53,21 +53,20 @@ internal static class ColorUtility
     public static Vector4 ToOpaqueNormalizedColor(ByteColor color)
         => new(color.R / 255f, color.G / 255f, color.B / 255f, 1f);
 
-    public static bool TryParseHexColor(string? value, out Vector4 color)
+    public static string? NormalizeHexColor(string? value)
     {
-        color = default;
         if (!TryParseHexBytes(value, out var red, out var green, out var blue, out var alpha))
-        {
-            return false;
-        }
+            return null;
 
-        color = new Vector4(
-            red / 255f,
-            green / 255f,
-            blue / 255f,
-            alpha / 255f);
-        return true;
+        return alpha == byte.MaxValue
+            ? $"#{red:X2}{green:X2}{blue:X2}"
+            : $"#{red:X2}{green:X2}{blue:X2}{alpha:X2}";
     }
+
+    public static Vector4 ParseHexColor(string? value, Vector4 defaultColor)
+        => TryParseHexBytes(value, out var red, out var green, out var blue, out var alpha)
+            ? new Vector4(red / 255f, green / 255f, blue / 255f, alpha / 255f)
+            : defaultColor;
 
     public static bool TryParseHexBytes(string? value, out byte red, out byte green, out byte blue, out byte alpha)
     {
@@ -76,26 +75,22 @@ internal static class ColorUtility
         blue = 0;
         alpha = 255;
 
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return false;
-        }
+        var hex = value.AsSpan().Trim().TrimStart('#');
 
-        var hex = value.Trim().TrimStart('#');
         if (hex.Length is not (6 or 8))
         {
             return false;
         }
 
-        if (!byte.TryParse(hex.AsSpan(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out red)
-            || !byte.TryParse(hex.AsSpan(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out green)
-            || !byte.TryParse(hex.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out blue))
+        if (!byte.TryParse(hex.Slice(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out red)
+            || !byte.TryParse(hex.Slice(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out green)
+            || !byte.TryParse(hex.Slice(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out blue))
         {
             return false;
         }
 
         return hex.Length == 6
-               || byte.TryParse(hex.AsSpan(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out alpha);
+               || byte.TryParse(hex.Slice(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out alpha);
     }
 
     public static int ComputeRgbDistanceSquared(byte leftR, byte leftG, byte leftB, byte rightR, byte rightG, byte rightB)

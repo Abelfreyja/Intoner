@@ -1,5 +1,6 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
+using Intoner.Objects.UI.Components;
 using Intoner.Scene;
 using System.Collections.Immutable;
 
@@ -63,6 +64,7 @@ internal sealed class EnvironmentSelection
     public ImmutableArray<SceneEnvironmentEdit> Entries { get; } = [];
     private bool HasMissing { get; }
     public EnvironmentSelection Complete => HasMissing ? Empty : this;
+    public string? RowColor { get; }
     public bool? Enabled { get; } = false;
     public bool EnableOnToggle => Enabled != true;
 
@@ -107,6 +109,7 @@ internal sealed class EnvironmentSelection
                 ++enabled;
         }
 
+        RowColor = InspectorSelection.TryGet(entries, static edit => edit.Before.RowColor ?? string.Empty, out var color) ? color : null;
         Entries = entries.DrainToImmutable();
         Enabled = enabled == 0 || enabled == Entries.Length ? enabled != 0 : null;
     }

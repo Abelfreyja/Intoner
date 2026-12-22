@@ -238,18 +238,9 @@ internal sealed partial class SceneEditorCommands
 
     internal bool TrySetFolderColorWithHistory(Guid? layoutId, string folderPath, string colorValue)
     {
-        var sanitizedFolderPath = ObjectFolderUtility.SanitizeFolderPath(folderPath);
-        if (string.IsNullOrEmpty(sanitizedFolderPath))
-        {
-            return false;
-        }
-
-        var sanitizedColorValue = ObjectFolderUtility.SanitizeFolderColorValue(colorValue);
         var beforeState = _sceneView.CaptureContent([layoutId]);
-        var afterState = ObjectFolderEdits.SetFolderColor(beforeState, layoutId, sanitizedFolderPath, sanitizedColorValue);
-        var title = string.IsNullOrEmpty(sanitizedColorValue)
-            ? "Clear Folder Color"
-            : "Set Folder Color";
+        var afterState = ObjectFolderEdits.SetFolderColor(beforeState, layoutId, folderPath, colorValue);
+        string title = colorValue.Length == 0 ? "Clear Folder Color" : "Set Folder Color";
         return _historyCoordinator.TryApplySceneEdit(SceneHistoryKind.Organization, title, new(SceneLayoutChange.Between(beforeState, afterState)));
     }
 

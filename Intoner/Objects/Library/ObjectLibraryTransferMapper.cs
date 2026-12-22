@@ -174,8 +174,6 @@ internal static class ObjectLibraryTransferMapper
             if (name.Length == 0)
                 return false;
 
-            string color = ObjectFolderUtility.SanitizeFolderColorValue(group.Color);
-
             if (group.Kind == ObjectLibraryTransferKind.Folder)
             {
                 folders.Add(new ObjectLibraryFolder
@@ -183,7 +181,7 @@ internal static class ObjectLibraryTransferMapper
                     Id = groupIds[group.Id],
                     Name = name,
                     ParentFolderId = parentFolderId,
-                    Color = color,
+                    Color = group.Color,
                     CreatedAtUtc = createdAt,
                 });
                 continue;
@@ -199,7 +197,7 @@ internal static class ObjectLibraryTransferMapper
                 Id = groupIds[group.Id],
                 Name = name,
                 ParentFolderId = parentFolderId,
-                Color = color,
+                Color = group.Color,
                 CreatedAtUtc = createdAt,
                 CapturedIn = capturedIn,
                 EntryIds = group.EntryIds.Select(id => entryIds[id]).ToArray(),

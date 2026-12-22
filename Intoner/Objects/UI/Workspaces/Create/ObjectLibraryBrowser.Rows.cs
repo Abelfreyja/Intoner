@@ -89,7 +89,7 @@ internal sealed partial class ObjectLibraryBrowser
         SceneListRow.Metrics metrics,
         int depth)
     {
-        Vector4 accent = FolderColorPicker.ResolveAccent(group.Source.Color);
+        Vector4 accent = EditorColors.FolderAccent(group.Source.Color);
         bool isPrefab = group.Source is ObjectLibraryPrefab;
         SceneListRow.Folder row = new()
         {

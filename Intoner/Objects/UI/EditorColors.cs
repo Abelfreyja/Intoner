@@ -1,7 +1,9 @@
 using Intoner.Objects.Catalog;
 using Intoner.Objects.Models;
 using Intoner.Objects.UI.Services;
+using Intoner.Objects.Utils;
 using Intoner.Scene;
+using Intoner.Services.Configuration;
 using System.Numerics;
 
 namespace Intoner.Objects.UI;
@@ -16,17 +18,11 @@ internal static class EditorColors
     public static Vector4 GizmoTranslationDragPath => ThemeColors.Color(0.75f, 0.75f, 0.80f, 0.90f);
     public static Vector4 GizmoRotationDragHighlight => ThemeColors.Color(1f, 0.70f, 0.30f, 0.75f);
 
-    public const string FolderPurple = "#AD8AF5";
+    public static Vector4 FolderAccent(string? color = null)
+        => ColorUtility.ParseHexColor(color, ThemeColors.GetPreset(UiColorPreset.Purple).Primary);
 
-    public static readonly IReadOnlyList<string> FolderSwatches =
-    [
-        FolderPurple,
-        "#A6C2FF",
-        "#7CD68A",
-        "#FFE97A",
-        "#FFB366",
-        "#D44444",
-    ];
+    public static Vector4 EnvironmentAccent(string? color = null)
+        => ColorUtility.ParseHexColor(color, ThemeColors.AccentPrimary);
 
     public static Vector4 TransformModeAccent(GizmoTransformMode mode)
         => mode switch

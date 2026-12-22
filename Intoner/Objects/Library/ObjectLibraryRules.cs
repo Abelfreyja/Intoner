@@ -155,7 +155,6 @@ internal static class ObjectLibraryRules
         {
             Name = name,
             ParentFolderId = NormalizeParentFolderId(prefab.ParentFolderId),
-            Color = ObjectFolderUtility.SanitizeFolderColorValue(prefab.Color),
             EntryIds = members.Select(static entry => entry.Id).ToArray(),
         };
         return true;
@@ -216,7 +215,6 @@ internal static class ObjectLibraryRules
             {
                 Name = name,
                 ParentFolderId = NormalizeParentFolderId(folder.ParentFolderId),
-                Color = ObjectFolderUtility.SanitizeFolderColorValue(folder.Color),
             });
         }
 

@@ -547,8 +547,7 @@ internal sealed class SceneWorkspace
             OpenRenameFolderDialog(group.LayoutId, group.FolderKey);
         }
 
-        EditorContextMenu.DrawSectionLabel("Folder Color");
-        if (FolderColorPicker.Draw($"placedFolderColor:{group.FolderKey}", group.ColorValue) is { } colorValue
+        if (EditorAccentPicker.Draw("Folder Color", group.ColorValue, EditorColors.FolderAccent()) is { } colorValue
          && _sceneCommands.TrySetFolderColorWithHistory(group.LayoutId, group.FolderKey, colorValue))
         {
             ImGui.CloseCurrentPopup();

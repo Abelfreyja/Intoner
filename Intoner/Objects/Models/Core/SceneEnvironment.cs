@@ -43,6 +43,13 @@ internal sealed record SceneEnvironment(
     public bool Locked { get; init; }
     public string FolderPath { get; init; } = string.Empty;
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RowColor
+    {
+        get;
+        init => field = ColorUtility.NormalizeHexColor(value);
+    }
+
     public const int MinutesPerDay = 24 * 60;
 
     internal bool HasApplicableOverrides => MinuteOfDay.HasValue || WeatherId.HasValue || Appearance is { IsEmpty: false } appearance

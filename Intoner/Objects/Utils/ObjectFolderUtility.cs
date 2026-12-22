@@ -1,6 +1,5 @@
 using Intoner.Objects.Models;
 using Intoner.Scene;
-using System.Numerics;
 
 namespace Intoner.Objects.Utils;
 
@@ -196,7 +195,7 @@ internal static class ObjectFolderUtility
         {
             string path = AddFolderPath(paths, folder.Path, includeParents);
 
-            if (path.Length > 0 && SanitizeFolderColorValue(folder.Color) is { Length: > 0 } color)
+            if (path.Length > 0 && ColorUtility.NormalizeHexColor(folder.Color) is { } color)
                 colors.TryAdd(path, color);
         }
 
@@ -245,11 +244,9 @@ internal static class ObjectFolderUtility
         foreach ((string key, string value) in colors)
         {
             string path = SanitizeFolderPath(key);
-            string color = SanitizeFolderColorValue(value);
-            if (path.Length > 0 && color.Length > 0)
-            {
+
+            if (path.Length > 0 && ColorUtility.NormalizeHexColor(value) is { } color)
                 normalizedColors[path] = color;
-            }
         }
 
         return ToFolderEntries(CreateFolderSet(paths), normalizedColors);
@@ -277,16 +274,6 @@ internal static class ObjectFolderUtility
         return TextUtility.ResolveAvailableName(preferred, existingPaths);
     }
 
-    public static string SanitizeFolderColorValue(string? colorValue)
-    {
-        if (!TryParseFolderColorValue(colorValue, out var parsedColor))
-        {
-            return string.Empty;
-        }
-
-        return FormatFolderColorValue(parsedColor);
-    }
-
     public static string GetFolderColorValue(IEnumerable<ObjectFolderSnapshot> folders, string folderPath)
     {
         string path = SanitizeFolderPath(folderPath);
@@ -296,35 +283,10 @@ internal static class ObjectFolderUtility
         foreach (var folder in folders)
         {
             if (string.Equals(SanitizeFolderPath(folder.Path), path, StringComparison.OrdinalIgnoreCase)
-                && SanitizeFolderColorValue(folder.Color) is { Length: > 0 } color)
+                && ColorUtility.NormalizeHexColor(folder.Color) is { } color)
                 return color;
         }
 
         return string.Empty;
-    }
-
-    public static bool TryParseFolderColorValue(string? colorValue, out Vector4 color)
-    {
-        if (string.IsNullOrWhiteSpace(colorValue))
-        {
-            color = default;
-            return false;
-        }
-
-        if (ColorUtility.TryParseHexColor(colorValue.Trim(), out color))
-        {
-            return true;
-        }
-
-        color = default;
-        return false;
-    }
-
-    public static string FormatFolderColorValue(Vector4 color)
-    {
-        var byteColor = ColorUtility.ToByteColor(color);
-        return byteColor.A >= 255
-            ? $"#{byteColor.R:X2}{byteColor.G:X2}{byteColor.B:X2}"
-            : $"#{byteColor.R:X2}{byteColor.G:X2}{byteColor.B:X2}{byteColor.A:X2}";
     }
 }

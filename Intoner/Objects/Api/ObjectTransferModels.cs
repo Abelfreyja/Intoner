@@ -36,7 +36,8 @@ internal sealed record EnvironmentTransfer(
     [property: Key(0)] WorldEnvironment Preset,
     [property: Key(1)] string FolderPath,
     [property: Key(2)] bool Locked,
-    [property: Key(3)] DisabledEnvironmentTransfer? DisabledOverrides = null);
+    [property: Key(3)] DisabledEnvironmentTransfer? DisabledOverrides = null,
+    [property: Key(4)] string? RowColor = null);
 
 [MessagePackObject(AllowPrivate = true)]
 internal sealed record DisabledEnvironmentTransfer(

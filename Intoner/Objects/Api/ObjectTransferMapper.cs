@@ -227,6 +227,7 @@ internal static class ObjectTransferMapper
         {
             FolderPath = transfer.FolderPath,
             Locked = transfer.Locked,
+            RowColor = transfer.RowColor,
             DisabledOverrides = transfer.DisabledOverrides is { } saved ? new()
             {
                 MinuteOfDay = saved.MinuteOfDay,
@@ -241,7 +242,7 @@ internal static class ObjectTransferMapper
         DisabledEnvironmentOverrides? disabled = entry.DisabledOverrides;
         return new EnvironmentTransfer(ObjectApiMapper.ToWorldEnvironment(entry), entry.FolderPath, entry.Locked,
             disabled is null ? null : new DisabledEnvironmentTransfer(disabled.MinuteOfDay, disabled.WeatherId,
-                EnvironmentAppearanceMapper.ToApi(disabled.Appearance)));
+                EnvironmentAppearanceMapper.ToApi(disabled.Appearance)), entry.RowColor);
     }
 
     private static bool TryCreateDocument(
