@@ -38,7 +38,7 @@ internal sealed class ObjectAssetSharedGroupCache : IObjectAssetSharedGroupCache
         cancellationToken.ThrowIfCancellationRequested();
         string path = ObjectResolvedPath.FromGamePath(sharedGroupPath).Path;
 
-        if (!ObjectAssetPathRules.IsCatalogSharedGroupPath(path))
+        if (ObjectAssetPathRules.ClassifyKnownAssetPathNormalized(path) != AssetPathKind.SharedGroup)
         {
             return null;
         }

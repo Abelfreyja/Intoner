@@ -426,21 +426,24 @@ namespace Intoner.Objects.Catalog
                 CancellationToken cancellationToken = progress.CancellationToken;
                 cancellationToken.ThrowIfCancellationRequested();
                 CatalogPathReferences.Builder? references = null;
+                List<string> entryPaths = [];
                 int[] documentOffsets = new int[entries.Length + 1];
                 NameField[] names = new NameField[entries.Length];
                 LoadProgress fieldsProgress = progress.Slice(0d, 0.9d);
                 fieldsProgress.ReportItems(0, entries.Length);
-                HashSet<string> sharedFields = new(StringComparer.OrdinalIgnoreCase);
+                using var lease = SearchTermUtility.RentSet(out HashSet<string> sharedFields);
                 HashSet<string>? variantFields = null;
                 for (int entry = 0; entry < entries.Length; ++entry)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    HashSet<string> fields = entries[entry].FurnitureInfo is null ? sharedFields : variantFields ??= new(StringComparer.Ordinal);
-                    entries[entry].AddSearchTerms(fields);
-                    names[entry] = IndexName(entries[entry], fields);
-                    if ((entries[entry].VfxInfo?.ActionNames ?? entries[entry].BgObjectInfo?.ItemNames) is { Count: > 0 } associated)
+                    ObjectCatalogEntry asset = entries[entry];
+                    HashSet<string> fields = asset.FurnitureInfo is null ? sharedFields : variantFields ??= new(StringComparer.Ordinal);
+                    asset.AddSearchTerms(fields, entryPaths);
+                    names[entry] = IndexName(asset, fields);
+
+                    if ((asset.VfxInfo?.ActionNames ?? asset.BgObjectInfo?.ItemNames) is { Count: > 0 } associated)
                     {
-                        FieldKind kind = entries[entry].BgObjectInfo?.ItemNames.Count switch
+                        FieldKind kind = asset.BgObjectInfo?.ItemNames.Count switch
                         {
                             null => FieldKind.AssociatedName,
                             1 => FieldKind.UniqueItemName,
@@ -455,15 +458,17 @@ namespace Intoner.Objects.Catalog
                     foreach (string field in fields)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        bool filterOnly = string.Equals(field, entries[entry].Category, StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(field, entries[entry].Source, StringComparison.OrdinalIgnoreCase);
+                        bool filterOnly = string.Equals(field, asset.Category, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(field, asset.Source, StringComparison.OrdinalIgnoreCase);
                         AddMembership(entry, GetTerm(field), filterOnly ? FieldKind.Filter : FieldKind.Descriptive);
                     }
 
-                    fields.Clear();
-                    if (entries[entry].Kind != ObjectCatalogKind.Furniture)
+                    SearchTermUtility.ClearSet(fields);
+
+                    if (asset.Kind != ObjectCatalogKind.Furniture)
                     {
-                        (references ??= new()).Add(entry, entries[entry]);
+                        (references ??= new()).Add(entry, entryPaths);
+                        entryPaths.Clear();
                         AddDirectories(entry);
                     }
 

@@ -31,12 +31,15 @@ internal sealed class LayoutModelDiscovery(IObjectAssetGameData gameData, Cancel
         return assets;
     }
 
-    public void AddCutsceneReference(string path, LayoutAssetSource source)
+    public bool AddCutsceneReference(string path, LayoutAssetSource source)
     {
         if (ObjectAssetPathRules.IsBgObjectModelPath(path) && (_bgObjects.ContainsKey(path) || gameData.FileExists(path)))
         {
             Merge(path, source);
+            return true;
         }
+
+        return false;
     }
 
     public bool AddFileReference(LayoutAssetSource source)

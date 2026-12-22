@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Frozen;
 
 namespace Intoner.Objects.Assets;
@@ -6,6 +7,9 @@ internal static class GameAssetPathRules
 {
     public const string IndoorHousingPrefix = "bgcommon/hou/indoor/";
     public const string OutdoorHousingPrefix = "bgcommon/hou/outdoor/";
+
+    public static readonly SearchValues<byte> AsciiPathCharacters
+        = SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/\\:."u8);
 
     private static readonly FrozenDictionary<string, GameAssetFileKind>.AlternateLookup<ReadOnlySpan<char>> FileKinds
         = Enum.GetValues<GameAssetFileKind>().Where(static kind => kind != GameAssetFileKind.Unknown)
@@ -16,7 +20,7 @@ internal static class GameAssetPathRules
         => path.StartsWith("bg/", comparison) || path.StartsWith("bgcommon/", comparison);
 
     public static bool IsAsciiPathCharacter(char value)
-        => char.IsAsciiLetterOrDigit(value) || value is '_' or '-' or '/' or '\\' or ':' or '.';
+        => char.IsAscii(value) && AsciiPathCharacters.Contains((byte)value);
 
     public static GameAssetFileKind ClassifyNormalizedFilePath(ReadOnlySpan<char> path)
     {

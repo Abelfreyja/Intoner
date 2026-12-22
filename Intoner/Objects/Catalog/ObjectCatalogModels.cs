@@ -224,12 +224,6 @@ internal sealed record ObjectCatalogBgObjectInfo(ObjectTerritoryUsage Territorie
         => ColliderDefinitions.Count == 1 ? ColliderDefinitions[0] : null;
     public BgColliderDefinition? DefaultColliderDefinition
         => ColliderDefinitionsComplete ? SingleColliderDefinition : null;
-
-    public void AddSearchTerms(HashSet<string> terms)
-    {
-        ObjectCatalogSearchFields.AddFileName(terms, SourcePath);
-        Territories.AddSearchTerms(terms);
-    }
 }
 
 internal sealed record ObjectCatalogVfxInfo(VfxLoopFacts LoopFacts)

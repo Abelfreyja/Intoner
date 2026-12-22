@@ -6,6 +6,8 @@ namespace Intoner.Objects.Utils;
 
 internal static class SearchTermUtility
 {
+    private const int MaxRetainedCapacity = 512;
+
     private static readonly ObjectPool<HashSet<string>> TemporarySets
         = new DefaultObjectPoolProvider { MaximumRetained = 4 }.Create(new SearchTermSetPolicy());
 
@@ -48,6 +50,16 @@ internal static class SearchTermUtility
         return new(terms);
     }
 
+    public static void ClearSet(HashSet<string> terms)
+    {
+        terms.Clear();
+
+        if (terms.Capacity > MaxRetainedCapacity)
+        {
+            terms.TrimExcess();
+        }
+    }
+
     public readonly ref struct TermSetLease(HashSet<string> terms)
     {
         public void Dispose() => TemporarySets.Return(terms);
@@ -60,7 +72,7 @@ internal static class SearchTermUtility
 
         public override bool Return(HashSet<string> value)
         {
-            if (value.EnsureCapacity(0) > 512)
+            if (value.Capacity > MaxRetainedCapacity)
             {
                 return false;
             }

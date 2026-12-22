@@ -243,18 +243,10 @@ internal sealed class CutsceneAssetReferenceReader
                 position = dot + 1;
                 continue;
             }
-            int start = dot;
-            while (start > 0 && GameAssetPathRules.IsAsciiPathCharacter((char)data[start - 1]))
-            {
-                if ((start & 4095) == 0)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                }
-
-                --start;
-            }
 
             position = dot + extensionLength + 1;
+            int first = Math.Max(0, dot - ObjectResourcePathEncoding.MaxGamePathByteCount);
+            int start = first + data[first..dot].LastIndexOfAnyExcept(GameAssetPathRules.AsciiPathCharacters) + 1;
             ReadOnlySpan<byte> candidate = data[start..(position - 1)];
 
             if ((start == 0 && !startsAtBoundary) || candidate.Length > ObjectResourcePathEncoding.MaxGamePathByteCount

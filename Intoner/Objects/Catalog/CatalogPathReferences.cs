@@ -110,21 +110,18 @@ internal sealed class CatalogPathReferences
     internal sealed class Builder
     {
         private readonly Dictionary<string, List<Range>> _references = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _entryPaths = new(StringComparer.OrdinalIgnoreCase);
         private int _runCount;
 
-        public void Add(int entry, ObjectCatalogEntry asset)
+        public void Add(int entry, List<string> paths)
         {
-            _entryPaths.Clear();
-            asset.AddReferencedPaths(_entryPaths);
-            foreach (string path in _entryPaths)
+            foreach (string path in paths)
             {
                 if (!_references.TryGetValue(path, out List<Range>? runs))
                 {
                     runs = [];
                     _references.Add(path, runs);
                 }
-                else if (runs[^1].End.Value == entry)
+                else if (runs[^1].End.Value >= entry)
                 {
                     runs[^1] = runs[^1].Start..(entry + 1);
                     continue;

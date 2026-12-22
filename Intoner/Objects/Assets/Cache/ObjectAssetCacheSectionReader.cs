@@ -2,6 +2,7 @@ using CommunityToolkit.HighPerformance;
 using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Intoner.Objects.Assets.Cache;
@@ -52,7 +53,9 @@ internal sealed class ObjectAssetCacheSectionReader
     {
         try
         {
-            using Stream stream = section.Payload.AsStream();
+            using Stream stream = MemoryMarshal.TryGetArray(section.Payload, out ArraySegment<byte> buffer)
+                ? new MemoryStream(buffer.Array!, buffer.Offset, buffer.Count, writable: false)
+                : section.Payload.AsStream();
             using BinaryReader reader = new(stream, CacheEncoding, leaveOpen: true);
             ObjectAssetCacheSectionReader sectionReader = new(reader, section.Payload.Span, snapshot is not null);
             ObjectAssetCacheSnapshot result = sectionReader.ReadRows(snapshot ?? ObjectAssetCacheSnapshot.Empty, kind, section.Count);

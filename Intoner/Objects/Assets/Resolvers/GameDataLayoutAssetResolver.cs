@@ -187,13 +187,13 @@ internal sealed class GameDataLayoutAssetResolver : IGameDataLayoutAssetResolver
                         _ = _resolvedVfxPaths?.TryMerge(path, AssetPathSource.NativeFamilyResolver, AssetPathContract.ParsedFileReference,
                             VfxPathClassifier.GetNativeSearchTerms(path), allowIndexedPath: false);
                     }
-                    else if (ObjectAssetPathRules.IsCatalogModelPath(path))
+                    else if (GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Mdl))
                     {
                         _models?.AddModelFile(path, ObjectAssetCaptureSources.NativeAsset);
                     }
                     else
                     {
-                        TryCollectGameDataAssetPath(new(0, ObjectAssetCaptureSources.NativeAsset, path));
+                        TryCollectSharedGroupAssets(new(0, ObjectAssetCaptureSources.NativeAsset, path));
                     }
                 }
                 catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
@@ -349,11 +349,16 @@ internal sealed class GameDataLayoutAssetResolver : IGameDataLayoutAssetResolver
             {
                 _cancellationToken.ThrowIfCancellationRequested();
 
+                if (_models?.AddCutsceneReference(reference, cutscene) == true)
+                {
+                    continue;
+                }
+
                 if (ObjectAssetPathRules.IsCatalogLayoutPath(reference))
                 {
                     TryCollectLayoutAssets(cutscene.ForCutsceneReference(reference));
                 }
-                else if (ObjectAssetPathRules.IsCatalogSharedGroupPath(reference))
+                else if (GameAssetPathRules.IsFileKind(reference, GameAssetFileKind.Sgb))
                 {
                     TryCollectSharedGroupAssets(cutscene.ForCutsceneReference(reference));
                 }
@@ -362,16 +367,12 @@ internal sealed class GameDataLayoutAssetResolver : IGameDataLayoutAssetResolver
                     _ = _resolvedVfxPaths?.TryMerge(reference, AssetPathSource.GameData, AssetPathContract.ParsedFileReference,
                         cutscene.VfxSearchTerms, allowIndexedPath: false);
                 }
-                else
-                {
-                    _models?.AddCutsceneReference(reference, cutscene);
-                }
             }
         }
 
         private void TryCollectGameDataAssetPath(LayoutAssetSource source)
         {
-            if (ObjectAssetPathRules.IsCatalogSharedGroupPath(source.Path))
+            if (GameAssetPathRules.IsFileKind(source.Path, GameAssetFileKind.Sgb))
             {
                 TryCollectSharedGroupAssets(source);
                 return;
@@ -382,14 +383,8 @@ internal sealed class GameDataLayoutAssetResolver : IGameDataLayoutAssetResolver
 
         private void TryCollectSharedGroupAssets(LayoutAssetSource source, uint furnishingId = 0)
         {
-            if (!ObjectAssetPathRules.IsCatalogSharedGroupPath(source.Path))
-            {
-                return;
-            }
-
             if (_sharedGroupCache.GetOrAnalyze(source.Path, _cancellationToken) is not { } sharedGroupAssets)
             {
-                _sourcesComplete = false;
                 return;
             }
 

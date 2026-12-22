@@ -6,7 +6,88 @@ namespace Intoner.Objects.Catalog;
 /// <summary> selects catalog search fields from asset discovery metadata </summary>
 internal static class ObjectCatalogSearchFields
 {
-    public static void AddFileName(HashSet<string> fields, string path)
+    public static void AddSearchTerms(this ObjectCatalogEntry entry, HashSet<string> fields, List<string>? references = null)
+    {
+        if (entry.Kind == ObjectCatalogKind.Furniture)
+        {
+            entry.FurnitureInfo?.AddSearchTerms(fields);
+            return;
+        }
+
+        string path = entry.PlacementPath;
+        bool isBgObject = entry.Kind == ObjectCatalogKind.BgObject;
+        AddFileName(fields, path);
+
+        if (entry.CachedPreviewModels is { } models)
+        {
+            for (int i = 0; i < models.Count; ++i)
+            {
+                AddFile(models[i].ModelPath);
+            }
+        }
+
+        if (isBgObject)
+        {
+            AddLabel(entry.Source);
+            AddHousingArea(fields, path);
+        }
+
+        for (int i = 0; i < entry.AdditionalSearchTerms.Count; ++i)
+        {
+            string term = entry.AdditionalSearchTerms[i];
+
+            if (term.Length == 0 || term.Equals(path, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            bool isSource = term.Equals(entry.Source, StringComparison.OrdinalIgnoreCase);
+
+            if (ObjectCatalogSearchQuery.IsPath(term))
+            {
+                references?.Add(term);
+
+                if (!isSource)
+                {
+                    AddRelatedPath(fields, term, entry.Kind);
+                }
+            }
+            else if (!isSource && !SearchTermUtility.IsAsciiNumber(term) && !ContainsDirectory(path, term))
+            {
+                AddLabel(term);
+            }
+        }
+
+        _ = SearchTermUtility.AddTerm(fields, entry.Name);
+        _ = SearchTermUtility.AddTerm(fields, entry.Category);
+
+        if (isBgObject && entry.RowId != 0)
+        {
+            _ = SearchTermUtility.AddTerm(fields, entry.RowId);
+        }
+
+        if (entry.BgObjectInfo is { } info)
+        {
+            AddFile(info.SourcePath);
+            info.Territories.AddSearchTerms(fields);
+        }
+
+        void AddLabel(string term)
+            => SearchTermUtility.AddTerm(fields, isBgObject ? ObjectAssetCaptureSources.GetBgObjectSearchTerm(term) : term);
+
+        void AddFile(string file)
+        {
+            AddFileName(fields, file);
+
+            if (references is not null && !string.IsNullOrEmpty(file) && !file.Equals(path, StringComparison.OrdinalIgnoreCase)
+                && ObjectCatalogSearchQuery.IsPath(file))
+            {
+                references.Add(file);
+            }
+        }
+    }
+
+    private static void AddFileName(HashSet<string> fields, string path)
     {
         ReadOnlySpan<char> name = Path.GetFileName(path.AsSpan());
         if (!name.IsEmpty)
@@ -37,7 +118,7 @@ internal static class ObjectCatalogSearchFields
             AddFileName(fields, path);
         }
 
-        if (file == GameAssetFileKind.Sgb && kind != ObjectCatalogKind.Furniture)
+        if (file == GameAssetFileKind.Sgb)
         {
             AddHousingArea(fields, path);
         }
@@ -49,38 +130,6 @@ internal static class ObjectCatalogSearchFields
                 fields.GetAlternateLookup<ReadOnlySpan<char>>().Add(folder);
             }
         }
-    }
-
-    public static void AddContext(HashSet<string> fields, ObjectCatalogEntry entry)
-    {
-        string path = entry.PlacementPath;
-        bool isBgObject = entry.Kind == ObjectCatalogKind.BgObject;
-        if (isBgObject)
-        {
-            AddLabel(entry.Source);
-            AddHousingArea(fields, path);
-        }
-
-        for (int i = 0; i < entry.AdditionalSearchTerms.Count; ++i)
-        {
-            string term = entry.AdditionalSearchTerms[i];
-            if (term.Length == 0 || term.Equals(path, StringComparison.OrdinalIgnoreCase) || term.Equals(entry.Source, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (ObjectCatalogSearchQuery.IsPath(term))
-            {
-                AddRelatedPath(fields, term, entry.Kind);
-            }
-            else if (!SearchTermUtility.IsAsciiNumber(term) && !ContainsDirectory(path, term))
-            {
-                AddLabel(term);
-            }
-        }
-
-        void AddLabel(string term)
-            => SearchTermUtility.AddTerm(fields, isBgObject ? ObjectAssetCaptureSources.GetBgObjectSearchTerm(term) : term);
     }
 
     internal static bool ContainsDirectory(string path, string segment)

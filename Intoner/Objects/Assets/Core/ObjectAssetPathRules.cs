@@ -10,10 +10,9 @@ internal static class ObjectAssetPathRules
 
     public static bool IsCatalogLayoutPath(string path)
     {
-        string normalizedPath = GameAssetPathRules.NormalizeGamePath(path);
-        return GameAssetPathRules.IsBackgroundPath(normalizedPath)
-            && (normalizedPath.EndsWith(".lvb", StringComparison.OrdinalIgnoreCase)
-                || normalizedPath.EndsWith(".lgb", StringComparison.OrdinalIgnoreCase));
+        ReadOnlySpan<char> file = path.AsSpan().TrimEnd();
+        return (file.EndsWith(".lvb", StringComparison.OrdinalIgnoreCase) || file.EndsWith(".lgb", StringComparison.OrdinalIgnoreCase))
+            && GameAssetPathRules.IsBackgroundPath(GameAssetPathRules.NormalizeGamePath(path));
     }
 
     public static bool IsBgObjectModelPath(string modelPath)
