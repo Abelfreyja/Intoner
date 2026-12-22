@@ -1,6 +1,7 @@
 using Intoner.Objects.Assets.Cache;
 using Intoner.Objects.Resources;
 using Intoner.Objects.Utils;
+using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.Assets;
 
@@ -47,41 +48,39 @@ internal static class ObjectAssetBgModelCatalog
 
     public static BgObjectAsset[] BuildSnapshot(CatalogAssetState state, CancellationToken cancellationToken)
     {
-        List<ObservedBgModelState> observedOnly = [];
+        Dictionary<string, List<BgObjectAsset>> bySource = new(StringComparer.OrdinalIgnoreCase);
+        foreach (BgObjectAsset asset in state.GameDataBgObjects.Values)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Add(state.BgModels.TryGetValue(asset.ModelPath, out ObservedBgModelState? observed) ? observed.ToAsset(asset) : asset);
+        }
+
         foreach (ObservedBgModelState observed in state.BgModels.Values)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!state.GameDataBgObjects.ContainsKey(observed.Path))
             {
-                observedOnly.Add(observed);
+                Add(observed.ToAsset());
             }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        BgObjectAsset[] assets = new BgObjectAsset[state.GameDataBgObjects.Count + observedOnly.Count];
+        BgObjectAsset[] assets = new BgObjectAsset[bySource.Values.Sum(static group => group.Count)];
         int index = 0;
-        foreach (BgObjectAsset asset in state.GameDataBgObjects.Values)
+        foreach (var (_, group) in bySource.OrderBy(static pair => pair.Key, StringComparer.OrdinalIgnoreCase))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            assets[index++] = state.BgModels.TryGetValue(asset.ModelPath, out ObservedBgModelState? observed)
-                ? observed.ToAsset(asset)
-                : asset;
-        }
-
-        foreach (ObservedBgModelState observed in observedOnly)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            assets[index++] = observed.ToAsset();
+            group.CopyTo(assets, index);
+            BgObjectAsset.SortByModelPath(assets.AsSpan(index, group.Count), cancellationToken);
+            index += group.Count;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        Array.Sort(assets, static (left, right) =>
-        {
-            int sourceComparison = StringComparer.OrdinalIgnoreCase.Compare(left.Source, right.Source);
-            return sourceComparison != 0
-                ? sourceComparison
-                : StringComparer.OrdinalIgnoreCase.Compare(left.ModelPath, right.ModelPath);
-        });
         return assets;
+
+        void Add(BgObjectAsset asset)
+        {
+            ref List<BgObjectAsset>? group = ref CollectionsMarshal.GetValueRefOrAddDefault(bySource, asset.Source, out _);
+            (group ??= []).Add(asset);
+        }
     }
 }

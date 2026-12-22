@@ -1,3 +1,4 @@
+using CommunityToolkit.HighPerformance.Buffers;
 using Microsoft.Extensions.ObjectPool;
 using System.Globalization;
 using System.Text;
@@ -149,90 +150,49 @@ internal static class SearchTermUtility
 
     /// <summary> folds case and separates words for catalog phrase and identifier matching </summary>
     public static string NormalizeWords(string text)
-    {
-        int length = NormalizeWords(text, default, out bool unchanged);
-        if (unchanged)
-        {
-            return text;
-        }
-
-        return length == 0 ? string.Empty : string.Create(length, text,
-            static (span, value) => NormalizeWords(value, span, out _));
-    }
-
-    private static int NormalizeWords(string text, Span<char> output, out bool unchanged)
-    {
-        bool space = false;
-        unchanged = true;
-        int length = 0;
-        foreach (char character in text)
-        {
-            if (!char.IsLetterOrDigit(character))
-            {
-                space = length > 0;
-                unchanged &= character == ' ';
-                continue;
-            }
-
-            if (space)
-            {
-                if (!output.IsEmpty)
-                {
-                    output[length] = ' ';
-                }
-
-                ++length;
-                space = false;
-            }
-
-            char lower = char.ToLowerInvariant(character);
-            unchanged &= lower == character;
-            if (!output.IsEmpty)
-            {
-                output[length] = lower;
-            }
-
-            ++length;
-        }
-
-        unchanged &= length == text.Length;
-        return length;
-    }
+        => Normalize(text, separateWords: true);
 
     public static string NormalizeSearchText(string searchText)
+        => string.IsNullOrWhiteSpace(searchText) ? string.Empty : Normalize(searchText, separateWords: false);
+
+    private static string Normalize(string text, bool separateWords)
     {
-        if (string.IsNullOrWhiteSpace(searchText))
+        if (text.Length <= 256)
         {
-            return string.Empty;
+            return Write(stackalloc char[text.Length]);
         }
 
-        int length = 0;
-        bool unchanged = true;
-        foreach (char character in searchText)
-        {
-            char normalized = NormalizeSearchCharacter(character);
-            length += normalized == '\0' ? 0 : 1;
-            unchanged &= normalized != '\0' && normalized == character;
-        }
+        using SpanOwner<char> buffer = SpanOwner<char>.Allocate(text.Length);
+        return Write(buffer.Span);
 
-        if (unchanged)
+        string Write(Span<char> output)
         {
-            return searchText;
-        }
-
-        return length == 0 ? string.Empty : string.Create(length, searchText, static (output, text) =>
-        {
-            int offset = 0;
+            int length = 0;
+            bool space = false;
             foreach (char character in text)
             {
-                char normalized = NormalizeSearchCharacter(character);
-
-                if (normalized != '\0')
+                if (char.IsLetterOrDigit(character))
                 {
-                    output[offset++] = normalized;
+                    if (space)
+                    {
+                        output[length++] = ' ';
+                        space = false;
+                    }
+
+                    output[length++] = char.ToLowerInvariant(character);
+                }
+                else if (separateWords)
+                {
+                    space = length > 0;
+                }
+                else if (character == '\n')
+                {
+                    output[length++] = character;
                 }
             }
-        });
+
+            return output[..length].SequenceEqual(text) ? text : new string(output[..length]);
+        }
     }
 
     public static bool MatchesFields(IReadOnlyList<string> tokens, params ReadOnlySpan<string?> fields)
@@ -432,15 +392,5 @@ internal static class SearchTermUtility
         }
 
         return builder.ToString();
-    }
-
-    private static char NormalizeSearchCharacter(char character)
-    {
-        if (char.IsLetterOrDigit(character))
-        {
-            return char.ToLowerInvariant(character);
-        }
-
-        return character == '\n' ? '\n' : '\0';
     }
 }

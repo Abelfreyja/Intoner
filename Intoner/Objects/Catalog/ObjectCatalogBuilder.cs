@@ -123,7 +123,7 @@ internal sealed class ObjectCatalogBuilder
                 {
                     SourcePath = asset.SourcePath,
                     ItemNames = itemNames.Resolve(asset),
-                    ColliderDefinitions = asset.ColliderDefinitions.Where(static definition => definition.Kind != BgCollisionKind.None).ToArray(),
+                    ColliderDefinitions = GetColliders(asset.ColliderDefinitions),
                     ColliderDefinitionsComplete = asset.ColliderDefinitionsComplete,
                 },
                 AdditionalSearchTerms = asset.SearchTerms,
@@ -134,6 +134,14 @@ internal sealed class ObjectCatalogBuilder
         Array.Sort(entries, NameSourcePathComparer);
         return entries;
     }
+
+    private static IReadOnlyList<BgColliderDefinition> GetColliders(IReadOnlyList<BgColliderDefinition> definitions)
+        => definitions.Count switch
+        {
+            0 => [],
+            1 => definitions[0].Kind == BgCollisionKind.None ? [] : definitions,
+            _ => definitions.Where(static definition => definition.Kind != BgCollisionKind.None).ToArray(),
+        };
 
     public IReadOnlyList<ObjectCatalogEntry> BuildFurnitureEntries(LoadProgress progress)
         => BuildFurnitureEntries(ReadFurnitureVariants(progress.CancellationToken), progress);

@@ -13,14 +13,16 @@ internal sealed class ObjectAssetCacheSectionReader
 
     private readonly BinaryReader _reader;
     private readonly bool _capture;
+    private readonly int _expectedCount;
     private readonly string[] _stringTable;
     private HashSet<string>? _assetPaths;
 
-    private ObjectAssetCacheSectionReader(BinaryReader reader, ReadOnlySpan<byte> payload, bool capture)
+    private ObjectAssetCacheSectionReader(BinaryReader reader, ObjectAssetCacheSectionPayload section, bool capture)
     {
         _reader = reader;
         _capture = capture;
-        _stringTable = ReadStringTable(payload);
+        _expectedCount = section.Count;
+        _stringTable = ReadStringTable(section.Payload.Span);
     }
 
     public static ObjectAssetCacheSnapshot ReadSnapshot(
@@ -57,8 +59,8 @@ internal sealed class ObjectAssetCacheSectionReader
                 ? new MemoryStream(buffer.Array!, buffer.Offset, buffer.Count, writable: false)
                 : section.Payload.AsStream();
             using BinaryReader reader = new(stream, CacheEncoding, leaveOpen: true);
-            ObjectAssetCacheSectionReader sectionReader = new(reader, section.Payload.Span, snapshot is not null);
-            ObjectAssetCacheSnapshot result = sectionReader.ReadRows(snapshot ?? ObjectAssetCacheSnapshot.Empty, kind, section.Count);
+            ObjectAssetCacheSectionReader sectionReader = new(reader, section, snapshot is not null);
+            ObjectAssetCacheSnapshot result = sectionReader.ReadSection(snapshot ?? ObjectAssetCacheSnapshot.Empty, kind);
             if (stream.Position != stream.Length)
             {
                 throw new InvalidDataException("unexpected data after the cache section");
@@ -72,32 +74,37 @@ internal sealed class ObjectAssetCacheSectionReader
         }
     }
 
-    private ObjectAssetCacheSnapshot ReadRows(ObjectAssetCacheSnapshot snapshot, ObjectAssetCacheSectionKind kind, int expectedCount)
+    private ObjectAssetCacheSnapshot ReadSection(ObjectAssetCacheSnapshot snapshot, ObjectAssetCacheSectionKind kind)
         => kind switch
         {
             ObjectAssetCacheSectionKind.StaticCollisionPaths =>
-                snapshot with { StaticCollisionPaths = ReadList(1, static r => r.ReadTableString(), expectedCount) },
+                snapshot with { StaticCollisionPaths = ReadRows(1, static r => r.ReadTableString()) },
             ObjectAssetCacheSectionKind.StaticBgObjects =>
-                snapshot with { StaticGameDataBgObjects = ReadList(10, static r => r.ReadBgObject(), expectedCount) },
+                snapshot with { StaticGameDataBgObjects = ReadRows(10, static r => r.ReadBgObject()) },
             ObjectAssetCacheSectionKind.StaticResolvedVfx =>
-                snapshot with { StaticResolvedVfxEntries = ReadList(14, static r => r.ReadResolvedVfx(), expectedCount) },
+                snapshot with { StaticResolvedVfxEntries = ReadRows(14, static r => r.ReadResolvedVfx()) },
             ObjectAssetCacheSectionKind.BgModels =>
-                snapshot with { BgModels = ReadList(5, static r => r.ReadObservedModel(), expectedCount) },
+                snapshot with { BgModels = ReadRows(5, static r => r.ReadObservedModel()) },
             ObjectAssetCacheSectionKind.RuntimeVfx =>
-                snapshot with { RuntimeVfxAssets = ReadList(6, static r => r.ReadRuntimeVfx(), expectedCount) },
+                snapshot with { RuntimeVfxAssets = ReadRows(6, static r => r.ReadRuntimeVfx()) },
             ObjectAssetCacheSectionKind.TimelineReferencedVfx =>
-                snapshot with { TimelineReferencedVfxEntries = ReadList(6, static r => r.ReadTimelineReference(), expectedCount) },
+                snapshot with { TimelineReferencedVfxEntries = ReadRows(6, static r => r.ReadTimelineReference()) },
             _ => throw new InvalidDataException($"unsupported cache section kind {kind}"),
         };
 
-    private T[] ReadList<T>(int minimumItemBytes, Func<ObjectAssetCacheSectionReader, T?> readItem, int? expectedCount = null) where T : notnull
+    private T[] ReadRows<T>(int minimumItemBytes, Func<ObjectAssetCacheSectionReader, T?> readItem) where T : notnull
     {
         int count = ReadCount(minimumItemBytes);
-        if (expectedCount.HasValue && count != expectedCount.Value)
+        if (count != _expectedCount)
         {
             throw new InvalidDataException("cache item count does not match its manifest");
         }
 
+        return ReadList(count, readItem);
+    }
+
+    private T[] ReadList<T>(int count, Func<ObjectAssetCacheSectionReader, T?> readItem) where T : notnull
+    {
         T[] items = _capture && count > 0 ? new T[count] : [];
         for (int i = 0; i < count; ++i)
         {
@@ -199,8 +206,8 @@ internal sealed class ObjectAssetCacheSectionReader
         return _capture ? new ObjectAssetCacheTimelineReferencedVfxEntry(path, evidence, context) : null;
     }
 
-    private string[] ReadStringList() => ReadList(1, static r => r.ReadTableString());
-    private uint[] ReadTerritoryIds() => ReadList(sizeof(uint), static r => r._reader.ReadUInt32());
+    private string[] ReadStringList() => ReadList(ReadCount(1), static r => r.ReadTableString());
+    private uint[] ReadTerritoryIds() => ReadList(ReadCount(sizeof(uint)), static r => r._reader.ReadUInt32());
 
     private string ReadTableString()
     {
@@ -223,7 +230,7 @@ internal sealed class ObjectAssetCacheSectionReader
             throw new InvalidDataException("invalid cache asset path");
         }
 
-        if (!(_assetPaths ??= new(StringComparer.OrdinalIgnoreCase)).Add(path))
+        if (!(_assetPaths ??= new(_expectedCount, StringComparer.OrdinalIgnoreCase)).Add(path))
         {
             throw new InvalidDataException("duplicate cache asset path");
         }

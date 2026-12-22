@@ -425,6 +425,7 @@ namespace Intoner.Objects.Catalog
             {
                 CancellationToken cancellationToken = progress.CancellationToken;
                 cancellationToken.ThrowIfCancellationRequested();
+                ReserveFields();
                 CatalogPathReferences.Builder? references = null;
                 List<string> entryPaths = [];
                 int[] documentOffsets = new int[entries.Length + 1];
@@ -507,6 +508,22 @@ namespace Intoner.Objects.Catalog
                 progress.Report(1d);
                 cancellationToken.ThrowIfCancellationRequested();
                 return new(entries, searchTerms, new(offsets, postings), names, paths, fileNameOrder);
+            }
+
+            private void ReserveFields()
+            {
+                int nameAndFileCount = checked(entries.Length * 2);
+                _terms.EnsureCapacity(nameAndFileCount);
+                _termIds.EnsureCapacity(checked(nameAndFileCount + entries.Length));
+
+                int memberships = nameAndFileCount;
+                foreach (ObjectCatalogEntry entry in entries)
+                {
+                    progress.CancellationToken.ThrowIfCancellationRequested();
+                    memberships = checked(memberships + entry.AdditionalSearchTerms.Count);
+                }
+
+                _memberships.EnsureCapacity(memberships);
             }
 
             private int[] BuildFileNameOrder(CancellationToken cancellationToken)

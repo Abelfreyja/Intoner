@@ -26,8 +26,7 @@ internal sealed class LayoutModelDiscovery(IObjectAssetGameData gameData, Cancel
             assets[index++] = state.ToAsset(path, _colliderDefinitions, definitionsComplete);
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
-        Array.Sort(assets, static (left, right) => StringComparer.OrdinalIgnoreCase.Compare(left.ModelPath, right.ModelPath));
+        BgObjectAsset.SortByModelPath(assets, cancellationToken);
         return assets;
     }
 
