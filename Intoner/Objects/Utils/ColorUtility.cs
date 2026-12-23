@@ -63,10 +63,10 @@ internal static class ColorUtility
             : $"#{red:X2}{green:X2}{blue:X2}{alpha:X2}";
     }
 
-    public static Vector4 ParseHexColor(string? value, Vector4 defaultColor)
+    public static Vector4? ParseHexColor(string? value)
         => TryParseHexBytes(value, out var red, out var green, out var blue, out var alpha)
             ? new Vector4(red / 255f, green / 255f, blue / 255f, alpha / 255f)
-            : defaultColor;
+            : null;
 
     public static bool TryParseHexBytes(string? value, out byte red, out byte green, out byte blue, out byte alpha)
     {

@@ -2,7 +2,6 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using Intoner.Displays;
-using Intoner.Objects.Catalog;
 using Intoner.Objects.Models;
 using Intoner.Objects.Runtime;
 using Intoner.Objects.UI.Components;
@@ -72,7 +71,7 @@ internal sealed class SceneWorkspace
         if (_list.CaptureClearTargets(owner) is not { CanClear: true } targets)
             return;
 
-        string scope = owner?.Name ?? "the current workspace";
+        string scope = owner?.Header.Label ?? "the current workspace";
         _interaction.OpenDialog(EditorDialog.Request.TryConfirmation(
             "placed-objects-clear",
             "Clear Placed Objects",
@@ -111,7 +110,7 @@ internal sealed class SceneWorkspace
 
     internal void DrawObjectListPanel(EditorSceneState.EditorSceneData scene)
     {
-        IReadOnlyList<SceneListState> listState = _list.Update(scene, _objectFilter, _objectKindFilter);
+        _list.Update(scene, _objectFilter, _objectKindFilter);
         float width = EditorLayout.Positive(ImGui.GetContentRegionAvail().X);
         float height = EditorLayout.ResolveRemainingRegionHeight();
         _columnPanel.DrawPanel("placedObjects", FontAwesomeIcon.FolderOpen, "Placed Objects",
@@ -124,16 +123,17 @@ internal sealed class SceneWorkspace
                 float left = right - edge;
                 float badgeLeft = EditorColumnPanel.DrawHeaderBadges(header, "Placed Objects", _list.HeaderCounts, left, _list.CompactHeaderCounts);
                 ImGui.SetCursorScreenPos(new Vector2(left, header.Min.Y + (header.Height - edge) * 0.5f));
-                DrawSceneHeaderActions(listState, edge);
+                DrawSceneHeaderActions(edge);
                 return badgeLeft;
             },
             contentHeight => DrawPlacedObjectsList(_list.Update(scene, _objectFilter, _objectKindFilter), contentHeight),
-            navigationWidth => DrawPlacedNavigation(listState, navigationWidth),
+            DrawPlacedNavigation,
             contentHorizontalInset: EditorLayout.Scaled(4f));
     }
 
-    private float DrawPlacedNavigation(IReadOnlyList<SceneListState> owners, float width)
+    private float DrawPlacedNavigation(float width)
     {
+        var owners = _list.Owners;
         Vector2 start = ImGui.GetCursorScreenPos();
         float inset = EditorLayout.Scaled(8f);
         float gap = EditorLayout.Scaled(4f);
@@ -143,9 +143,10 @@ internal sealed class SceneWorkspace
         if (view == PlacedLayoutView.Tabs && owners.Count > 1)
         {
             ImGui.SetCursorScreenPos(new Vector2(start.X + inset, searchY));
-            string selected = _layoutTabBar.Draw("placedLayoutTabs", _list.Tabs,
-                _list.LayoutId?.ToString("N") ?? "standalone", innerWidth, ThemeColors.AccentPrimary, "Find layout");
-            _list.LayoutId = string.Equals(selected, "standalone", StringComparison.Ordinal) ? null : Guid.ParseExact(selected, "N");
+            string current = _list.Selected.Header.Id;
+            string selected = _layoutTabBar.Draw("placedLayoutTabs", _list.Tabs, current, innerWidth, ThemeColors.AccentPrimary, "Find layout");
+            if (!string.Equals(selected, current, StringComparison.Ordinal))
+                _list.SelectTab(selected);
             searchY += EditorTabBar.Height + gap;
         }
 
@@ -155,15 +156,13 @@ internal sealed class SceneWorkspace
         if (owners.Count == 1 && owners[0].Count == 0 && !_objectKindFilter.HasValue)
             return searchY + EditorSearchField.Height + gap - start.Y;
         ImGui.SetCursorScreenPos(new Vector2(start.X + inset, searchY + EditorSearchField.Height + gap));
-        IReadOnlyList<ObjectCatalogFilterCount> counts = view == PlacedLayoutView.Tabs
-            ? owners.First(owner => owner.LayoutId == _list.LayoutId).KindCounts
-            : _list.KindCounts;
+        var counts = view == PlacedLayoutView.Tabs ? _list.Selected.KindCounts : _list.KindCounts;
         string nextFilter = _filterBar.DrawWrappedFilterButtons("placedKind", _objectKindFilter?.ToString() ?? string.Empty, counts, innerWidth);
         _objectKindFilter = Enum.TryParse(nextFilter, out ObjectKind kind) ? kind : null;
         return ImGui.GetCursorScreenPos().Y + gap - start.Y;
     }
 
-    private void DrawSceneHeaderActions(IReadOnlyList<SceneListState> owners, float edge)
+    private void DrawSceneHeaderActions(float edge)
     {
         bool open = EditorIconButton.DrawToggle(
             "sceneMenu",
@@ -180,9 +179,7 @@ internal sealed class SceneWorkspace
             return;
         }
 
-        SceneListState? owner = _configurationService.Current.Ui.PlacedLayoutView == PlacedLayoutView.Tabs
-            ? owners.First(item => item.LayoutId == _list.LayoutId)
-            : null;
+        var owner = _configurationService.Current.Ui.PlacedLayoutView == PlacedLayoutView.Tabs ? _list.Selected : null;
         Guid? destination = owner is null ? _sceneView.GetCreationLayoutId() : owner.LayoutId;
         DrawChildSelection(owner);
 
@@ -234,7 +231,7 @@ internal sealed class SceneWorkspace
         }
 
         EditorContextMenu.DrawSectionLabel("Clear");
-        bool canClear = owner?.HasClearableItems ?? owners.Any(static item => item.HasClearableItems);
+        bool canClear = owner?.HasClearableItems ?? _list.Owners.Any(static item => item.HasClearableItems);
 
         if (EditorContextMenu.DrawItem(FontAwesomeIcon.Trash, "Clear Placed Objects", enabled: canClear, color: ThemeColors.DimRed))
             OpenClearPlacedObjectsDialog(owner);
@@ -258,10 +255,10 @@ internal sealed class SceneWorkspace
         bool first = true;
         foreach (SceneListState owner in owners)
         {
-            if (!sections && owner.LayoutId != _list.LayoutId)
+            if (!sections && !ReferenceEquals(owner, _list.Selected))
                 continue;
 
-            using var id = ImRaii.PushId(owner.LayoutId?.ToString("N") ?? "standalone");
+            using var id = ImRaii.PushId(owner.Header.Id);
             if (!first)
                 ImGui.Dummy(new Vector2(0f, EditorLayout.Scaled(4f)));
             first = false;
@@ -297,9 +294,8 @@ internal sealed class SceneWorkspace
             if (sections)
             {
                 float x = bodyStart.X + EditorLayout.Scaled(9f);
-                Vector4 accent = owner.LayoutId.HasValue ? ThemeColors.AccentPrimary : ThemeColors.AccentRose;
                 ImGui.GetWindowDrawList().AddLine(new Vector2(x, bodyStart.Y),
-                    new Vector2(x, ImGui.GetCursorScreenPos().Y), ImGui.GetColorU32(accent with { W = 0.22f }), EditorLayout.Scaled(1f));
+                    new Vector2(x, ImGui.GetCursorScreenPos().Y), ImGui.GetColorU32(owner.Accent with { W = 0.22f }), EditorLayout.Scaled(1f));
             }
         }
     }
@@ -308,9 +304,8 @@ internal sealed class SceneWorkspace
     {
         Guid id = owner.LayoutId ?? Guid.Empty;
         bool collapsed = _list.IsCollapsed(id);
-        Vector4 accent = owner.LayoutId.HasValue ? ThemeColors.AccentPrimary : ThemeColors.AccentRose;
-        EditorListCard.Interaction interaction = _sceneListRow.DrawSection("layoutSection", owner.Name,
-            owner.LayoutId.HasValue ? FontAwesomeIcon.LayerGroup : FontAwesomeIcon.Cubes, owner.Badges, collapsed, accent);
+        EditorListCard.Interaction interaction = _sceneListRow.DrawSection("layoutSection", owner.Header.Label,
+            owner.Header.Icon, owner.Badges, collapsed, owner.Accent);
         if (interaction.Clicked)
         {
             _list.Toggle(id);

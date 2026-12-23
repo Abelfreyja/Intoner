@@ -193,7 +193,7 @@ internal sealed class SceneEnvironmentControls(
             if (EditorContextMenu.DrawItem(unlocked ? FontAwesomeIcon.Lock : FontAwesomeIcon.Unlock, $"{(unlocked ? "Lock" : "Unlock")} {noun}"))
                 ToggleLock(lockedRow);
 
-            if (unlocked && EditorAccentPicker.Draw("Environment Color", selection.RowColor, EditorColors.EnvironmentAccent()) is { } color)
+            if (unlocked && EditorAccentPicker.Draw("Environment Color", selection.RowColor) is { } color)
             {
                 var targets = commands.PrepareEnvironmentAction();
 
@@ -248,7 +248,7 @@ internal sealed class SceneEnvironmentControls(
             titleBadges = [environment.Enabled && awayBadge is { } locationBadge ? locationBadge : EditorBadge.Label(status.Label, Icon, status.Color)];
         }
 
-        EditorHeroCard.DrawCompact("environment-inspector-hero", Icon, title, EditorColors.EnvironmentAccent(presets.RowColor),
+        EditorHeroCard.DrawCompact("environment-inspector-hero", Icon, title, EditorColors.RowAccent(presets.RowColor),
             new EditorHeroCard.Actions(
                 [new("environmentLock", FontAwesomeIcon.Unlock, $"Lock {noun}"),
                     new("environmentRemove", FontAwesomeIcon.Trash, $"Delete {noun}", IconColor: ThemeColors.DimRed, TooltipTitleColor: ThemeColors.DimRed)],

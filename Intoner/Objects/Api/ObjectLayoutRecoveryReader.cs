@@ -166,6 +166,7 @@ internal static class ObjectLayoutRecoveryReader
                 $"Recovered {contents} into '{name}'. The original file is unchanged.")
             {
                 Name = name,
+                RowColor = layout.RowColor,
                 Folders = ObjectFolderUtility.ExpandFolderEntries(layout.Folders, copies, groupCopies),
                 Objects = ObjectSnapshotUtility.AssignLayout(copies, null),
                 Groups = ObjectSnapshotUtility.AssignLayout(groupCopies, null),

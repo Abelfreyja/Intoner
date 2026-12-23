@@ -19,10 +19,10 @@ internal static class EditorColors
     public static Vector4 GizmoRotationDragHighlight => ThemeColors.Color(1f, 0.70f, 0.30f, 0.75f);
 
     public static Vector4 FolderAccent(string? color = null)
-        => ColorUtility.ParseHexColor(color, ThemeColors.GetPreset(UiColorPreset.Purple).Primary);
+        => ColorUtility.ParseHexColor(color) ?? ThemeColors.GetPreset(UiColorPreset.Purple).Primary;
 
-    public static Vector4 EnvironmentAccent(string? color = null)
-        => ColorUtility.ParseHexColor(color, ThemeColors.AccentPrimary);
+    public static Vector4 RowAccent(string? color)
+        => ColorUtility.ParseHexColor(color) ?? ThemeColors.AccentPrimary;
 
     public static Vector4 TransformModeAccent(GizmoTransformMode mode)
         => mode switch

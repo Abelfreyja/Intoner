@@ -5,7 +5,6 @@ using Intoner.Objects.Runtime;
 using Intoner.Objects.UI.Components;
 using Intoner.Objects.UI.Services;
 using Intoner.Scene;
-using System.Collections.Immutable;
 
 namespace Intoner.Objects.UI;
 
@@ -23,19 +22,9 @@ internal sealed class PlacedSceneList(
     private SceneListSource _source;
     private RowOrder? _order;
     private bool _sections;
+    private SceneListState? _selected;
 
-    public Guid? LayoutId
-    {
-        get;
-        set
-        {
-            if (field == value)
-                return;
-            field = value;
-            _order = null;
-        }
-    }
-
+    public SceneListState Selected => _selected ?? Owners[0];
     public IReadOnlyList<SceneListState> Owners { get; private set; } = [];
     public IReadOnlyList<EditorTabBar.Tab> Tabs { get; private set; } = [];
     public IReadOnlyList<ObjectCatalogFilterCount> KindCounts { get; private set; } = [];
@@ -65,41 +54,46 @@ internal sealed class PlacedSceneList(
         return Owners;
     }
 
+    public void SelectTab(string id)
+    {
+        _selected = Owners.FirstOrDefault(owner => string.Equals(owner.Header.Id, id, StringComparison.Ordinal));
+        _order = null;
+    }
+
     private void Rebuild(SceneListSource source)
     {
         SceneListBuilder builder = new(source);
-        List<SceneListState> owners = [];
-        AddOwner(null, ObjectDestinationMenu.UnassignedLabel, sceneView.GetPlacedEnvironments(null));
+        var enabled = layouts.GetEnabledLayouts();
+        List<SceneListState> owners = new(enabled.Count + 1);
+        AddOwner(null);
 
-        foreach (ObjectLayoutSnapshot layout in layouts.GetEnabledLayouts())
-            AddOwner(layout.Id, layout.Name, layout.Environments);
+        foreach (ObjectLayoutSnapshot layout in enabled)
+            AddOwner(layout);
 
         _collapsedFolders.RemoveWhere(folder => !builder.ContainerIds.Contains(folder));
         _expandedGroups.RemoveWhere(group => !builder.ContainerIds.Contains(group));
         _collapsedLayouts.RemoveWhere(id => !owners.Any(owner => (owner.LayoutId ?? Guid.Empty) == id));
-        if (!owners.Any(owner => owner.LayoutId == LayoutId))
-            LayoutId = null;
-        Tabs = owners.Select(owner => new EditorTabBar.Tab(
-            owner.LayoutId?.ToString("N") ?? "standalone", owner.LayoutId.HasValue ? FontAwesomeIcon.LayerGroup : FontAwesomeIcon.Cubes,
-            owner.Name, owner.Count.ToString(), Badges: owner.ObjectCountBadges,
-            Accent: owner.LayoutId.HasValue ? null : ThemeColors.AccentRose)).ToList();
-        KindCounts = owners.Count == 1 ? owners[0].KindCounts : SceneListBuilder.BuildKindCounts(source.Scene.Objects);
-        int itemCount = owners.Sum(static owner => owner.Count);
-        EditorBadge itemCountBadge = EditorBadge.Count(null, itemCount, "item", "items", ThemeColors.TextDisabled);
-        HeaderCounts = owners.Count > 1
-            ? [itemCountBadge,
-               EditorBadge.Count(null, owners.Count - 1, "layout", "layouts", ThemeColors.AccentPrimary) with { Tooltip = "Enabled layouts" }]
-            : [itemCountBadge];
-        CompactHeaderCounts = owners.Count > 1
-            ? [EditorBadge.Label(itemCount.ToString(), FontAwesomeIcon.Cubes, ThemeColors.TextDisabled, "Placed items"),
-               EditorBadge.Label((owners.Count - 1).ToString(), FontAwesomeIcon.LayerGroup, ThemeColors.AccentPrimary, "Enabled layouts")]
-            : [EditorBadge.Label(itemCount.ToString(), FontAwesomeIcon.Cubes, ThemeColors.TextDisabled, "Placed items")];
         Owners = owners;
+        if (_selected is { } selected)
+            SelectTab(selected.Header.Id);
 
-        void AddOwner(Guid? id, string name, ImmutableArray<SceneEnvironment> entries)
+        Tabs = owners.ConvertAll(static owner => owner.Header);
+        KindCounts = enabled.Count == 0 ? owners[0].KindCounts : SceneListBuilder.BuildKindCounts(source.Scene.Objects);
+        int itemCount = owners.Sum(static owner => owner.Count);
+        var compactCount = EditorBadge.Label(itemCount.ToString(), FontAwesomeIcon.Cubes, source.DisabledText, "Placed items");
+        HeaderCounts = enabled.Count == 0
+            ? owners[0].Badges
+            : [EditorBadge.Count(null, itemCount, "item", "items", source.DisabledText),
+                EditorBadge.Count(null, enabled.Count, "layout", "layouts", source.Accent) with { Tooltip = "Enabled layouts" }];
+        CompactHeaderCounts = enabled.Count == 0
+            ? [compactCount]
+            : [compactCount, EditorBadge.Label(enabled.Count.ToString(), FontAwesomeIcon.LayerGroup, source.Accent, "Enabled layouts")];
+
+        void AddOwner(ObjectLayoutSnapshot? layout)
         {
+            var entries = layout?.Environments ?? sceneView.GetPlacedEnvironments(null);
             var rows = source.KindFilter.HasValue ? [] : SceneItemPresentation.FilterEnvironments(entries, builder.SearchTokens, locations);
-            owners.Add(builder.Build(id, name, folders.GetExplicitFolders(id), entries, rows));
+            owners.Add(builder.Build(layout, layout?.Folders ?? folders.GetExplicitFolders(null), entries, rows));
         }
     }
 
@@ -149,7 +143,7 @@ internal sealed class PlacedSceneList(
         List<(Guid? LayoutId, Guid Id)> environmentIds = [];
         foreach (var owner in Owners)
         {
-            if (_sections ? IsCollapsed(owner.LayoutId ?? Guid.Empty) : owner.LayoutId != LayoutId)
+            if (_sections ? IsCollapsed(owner.LayoutId ?? Guid.Empty) : !ReferenceEquals(owner, Selected))
                 continue;
 
             AddRows(owner.LayoutId, owner.RootItems, owner.RootNodes);

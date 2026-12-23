@@ -164,10 +164,9 @@ internal sealed class LayoutWorkspace
             layout.Name,
             BuildLayoutEntryBadges(layout, isCreation),
             isSelected,
-            ThemeColors.AccentPrimary,
+            EditorColors.RowAccent(layout.RowColor),
             itemHeight,
-            () => DrawLayoutListEntryContextMenu(layout),
-            panelBadgeSurface: true))
+            () => DrawLayoutListEntryContextMenu(layout)))
         {
             SelectedLayoutId = isSelected ? null : layout.Id;
         }
@@ -201,6 +200,11 @@ internal sealed class LayoutWorkspace
         }
 
         DrawPlacementDestinationMenu(layout);
+
+        if (EditorAccentPicker.Draw("Layout Color", layout.RowColor ?? string.Empty) is { } color
+            && _actions.SetColor(layout.Id, color))
+            ImGui.CloseCurrentPopup();
+
         EditorContextMenu.DrawSeparator();
         if (EditorContextMenu.DrawItem(
                 FontAwesomeIcon.Trash,

@@ -36,7 +36,7 @@ internal static class SceneItemPresentation
 
             if (SearchTermUtility.MatchesFields(tokens, environment.Name, metadata.TerritoryName, detail, environment.FolderPath))
             {
-                Vector4 accent = EditorColors.EnvironmentAccent(environment.RowColor);
+                Vector4 accent = EditorColors.RowAccent(environment.RowColor);
                 yield return new(environment, $"environmentEntry:{environment.Id:N}", accent, BuildTerritoryBadges(metadata, accent), detail);
             }
         }

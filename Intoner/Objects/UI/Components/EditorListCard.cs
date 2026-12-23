@@ -19,8 +19,7 @@ internal sealed class EditorListCard(EdgeGlowRenderer edgeGlowRenderer)
         bool selected,
         Vector4 accent,
         float height,
-        Action drawContextMenu,
-        bool panelBadgeSurface = false)
+        Action drawContextMenu)
     {
         Vector2 startPos = ImGui.GetCursorPos();
         float insetX = 4f * ImGuiHelpers.GlobalScale;
@@ -55,8 +54,8 @@ internal sealed class EditorListCard(EdgeGlowRenderer edgeGlowRenderer)
             EditorTextUtility.ClipTextToWidth(title, textWidth));
 
         float metaY = min.Y + padY + ImGui.GetTextLineHeight() + (4f * scale);
-        new EditorBadgeRenderer(badges).DrawAt(drawList,
-            new(min.X + padX, metaY), max.X - min.X - padX * 2f, new(selected, PanelSurface: panelBadgeSurface));
+        var frame = EditorBadgeRenderer.Frame.InteractivePanel(selected, interaction.Hovered, accent);
+        new EditorBadgeRenderer(badges).DrawAt(drawList, new(min.X + padX, metaY), max.X - min.X - padX * 2f, frame);
 
         return interaction.Clicked;
     }

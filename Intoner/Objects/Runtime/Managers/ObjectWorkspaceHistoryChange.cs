@@ -53,6 +53,8 @@ internal sealed record ObjectLayoutHistoryChange(ObjectLayoutSnapshot? Before, O
 {
     public Guid Id => (After ?? Before)!.Id;
     private bool NameChanged => !string.Equals(Before?.Name, After?.Name, StringComparison.Ordinal);
+    private bool ColorChanged => Before is null || After is null
+        || !string.Equals(Before.RowColor, After.RowColor, StringComparison.Ordinal);
 
     public static ObjectLayoutHistoryChange? Between(ObjectLayoutSnapshot? before, ObjectLayoutSnapshot? after, int beforeIndex, int afterIndex)
     {
@@ -64,7 +66,7 @@ internal sealed record ObjectLayoutHistoryChange(ObjectLayoutSnapshot? Before, O
         if (before is null || after is null)
             return new(before, after, beforeIndex, afterIndex, content);
 
-        if (!content.HasChange && string.Equals(before.Name, after.Name, StringComparison.Ordinal))
+        if (!content.HasChange && before.HasSameMetadata(after))
             return null;
 
         return new(Retain(before), Retain(after), beforeIndex, afterIndex, content);
@@ -74,6 +76,7 @@ internal sealed record ObjectLayoutHistoryChange(ObjectLayoutSnapshot? Before, O
             {
                 Id = layout.Id,
                 Name = layout.Name,
+                RowColor = layout.RowColor,
                 Revision = layout.Revision,
                 CreatedAtUtc = layout.CreatedAtUtc,
                 UpdatedAtUtc = layout.UpdatedAtUtc,
@@ -83,6 +86,7 @@ internal sealed record ObjectLayoutHistoryChange(ObjectLayoutSnapshot? Before, O
     public bool Matches(ObjectLayoutSnapshot? saved)
         => Before is null ? saved is null
             : saved is not null && (!NameChanged || string.Equals(saved.Name, Before.Name, StringComparison.Ordinal))
+            && (!ColorChanged || string.Equals(saved.RowColor, Before.RowColor, StringComparison.Ordinal))
             && Content.Matches(saved, Before);
 
     public ObjectLayoutSnapshot? Restore(ObjectLayoutSnapshot? saved, long revisionFloor)
@@ -94,6 +98,7 @@ internal sealed record ObjectLayoutHistoryChange(ObjectLayoutSnapshot? Before, O
         return next with
         {
             Name = NameChanged ? After.Name : next.Name,
+            RowColor = ColorChanged ? After.RowColor : next.RowColor,
             Revision = checked(Math.Max(next.Revision, revisionFloor) + 1),
             UpdatedAtUtc = DateTime.UtcNow,
         };

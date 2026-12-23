@@ -25,7 +25,7 @@ internal static class EditorAccentPicker
         return (value, color, $"Color {value}");
     }
 
-    public static string? Draw(string label, string? currentColor, Vector4 defaultAccent)
+    public static string? Draw(string label, string? currentColor, Vector4? defaultAccent = null)
     {
         EditorContextMenu.DrawSectionLabel(label);
         using var scope = ImRaii.PushId(label);
@@ -44,14 +44,21 @@ internal static class EditorAccentPicker
             var (value, color, tooltip) = Swatches[index];
             bool selected = string.Equals(currentColor, value, StringComparison.Ordinal);
             bool clicked = ImGui.InvisibleButton("##swatch", size);
+            bool isDefault = index == 0;
+            Vector4 accent = isDefault ? defaultAccent ?? ThemeColors.AccentPrimary : color;
             EditorColorSwatch.Draw(ImGui.GetWindowDrawList(), ImGui.GetItemRectMin(), ImGui.GetItemRectMax(),
-                ThemeColors.WithAlpha(index == 0 ? defaultAccent : color, 0.96f), index == 0, selected);
+                ThemeColors.WithAlpha(accent, 0.96f), isDefault, selected);
 
             if (ImGui.IsItemHovered())
                 IntonerTooltip.DrawText(tooltip);
 
-            if (clicked)
+            if (!clicked)
+                continue;
+            if (!selected)
                 return value;
+
+            ImGui.CloseCurrentPopup();
+            break;
         }
 
         return null;

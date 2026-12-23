@@ -179,8 +179,9 @@ internal sealed class SceneListRow(EditorListCard listCard)
         EditorIcon.DrawCentered(drawList, icon,
             new Vector2(interaction.Min.X + 29f * scale, centerY - 8f * scale),
             new Vector2(interaction.Min.X + 45f * scale, centerY + 8f * scale), accent, 0.88f);
+        var frame = EditorBadgeRenderer.Frame.InteractivePanel(false, interaction.Hovered, accent);
         float right = new EditorBadgeRenderer(badges).DrawRightAligned(drawList,
-            new(interaction.Max.X - 8f * scale, centerY - EditorBadgeRenderer.Height * 0.5f), EditorBadgeRenderer.Frame.Panel);
+            new(interaction.Max.X - 8f * scale, centerY - EditorBadgeRenderer.Height * 0.5f), frame);
         float textX = interaction.Min.X + 53f * scale;
         EditorTextUtility.ClippedText label = EditorTextUtility.ClipTextToWidthResult(name, MathF.Max(1f, right - textX - 8f * scale));
         drawList.AddText(new Vector2(textX, centerY - ImGui.GetTextLineHeight() * 0.5f), ImGui.GetColorU32(ThemeColors.Text), label.Text);

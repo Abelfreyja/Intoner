@@ -77,6 +77,9 @@ internal interface IObjectLayoutManager
     /// <returns>true when the layout exists and the name is valid.</returns>
     bool TryRenameLayout(Guid id, string name);
 
+    /// <summary>Sets the saved layout's row color. An empty value restores the default.</summary>
+    bool TrySetLayoutColor(Guid id, string color);
+
     /// <summary>
     /// Replaces the persisted objects for one saved layout.
     /// </summary>
@@ -344,15 +347,11 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
             return false;
         }
 
-        return TryUpdateLayout(
-            id,
-            layout => string.Equals(layout.Name, sanitizedName, StringComparison.Ordinal)
-                ? null
-                : layout with
-                {
-                    Name = sanitizedName,
-                });
+        return TryUpdateLayout(id, layout => layout with { Name = sanitizedName });
     }
+
+    public bool TrySetLayoutColor(Guid id, string color)
+        => TryUpdateLayout(id, layout => layout with { RowColor = color });
 
     public bool TryReplaceLayoutObjects(Guid id, IReadOnlyList<ObjectSnapshot> objects)
         => TryUpdateLayout(
@@ -702,6 +701,7 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
         {
             Id = layoutId,
             Name = SanitizeLayoutName(definition.Name),
+            RowColor = definition.RowColor,
             Revision = 1,
             CreatedAtUtc = now,
             UpdatedAtUtc = now,
@@ -717,7 +717,7 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
 
     private bool TryUpdateLayout(
         Guid id,
-        Func<ObjectLayoutSnapshot, ObjectLayoutSnapshot?> createUpdate)
+        Func<ObjectLayoutSnapshot, ObjectLayoutSnapshot> createUpdate)
     {
         lock (_stateLock)
         {
@@ -727,8 +727,8 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
                 return false;
             }
 
-            ObjectLayoutSnapshot? candidate = createUpdate(previousLayout);
-            if (candidate is null || LayoutStateMatches(previousLayout, candidate))
+            ObjectLayoutSnapshot candidate = createUpdate(previousLayout);
+            if (LayoutStateMatches(previousLayout, candidate))
             {
                 return true;
             }
@@ -829,7 +829,7 @@ internal sealed partial class ObjectLayoutManager : IObjectLayoutManager
            || left is not null
            && right is not null
            && left.Id == right.Id
-           && string.Equals(left.Name, right.Name, StringComparison.Ordinal)
+           && left.HasSameMetadata(right)
            && left.CreatedAtUtc == right.CreatedAtUtc
            && SceneEnvironment.EntriesMatch(left.Environments, right.Environments)
            && left.Objects.SequenceEqual(right.Objects)

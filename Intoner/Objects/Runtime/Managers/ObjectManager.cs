@@ -405,6 +405,7 @@ internal sealed class ObjectManager : IObjectManager
                 ObjectLayoutDefinition definition = new()
                 {
                     Name = $"Recovered {TextUtility.TrimOrFallback(original.Name, "layout")}",
+                    RowColor = original.RowColor,
                     Objects = objectsByOwner[original.Id].ToImmutableArray(),
                     Folders = original.Folders,
                     Groups = groupsByOwner[original.Id].ToImmutableArray(),

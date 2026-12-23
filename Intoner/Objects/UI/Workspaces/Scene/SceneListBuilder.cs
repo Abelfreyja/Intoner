@@ -73,18 +73,18 @@ internal sealed record PlacedTreeNode(
 
 internal sealed record SceneListState(
     Guid? LayoutId,
-    string Name,
+    EditorTabBar.Tab Header,
     IReadOnlyList<SceneListItem> RootItems,
     IReadOnlyList<PlacedTreeNode> RootNodes,
     IReadOnlyList<SceneItemSnapshot> AllItems,
     ImmutableArray<SceneEnvironment> Environments)
 {
+    public Vector4 Accent => Header.Accent ?? ThemeColors.AccentPrimary;
     public int Count { get; init; }
     public bool HasClearableItems { get; init; }
     public bool HasVisibleItems => RootItems.Count > 0 || RootNodes.Count > 0;
     public IReadOnlyList<ObjectCatalogFilterCount> KindCounts { get; init; } = [];
     public IReadOnlyList<EditorBadge> Badges { get; init; } = [];
-    public IReadOnlyList<EditorBadge> ObjectCountBadges { get; init; } = [];
 }
 
 internal sealed class SceneListBuilder(SceneListSource source)
@@ -136,10 +136,11 @@ internal sealed class SceneListBuilder(SceneListSource source)
     public IReadOnlySet<string> ContainerIds => _containerIds;
     public string[] SearchTokens { get; } = SearchTermUtility.BuildSearchTokens(source.Filter);
 
-    public SceneListState Build(Guid? layoutId, string name, IReadOnlyList<ObjectFolderSnapshot> folders,
+    public SceneListState Build(ObjectLayoutSnapshot? layout, IReadOnlyList<ObjectFolderSnapshot> folders,
         ImmutableArray<SceneEnvironment> environments,
         IEnumerable<SceneItemPresentation.EnvironmentRow> environmentRows)
     {
+        Guid? layoutId = layout?.Id;
         ObjectSnapshot[] objects = _objects[layoutId].ToArray();
         var groupsByFolder = _groups[layoutId].ToLookup(static group => group.FolderPath, StringComparer.OrdinalIgnoreCase);
         bool hasGroups = _groups.Contains(layoutId);
@@ -159,25 +160,26 @@ internal sealed class SceneListBuilder(SceneListSource source)
             .ToArray();
         int count = objects.Length + displays.Count + environments.Length;
         EditorBadge countBadge = EditorBadge.Count(null, count, "item", "items", ThemeColors.TextDisabled);
-        EditorBadge objectIcon = EditorBadge.IconOnly(FontAwesomeIcon.Cubes, "Placed objects", string.Empty);
-        EditorBadge objectCount = EditorBadge.Label(objects.Length.ToString(), color: ThemeColors.TextDisabled);
+        var objectIcon = EditorBadge.IconOnly(FontAwesomeIcon.Cubes, "Placed objects", string.Empty);
+        var objectCount = EditorBadge.Label(objects.Length.ToString(), color: ThemeColors.TextDisabled);
+        EditorBadge[] badges = environments.IsEmpty
+            ? [objectIcon, objectCount]
+            : [objectIcon, objectCount,
+                EditorBadge.IconOnly(SceneEnvironmentControls.Icon, "Environment entries", string.Empty),
+                EditorBadge.Label(environments.Length.ToString(), color: ThemeColors.TextDisabled)];
+        var header = new EditorTabBar.Tab(layoutId?.ToString("N") ?? "standalone",
+            layout is null ? FontAwesomeIcon.Cubes : FontAwesomeIcon.LayerGroup,
+            layout?.Name ?? ObjectDestinationMenu.UnassignedLabel, count.ToString(), Badges: badges,
+            Accent: layout is null ? ThemeColors.AccentRose : ColorUtility.ParseHexColor(layout.RowColor));
         IReadOnlyList<SceneItemSnapshot> items = displays.Count == 0 ? objects : [.. objects, .. displays];
-        return new SceneListState(layoutId, name, rootItems, BuildRoots(), items, environments)
+        return new SceneListState(layoutId, header, rootItems, BuildRoots(), items, environments)
         {
             Count = count,
             HasClearableItems = objects.Length > 0 || hasGroups || environments.Any(static entry => !entry.Locked),
             KindCounts = BuildKindCounts(objects),
             Badges = layoutId.HasValue
-                ? [EditorBadge.Label("Layout", color: ThemeColors.AccentPrimary), countBadge]
+                ? [EditorBadge.Label("Layout", color: header.Accent ?? source.Accent), countBadge]
                 : [countBadge],
-            ObjectCountBadges = environments.Length == 0
-                ? [objectIcon, objectCount]
-                : [
-                    objectIcon,
-                    objectCount,
-                    EditorBadge.IconOnly(SceneEnvironmentControls.Icon, "Environment entries", string.Empty),
-                    EditorBadge.Label(environments.Length.ToString(), color: ThemeColors.TextDisabled),
-                ],
         };
 
         IEnumerable<SceneListItem> EnvironmentRows(string folder)

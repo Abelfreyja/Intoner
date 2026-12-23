@@ -94,6 +94,13 @@ namespace Intoner.Objects.UI
             SetStatus(result.IsSuccess ? string.Empty : result.Message, !result.IsSuccess);
         }
 
+        public bool SetColor(Guid id, string color)
+        {
+            bool saved = _history.Execute("Set Layout Color", () => _layouts.TrySetLayoutColor(id, color), static result => result);
+            SetStatus(saved ? string.Empty : "Could not save the layout color.", !saved);
+            return saved;
+        }
+
         public void Rename(ObjectLayoutSnapshot layout)
         {
             _interaction.OpenDialog(EditorDialog.Request.TextInput(

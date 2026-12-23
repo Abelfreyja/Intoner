@@ -1,3 +1,4 @@
+using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Collections.Immutable;
 
@@ -38,6 +39,15 @@ internal record ObjectSceneContent
 internal record ObjectLayoutDefinition : ObjectSceneContent
 {
     public string Name { get; init; } = string.Empty;
+    public string? RowColor
+    {
+        get;
+        init => field = ColorUtility.NormalizeHexColor(value);
+    }
+
+    public bool HasSameMetadata(ObjectLayoutDefinition other)
+        => string.Equals(Name, other.Name, StringComparison.Ordinal)
+        && string.Equals(RowColor, other.RowColor, StringComparison.Ordinal);
 }
 
 internal sealed record ObjectLayoutSnapshot : ObjectLayoutDefinition

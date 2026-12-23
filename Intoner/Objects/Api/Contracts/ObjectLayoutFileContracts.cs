@@ -15,6 +15,8 @@ internal sealed record ObjectLayoutFileDocument
     public required int FormatVersion { get; init; }
     public required Guid Id { get; init; }
     public required string Name { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RowColor { get; init; }
     public required long Revision { get; init; }
     public required DateTime ExportedAtUtc { get; init; }
     public required DateTime CreatedAtUtc { get; init; }
@@ -60,6 +62,8 @@ internal sealed record ObjectLayoutAutosaveOwner
     public List<PersistentSceneGroup> Groups { get; init; } = [];
     public required Guid Id { get; init; }
     public required string Name { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RowColor { get; init; }
     public DateTime CreatedAtUtc { get; init; }
     public List<ObjectFolderSnapshot> Folders { get; init; } = [];
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]

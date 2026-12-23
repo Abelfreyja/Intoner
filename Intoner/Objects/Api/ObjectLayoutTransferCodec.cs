@@ -41,6 +41,7 @@ internal sealed class ObjectLayoutTransferCodec(
             payload = new ObjectLayoutImportPayload($"Imported layout '{layout.Name}' from json.")
             {
                 Name = layout.Name,
+                RowColor = layout.RowColor,
                 Folders = layout.Folders,
                 Objects = ObjectSnapshotUtility.AssignLayout(layout.Objects, null),
                 Groups = ObjectSnapshotUtility.AssignLayout(layout.Groups, null),

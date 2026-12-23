@@ -117,6 +117,7 @@ internal static class ObjectLayoutJsonSerializer
             {
                 Id = document.Id,
                 Name = document.Name,
+                RowColor = document.RowColor,
                 Revision = document.Revision,
                 CreatedAtUtc = document.CreatedAtUtc,
                 UpdatedAtUtc = document.UpdatedAtUtc,
@@ -260,6 +261,7 @@ internal static class ObjectLayoutJsonSerializer
                 {
                     Id = owner.Id,
                     Name = owner.Name,
+                    RowColor = owner.RowColor,
                     Folders = ObjectFolderUtility.ExpandFolderEntries(owner.Folders, objects, groups),
                     Groups = groups,
                     Environments = environments,
@@ -338,6 +340,7 @@ internal static class ObjectLayoutJsonSerializer
             {
                 Id = layout.Id,
                 Name = layout.Name,
+                RowColor = layout.RowColor,
                 CreatedAtUtc = layout.CreatedAtUtc,
                 Folders = [.. ObjectFolderUtility.ExpandFolderEntries(layout.Folders, layout.Objects, layout.Groups)],
                 Groups = layout.Groups.Select(ObjectApiMapper.ToPersistentGroup).ToList(),
@@ -432,6 +435,7 @@ internal static class ObjectLayoutJsonSerializer
             FormatVersion = ObjectLayoutFileDocument.CurrentFormatVersion,
             Id = layout.Id,
             Name = layout.Name,
+            RowColor = layout.RowColor,
             Revision = layout.Revision,
             ExportedAtUtc = DateTime.UtcNow,
             CreatedAtUtc = layout.CreatedAtUtc,
