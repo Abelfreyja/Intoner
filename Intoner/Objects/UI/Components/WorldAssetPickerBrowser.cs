@@ -16,6 +16,7 @@ internal sealed class WorldAssetPickerBrowser(EditorWorldPicker picker)
     private static readonly IntonerTooltipKeyHint[] UsePlayerHint = [new("Click", "LMB", "to use player distance")];
 
     private IReadOnlyList<WorldAsset>? _source;
+    private Vector3 _origin;
     private readonly Dictionary<int, Row> _rows = [];
     private readonly List<int> _filtered = [];
     private string _search = string.Empty;
@@ -107,14 +108,16 @@ internal sealed class WorldAssetPickerBrowser(EditorWorldPicker picker)
         bool resetScroll = changed;
         state = picker.State;
         IReadOnlyList<WorldAsset> source = _recent ? state.Recent : state.Nearby;
-        if (!ReferenceEquals(_source, source))
+        bool sourceChanged = !ReferenceEquals(_source, source);
+        if (sourceChanged || !_recent && _origin != state.NearbyOrigin)
         {
             _source = source;
+            _origin = state.NearbyOrigin;
             _rows.Clear();
-            changed = true;
         }
 
-        if (changed)
+        bool filtering = _search.Length > 0;
+        if ((changed || sourceChanged) && filtering)
         {
             _filtered.Clear();
             for (int index = 0; index < source.Count; ++index)
@@ -138,20 +141,21 @@ internal sealed class WorldAssetPickerBrowser(EditorWorldPicker picker)
             ImGui.SetScrollY(0f);
         }
 
-        if (_filtered.Count == 0)
+        int count = filtering ? _filtered.Count : source.Count;
+        if (count == 0)
         {
             string message = _recent ? "No recent picks" : "No nearby assets";
             EditorEmptyState.Draw(_search.Length > 0 ? "No matching assets" : message, ListHeight);
             return;
         }
 
-        using UiVirtualList.Scope rows = UiVirtualList.Begin(_filtered.Count,
+        using UiVirtualList.Scope rows = UiVirtualList.Begin(count,
             UiVirtualListOptions.Rows(EditorContextMenu.ItemHeight, 2f * scale));
         while (rows.Step())
         {
             for (int index = rows.DisplayStart; index < rows.DisplayEnd; ++index)
             {
-                int sourceIndex = _filtered[index];
+                int sourceIndex = filtering ? _filtered[index] : index;
                 if (!_rows.TryGetValue(sourceIndex, out Row? row))
                 {
                     WorldAsset asset = source[sourceIndex];

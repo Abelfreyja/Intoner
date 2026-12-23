@@ -10,12 +10,11 @@ internal sealed class SceneSelectionGeometry
     private SceneGeometryAcceleration? _acceleration;
     private int _accelerationBuildStarted;
 
-    public SceneSelectionGeometry(Vector3[] positions, int[] indices)
+    public SceneSelectionGeometry(Vector3[] positions, int[] indices, CancellationToken cancellationToken = default)
     {
         Positions = positions;
         Indices = indices;
-        BoundsCenter = ComputeBoundsCenter(positions);
-        BoundsRadius = ComputeBoundsRadius(positions, BoundsCenter);
+        (BoundsCenter, BoundsRadius) = ObjectShapeMath.ComputeBoundingSphere(positions, cancellationToken, ignoreInvalidPositions: true);
     }
 
     public Vector3[] Positions { get; }
@@ -70,44 +69,6 @@ internal sealed class SceneSelectionGeometry
         {
             Volatile.Write(ref _accelerationBuildStarted, 2);
         }
-    }
-
-    private static Vector3 ComputeBoundsCenter(Vector3[] positions)
-    {
-        Vector3 min = new(float.PositiveInfinity);
-        Vector3 max = new(float.NegativeInfinity);
-        bool hasFinitePosition = false;
-        foreach (Vector3 position in positions)
-        {
-            if (!NumericsUtility.IsFinite(position))
-            {
-                continue;
-            }
-
-            min = Vector3.Min(min, position);
-            max = Vector3.Max(max, position);
-            hasFinitePosition = true;
-        }
-
-        return hasFinitePosition
-            ? (min + max) * 0.5f
-            : Vector3.Zero;
-    }
-
-    private static float ComputeBoundsRadius(Vector3[] positions, Vector3 center)
-    {
-        float radiusSquared = 0f;
-        foreach (Vector3 position in positions)
-        {
-            if (!NumericsUtility.IsFinite(position))
-            {
-                continue;
-            }
-
-            radiusSquared = MathF.Max(radiusSquared, Vector3.DistanceSquared(center, position));
-        }
-
-        return MathF.Sqrt(radiusSquared);
     }
 }
 

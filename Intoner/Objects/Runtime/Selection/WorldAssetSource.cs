@@ -27,7 +27,7 @@ internal sealed record WorldAsset(ObjectData Model, Matrix4x4 Transform, SceneOr
     public Quaternion Rotation { get; init; } = Quaternion.Identity;
     public Vector3 Scale { get; init; } = Vector3.One;
     public bool HasBounds { get; init; } = true;
-    public string? GeometryPath { get; init; }
+    public string GeometryPath { get => field ?? Path; init; }
 
     public string Path => Model.RootResourcePath;
     public ObjectKind Kind => Model.Kind;
@@ -46,7 +46,17 @@ internal interface IWorldAssetSource
 
 internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldAssetSource
 {
-    private sealed record CachedAsset(nint ResourceHandle, string ResourcePath, WorldAsset Asset, AxisAlignedBounds LocalBounds, ObjectSnapshot? Owner = null);
+    private sealed record CachedAsset(nint ResourceHandle, string ResourcePath, WorldAsset Asset, AxisAlignedBounds LocalBounds, ObjectSnapshot? Owner)
+    {
+        public bool Matches(nint handle, string path, ObjectSnapshot? owner)
+            => ResourceHandle == handle && Owner?.Id == owner?.Id
+                && (owner is null || owner.Kind != Asset.Kind || string.Equals(Asset.Path, owner.Model.RootResourcePath, StringComparison.Ordinal))
+                && string.Equals(ResourcePath, path, StringComparison.Ordinal);
+
+        public bool CanReuse(WorldAsset asset, ObjectSnapshot? owner)
+            => ReferenceEquals(Asset, asset) && ReferenceEquals(Owner?.Model, owner?.Model);
+    }
+
     private Dictionary<nint, CachedAsset> _assets = [];
     private Dictionary<nint, CachedAsset> _captured = [];
     private nint _activeLayout;
@@ -79,9 +89,7 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
             _activeLayout = (nint)layouts->ActiveLayout;
         }
 
-        _captured.Clear();
         _excludedGraphics.Clear();
-        _entryGraphics.Clear();
         _localGraphics.Clear();
         _resourcePaths.Clear();
         IReadOnlyList<ObjectSceneEntry> entries = scene.GetEntriesSnapshot();
@@ -103,19 +111,11 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
         }
 
         CaptureChildren((SceneObject*)world, ray, selectedInstance, assets);
-        if (ray is null && selectedInstance != 0)
-        {
-            foreach ((nint address, CachedAsset captured) in _captured)
-            {
-                _assets[address] = captured;
-            }
-        }
-        else
+        if (ray.HasValue || selectedInstance == 0)
         {
             (_assets, _captured) = (_captured, _assets);
+            _captured.Clear();
         }
-
-        _captured.Clear();
 
         return true;
     }
@@ -133,6 +133,8 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
 
     private bool CaptureChildren(SceneObject* parent, ScenePointerRay? ray, long selectedInstance, List<WorldAsset> assets)
     {
+        bool fullScan = ray.HasValue || selectedInstance == 0;
+        var destination = fullScan ? _captured : _assets;
         foreach (SceneObject* child in parent->ChildObjects)
         {
             if (_excludedGraphics.Contains((nint)child))
@@ -143,31 +145,24 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
             _assets.TryGetValue((nint)child, out CachedAsset? cached);
             bool selected = selectedInstance != 0 && cached?.Asset.InstanceId == selectedInstance;
 
-            WorldAsset? asset = null;
-            if (ray.HasValue || selectedInstance == 0 || selected)
+            if (fullScan || selected)
             {
                 ScenePointerRay? captureRay = selected ? null : ray;
-                switch (child->GetObjectType())
+                CachedAsset? current = child->GetObjectType() switch
                 {
-                    case ObjectType.BgObject:
-                        TryCaptureBgObject((BgObject*)child, captureRay, out asset);
-                        break;
-                    case ObjectType.VfxObject:
-                        TryCaptureVfx((VfxObject*)child, captureRay, out asset);
-                        break;
-                }
+                    ObjectType.BgObject => CaptureBgObject((BgObject*)child, captureRay, cached),
+                    ObjectType.VfxObject => CaptureVfx((VfxObject*)child, captureRay, cached),
+                    _ => null,
+                };
+
+                if (current is not null)
+                    assets.Add(current.Asset);
+
+                if ((current ?? cached) is { } entry)
+                    destination[(nint)child] = entry;
             }
 
-            if (asset is not null)
-            {
-                assets.Add(asset);
-            }
-            else if (cached is not null && (ray.HasValue || selectedInstance == 0))
-            {
-                _captured[(nint)child] = cached;
-            }
-
-            if (selected && ray is null || CaptureChildren(child, ray, selectedInstance, assets))
+            if (selected && !fullScan || child->ChildObject != null && CaptureChildren(child, ray, selectedInstance, assets))
             {
                 return true;
             }
@@ -176,25 +171,21 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
         return false;
     }
 
-    internal bool TryCaptureBgObject(BgObject* model, ScenePointerRay? ray, out WorldAsset? snapshot)
+    private CachedAsset? CaptureBgObject(BgObject* model, ScenePointerRay? ray, CachedAsset? cached)
     {
-        snapshot = null;
-
         if (!BgObjectSceneInterop.IsModelLoaded(model) || !model->IsVisible
             || model->ModelResourceHandle->AxisAlignedBounds == null)
         {
-            return false;
+            return null;
         }
 
         var localBounds = *model->ModelResourceHandle->AxisAlignedBounds;
 
-        if (!ObjectShapeMath.IsValidBounds(localBounds))
+        if (!ObjectShapeMath.TryGetCenterAndHalfExtents(localBounds, out var center, out var halfExtents))
         {
-            return false;
+            return null;
         }
 
-        Vector3 center = (localBounds.Min + localBounds.Max) * 0.5f;
-        Vector3 halfExtents = (localBounds.Max - localBounds.Min) * 0.5f;
         Quaternion rotation = model->Rotation;
         Vector3 scale = model->Scale;
         if (ray is { } broadRay)
@@ -205,17 +196,16 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
             float radius = MathF.Sqrt((halfExtents * scale).LengthSquared() * rotationScaleSquared);
             if (!SceneRaycastMath.MayIntersectSphere(broadRay, worldCenter, radius))
             {
-                return false;
+                return null;
             }
         }
 
-        _assets.TryGetValue((nint)model, out CachedAsset? cached);
         nint resource = (nint)model->ModelResourceHandle;
         string path = ReadResourcePath(&model->ModelResourceHandle->ResourceHandle, cached);
         _localGraphics.TryGetValue((nint)model, out ObjectSnapshot? owner);
         if (ObjectResourcePathUtility.IsOwnedResourcePath(path) && owner is null)
         {
-            return false;
+            return null;
         }
 
         Vector4 dye = model->StainBuffer == null ? Vector4.One : model->StainBuffer->LinearFloatColor;
@@ -228,10 +218,7 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
         bool covered = model->IsCoveredFromRain;
         WorldAssetUnavailableReason animation = model->LoadedAnimationData != null && model->LoadedAnimationData->RenderSkeleton != null
             ? WorldAssetUnavailableReason.Animated : WorldAssetUnavailableReason.None;
-        bool sameResource = cached is not null && cached.Asset.Model is BgObjectModel && cached.ResourceHandle == resource
-            && cached.Owner?.Id == owner?.Id
-            && (owner?.Model is not BgObjectModel owned || string.Equals(cached.Asset.Path, owned.ModelPath, StringComparison.Ordinal))
-            && string.Equals(cached.ResourcePath, path, StringComparison.Ordinal)
+        bool sameResource = cached?.Asset.Model is BgObjectModel && cached.Matches(resource, path, owner)
             && (cached.Asset.UnavailableReason == WorldAssetUnavailableReason.Animated) == (animation == WorldAssetUnavailableReason.Animated);
         bool sameGeometry = sameResource && cached!.Asset.Transform.Translation == (Vector3)model->Position
             && cached.Asset.Rotation == rotation && cached.Asset.Scale == scale
@@ -254,15 +241,16 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
             if (!NumericsUtility.IsFinite(transform) || !Matrix4x4.Invert(transform, out Matrix4x4 inverse)
                 || !NumericsUtility.IsFinite(inverse))
             {
-                return false;
+                return null;
             }
         }
 
         if (ray is { } pointer && !SceneBoundsRaycaster.TryIntersectOrientedBoundsNormalized(pointer, bounds, out _))
         {
-            return false;
+            return null;
         }
 
+        WorldAsset snapshot;
         if (sameResource)
         {
             BgObjectModel previous = (BgObjectModel)cached!.Asset.Model;
@@ -300,48 +288,40 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
             };
         }
 
-        _captured[(nint)model] = cached is not null && ReferenceEquals(snapshot, cached.Asset)
-            && ReferenceEquals(cached.Owner?.Model, owner?.Model) ? cached : new(resource, path, snapshot, localBounds, owner);
-
-        return true;
+        return cached?.CanReuse(snapshot, owner) == true ? cached : new(resource, path, snapshot, localBounds, owner);
     }
 
-    internal bool TryCaptureVfx(VfxObject* vfx, ScenePointerRay? ray, out WorldAsset? snapshot)
+    private CachedAsset? CaptureVfx(VfxObject* vfx, ScenePointerRay? ray, CachedAsset? cached)
     {
-        snapshot = null;
         ApricotResourceHandle* handle = ObjectSceneInterop.GetVfxResourceHandle(vfx);
         if (!ObjectSceneInterop.IsDrawObjectLoaded((DrawObject*)vfx) || !vfx->IsVisible
             || handle == null || handle->ReadState != 2 || handle->LoadState != 7)
         {
-            return false;
+            return null;
         }
 
         bool hasBounds = ObjectSceneInterop.TryGetDrawObjectOrientedBounds((DrawObject*)vfx, out var nativeBounds);
         SceneOrientedBounds bounds = hasBounds ? new(nativeBounds.Transform, nativeBounds.HalfExtents) : default;
         if (ray is { } pointer && (!hasBounds || !SceneBoundsRaycaster.TryIntersectOrientedBoundsNormalized(pointer, bounds, out _)))
         {
-            return false;
+            return null;
         }
 
         Matrix4x4 transform = Matrix4x4.CreateScale(vfx->Scale) * Matrix4x4.CreateFromQuaternion(vfx->Rotation)
             * Matrix4x4.CreateTranslation(vfx->Position);
         if (!NumericsUtility.IsFinite(transform) || !NumericsUtility.IsFinite((Vector4)vfx->Color) || !float.IsFinite(vfx->Speed))
         {
-            return false;
+            return null;
         }
 
-        _assets.TryGetValue((nint)vfx, out CachedAsset? cached);
         string path = ReadResourcePath((ResourceHandle*)handle, cached);
         _localGraphics.TryGetValue((nint)vfx, out ObjectSnapshot? owner);
         if (ObjectResourcePathUtility.IsOwnedResourcePath(path) && owner is null)
         {
-            return false;
+            return null;
         }
 
-        bool sameResource = cached?.Asset.Model is VfxModel && cached.ResourceHandle == (nint)handle
-            && cached.Owner?.Id == owner?.Id
-            && (owner?.Model is not VfxModel owned || string.Equals(cached.Asset.Path, owned.VfxPath, StringComparison.Ordinal))
-            && string.Equals(cached.ResourcePath, path, StringComparison.Ordinal);
+        bool sameResource = cached?.Asset.Model is VfxModel && cached.Matches((nint)handle, path, owner);
         string assetPath = sameResource ? cached!.Asset.Path : ResolveAssetPath(owner, path, ObjectKind.Vfx);
         VfxModel data;
         if (sameResource && ReferenceEquals(cached!.Owner?.Model, owner?.Model))
@@ -358,6 +338,7 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
             data = data with { Color = vfx->Color, Speed = vfx->Speed };
         }
 
+        WorldAsset snapshot;
         if (sameResource && cached!.Asset.Transform == transform && cached.Asset.Bounds == bounds
             && cached.Asset.HasBounds == hasBounds && cached.Asset.Model == data)
         {
@@ -374,9 +355,7 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
             };
         }
 
-        _captured[(nint)vfx] = cached is not null && ReferenceEquals(snapshot, cached.Asset) && ReferenceEquals(cached.Owner?.Model, owner?.Model)
-            ? cached : new((nint)handle, path, snapshot, default, owner);
-        return true;
+        return cached?.CanReuse(snapshot, owner) == true ? cached : new((nint)handle, path, snapshot, default, owner);
     }
 
     private string ReadResourcePath(ResourceHandle* handle, CachedAsset? cached)

@@ -3,6 +3,7 @@ using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
 using Intoner.Utils;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace Intoner.Scene;
 
@@ -96,44 +97,26 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
 
     private WorldAssetPickResult UpdateCore(ScenePointerRay ray)
     {
-        WorldAssetPickResult result = WorldAssetPickResult.None;
-
         if (!State.IsPicking)
-        {
-            return result;
-        }
-
-        _assets.Clear();
-        _candidates.Clear();
+            return WorldAssetPickResult.None;
 
         if (!NumericsUtility.IsFinite(ray.Origin) || !NumericsUtility.TryNormalize(ray.Direction, out var direction))
-        {
-            return SetHover(result);
-        }
+            return SetHover(WorldAssetPickResult.None);
 
         ray = ray with { Direction = direction };
+        if (!Capture(ray, State.LiveSelection?.InstanceId ?? 0))
+            return SetHover(new(WorldAssetPickStatus.Unavailable));
 
-        if (!source.Capture(ray, _assets, State.LiveSelection?.InstanceId ?? 0))
+        _candidates.Clear();
+        foreach (WorldAsset asset in _assets)
         {
-            _assets.Clear();
-            result = new(WorldAssetPickStatus.Unavailable);
-        }
-        else
-        {
-            foreach (WorldAsset asset in _assets)
-            {
-                if (asset.HasBounds && SceneBoundsRaycaster.TryIntersectOrientedBoundsNormalized(ray, asset.Bounds, out float distance))
-                {
-                    _candidates.Add((asset, distance));
-                }
-            }
-
-            _candidates.Sort(static (left, right) => left.Distance.CompareTo(right.Distance));
-            result = PickNearest(ray);
+            if (asset.HasBounds && SceneBoundsRaycaster.TryIntersectOrientedBoundsNormalized(ray, asset.Bounds, out float distance))
+                _candidates.Add((asset, distance));
         }
 
-        UpdateSelection();
         _assets.Clear();
+        _candidates.Sort(static (left, right) => left.Distance.CompareTo(right.Distance));
+        WorldAssetPickResult result = PickNearest(ray);
         _candidates.Clear();
         return SetHover(result);
     }
@@ -142,6 +125,7 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
     {
         WorldAssetPickResult result = WorldAssetPickResult.None;
         float hitDistance = float.PositiveInfinity;
+        WorldAsset? pending = null;
 
         foreach ((WorldAsset asset, float distance) in _candidates)
         {
@@ -150,26 +134,32 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
                 break;
             }
 
-            if (asset.UnavailableReason != WorldAssetUnavailableReason.None)
+            if (asset.UnavailableReason != WorldAssetUnavailableReason.None || asset.Kind == ObjectKind.Vfx)
             {
-                return new(WorldAssetPickStatus.Unavailable, asset);
+                if (pending is not null)
+                    break;
+
+                return asset.UnavailableReason != WorldAssetUnavailableReason.None
+                    ? new(WorldAssetPickStatus.Unavailable, asset)
+                    : new(WorldAssetPickStatus.Hit, asset,
+                        new SceneSurfaceHit(ray.Origin + ray.Direction * distance, -ray.Direction, Distance: distance));
             }
 
-            if (asset.Kind == ObjectKind.Vfx)
+            if (pending is not null && string.Equals(asset.GeometryPath, pending.GeometryPath, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            SceneGeometryAvailability availability = geometry.RequestRaycastGeometry(asset.GeometryPath, out SceneSelectionGeometry triangles);
+            if (pending is not null)
+                break;
+
+            if (availability == SceneGeometryAvailability.Loading)
             {
-                hitDistance = distance;
-                result = new(WorldAssetPickStatus.Hit, asset,
-                    new SceneSurfaceHit(ray.Origin + ray.Direction * distance, -ray.Direction, Distance: distance));
+                pending = asset;
                 continue;
             }
 
-            SceneGeometryAvailability availability = geometry.RequestRaycastGeometry(asset.GeometryPath ?? asset.Path, out SceneSelectionGeometry triangles);
-
-            if (availability != SceneGeometryAvailability.Ready)
-            {
-                return new(availability == SceneGeometryAvailability.Loading
-                    ? WorldAssetPickStatus.Loading : WorldAssetPickStatus.Unavailable, asset);
-            }
+            if (availability == SceneGeometryAvailability.Unavailable)
+                return new(WorldAssetPickStatus.Unavailable, asset);
 
             if (SceneGeometryRaycaster.TryCreateTarget(triangles, asset.Transform, out SceneGeometryRaycastTarget target)
                 && SceneGeometryRaycaster.TryRaycastNormalized(target, ray, hitDistance, out SceneSurfaceHit hit))
@@ -179,7 +169,7 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
             }
         }
 
-        return result;
+        return pending is null ? result : new(WorldAssetPickStatus.Loading, pending);
     }
 
     public void RefreshNearby()
@@ -200,61 +190,71 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
             origin = objectTable.LocalPlayer?.Position;
         }
 
-        _assets.Clear();
-        if (origin is not { } referencePoint || !NumericsUtility.IsFinite(referencePoint))
+        if (origin is not { } referencePoint || !NumericsUtility.IsFinite(referencePoint) || !Capture(null))
         {
             _nearbyCapture.Clear();
             Publish(State with { Nearby = [], NearbyFromCamera = fromCamera });
             return;
         }
 
-        if (!source.Capture(null, _assets))
-        {
-            _assets.Clear();
-            _nearbyCapture.Clear();
-            Publish(State with { Nearby = [], NearbyFromCamera = fromCamera, HasLiveSelection = false });
-            return;
-        }
-
-        UpdateSelection();
         _assets.RemoveAll(static asset => asset.UnavailableReason != WorldAssetUnavailableReason.None);
         WorldAssetPickState state = State;
-        bool changed = state.NearbyFromCamera != fromCamera || state.NearbyOrigin != referencePoint || _nearbyCapture.Count != _assets.Count;
-        for (int index = 0; !changed && index < _assets.Count; ++index)
-        {
-            changed = !ReferenceEquals(_nearbyCapture[index], _assets[index]);
-        }
-
-        if (changed)
+        bool sameAssets = CollectionsMarshal.AsSpan(_nearbyCapture)
+            .SequenceEqual<WorldAsset>(CollectionsMarshal.AsSpan(_assets), ReferenceEqualityComparer.Instance);
+        if (!sameAssets)
         {
             _nearbyCapture.Clear();
             _nearbyCapture.AddRange(_assets);
-            WorldAsset[] nearby = _assets.ToArray();
-            if (_nearbyDistances.Length < nearby.Length)
-            {
-                Array.Resize(ref _nearbyDistances, nearby.Length);
-            }
+        }
 
-            for (int index = 0; index < nearby.Length; ++index)
+        bool moved = state.NearbyOrigin != referencePoint;
+        if (!sameAssets || moved || state.NearbyFromCamera != fromCamera)
+        {
+            Publish(state with
             {
-                _nearbyDistances[index] = Vector3.DistanceSquared(nearby[index].Transform.Translation, referencePoint);
-            }
-
-            Array.Sort(_nearbyDistances, nearby, 0, nearby.Length);
-            Publish(state with { Nearby = nearby, NearbyOrigin = referencePoint, NearbyFromCamera = fromCamera });
+                Nearby = sameAssets && (!moved || IsDistanceOrdered(state.Nearby, referencePoint))
+                    ? state.Nearby : SortNearby(referencePoint),
+                NearbyOrigin = referencePoint,
+                NearbyFromCamera = fromCamera,
+            });
         }
 
         _assets.Clear();
+    }
+
+    private static bool IsDistanceOrdered(IReadOnlyList<WorldAsset> assets, Vector3 origin)
+    {
+        float previous = 0;
+        for (int i = 0; i < assets.Count; ++i)
+        {
+            float distance = Vector3.DistanceSquared(assets[i].Transform.Translation, origin);
+            if (distance < previous)
+                return false;
+            previous = distance;
+        }
+
+        return true;
+    }
+
+    private WorldAsset[] SortNearby(Vector3 origin)
+    {
+        WorldAsset[] nearby = _assets.ToArray();
+        if (_nearbyDistances.Length < nearby.Length)
+            _nearbyDistances = new float[_assets.Capacity];
+
+        for (int i = 0; i < nearby.Length; ++i)
+            _nearbyDistances[i] = Vector3.DistanceSquared(nearby[i].Transform.Translation, origin);
+
+        Array.Sort(_nearbyDistances, nearby, 0, nearby.Length);
+        return nearby;
     }
 
     public void Select(WorldAsset asset)
         => FrameworkThreadUtility.Run(framework, () =>
         {
             _assets.Clear();
-            WorldAsset? current = source.Capture(null, _assets, asset.InstanceId)
-                ? _assets.Find(candidate => candidate.InstanceId == asset.InstanceId
-                    && candidate.UnavailableReason == WorldAssetUnavailableReason.None) : null;
-            SelectCore(asset, current);
+            WorldAsset? current = source.Capture(null, _assets, asset.InstanceId) ? FindInstance(asset.InstanceId) : null;
+            SelectCore(asset, current is { UnavailableReason: WorldAssetUnavailableReason.None } ? current : null);
             _assets.Clear();
         });
 
@@ -286,42 +286,39 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
 
     private void RefreshSelectionCore()
     {
-        if (State.LiveSelection is not { } selected)
+        if (State.LiveSelection is { } selected)
         {
-            return;
-        }
-
-        _assets.Clear();
-        if (!source.Capture(null, _assets, selected.InstanceId))
-        {
+            Capture(null, selected.InstanceId);
             _assets.Clear();
         }
-
-        UpdateSelection();
-        _assets.Clear();
     }
 
-    private void UpdateSelection()
+    private bool Capture(ScenePointerRay? ray, long selectedInstance = 0)
     {
-        if (State.LiveSelection is not { } selected)
+        _assets.Clear();
+        bool available = source.Capture(ray, _assets, selectedInstance);
+        if (!available)
+            _assets.Clear();
+
+        if (State.LiveSelection is { } selected)
         {
-            return;
+            WorldAsset? current = FindInstance(selected.InstanceId);
+            if (!ReferenceEquals(current, selected))
+                Publish(State with { SelectedAsset = current ?? selected, HasLiveSelection = current is not null });
         }
 
-        WorldAsset? current = null;
+        return available;
+    }
+
+    private WorldAsset? FindInstance(long instanceId)
+    {
         foreach (WorldAsset asset in _assets)
         {
-            if (asset.InstanceId == selected.InstanceId)
-            {
-                current = asset;
-                break;
-            }
+            if (asset.InstanceId == instanceId)
+                return asset;
         }
 
-        if (!ReferenceEquals(current, selected))
-        {
-            Publish(State with { SelectedAsset = current ?? State.SelectedAsset, HasLiveSelection = current is not null });
-        }
+        return null;
     }
 
     public void ClearScene()

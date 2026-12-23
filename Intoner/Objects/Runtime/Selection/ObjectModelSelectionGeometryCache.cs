@@ -11,9 +11,17 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
 {
     private const int BuildShutdownWaitMilliseconds = 2000;
     private const int MaxEntries = 256;
+    private const int MaxConcurrentBuilds = 2;
     private const long MaxGeometryBytes = 192L * 1024 * 1024;
     private static readonly TimeSpan EntryTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan TrimInterval = TimeSpan.FromSeconds(30);
+
+    private enum Request
+    {
+        Selection,
+        Surface,
+        Picker,
+    }
 
     private sealed class CacheEntry(Task<SceneSelectionGeometry?> geometry)
     {
@@ -30,7 +38,7 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
     private readonly IDataManager _gameData;
     private readonly Lock _cacheLock = new();
     private readonly Dictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentExclusiveSchedulerPair _buildScheduler = new(TaskScheduler.Default, maxConcurrencyLevel: 1);
+    private readonly ConcurrentExclusiveSchedulerPair _buildScheduler = new(TaskScheduler.Default, maxConcurrencyLevel: MaxConcurrentBuilds);
     private readonly CancellationTokenSource _disposeCancellation = new();
     private readonly CancellationToken _disposeToken;
     private DateTime _nextTrimUtc;
@@ -44,66 +52,26 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
     }
 
     public Task<SceneSelectionGeometry?> GetRaycastGeometryAsync(string modelPath)
-        => FindGeometry(modelPath, true)?.Geometry ?? Task.FromResult<SceneSelectionGeometry?>(null);
+        => FindGeometry(modelPath, Request.Surface).Entry?.Geometry ?? Task.FromResult<SceneSelectionGeometry?>(null);
 
     public SceneGeometryAvailability RequestRaycastGeometry(string modelPath, out SceneSelectionGeometry geometry)
     {
         geometry = null!;
-        if (!ObjectResourcePathUtility.TryNormalizeTrackedPath(modelPath, out string normalizedPath))
-        {
-            return SceneGeometryAvailability.Unavailable;
-        }
-
-        CacheEntry? entry;
-        lock (_cacheLock)
-        {
-            if (_disposed)
-            {
-                return SceneGeometryAvailability.Unavailable;
-            }
-
-            if (!_cache.ContainsKey(normalizedPath) && _cache.Values.Any(static item => item.IsPending))
-            {
-                return SceneGeometryAvailability.Loading;
-            }
-
-            entry = GetEntry(normalizedPath, true);
-        }
-
-        if (entry is null)
-        {
-            return SceneGeometryAvailability.Unavailable;
-        }
-
-        if (!entry.Geometry.IsCompleted || entry.Acceleration?.IsCompleted != true)
-        {
+        var (entry, deferred) = FindGeometry(modelPath, Request.Picker);
+        if (deferred || entry?.IsPending == true)
             return SceneGeometryAvailability.Loading;
-        }
 
-        if (!entry.Geometry.IsCompletedSuccessfully || !entry.Acceleration.IsCompletedSuccessfully)
-        {
+        if (entry?.Acceleration is not { IsCompletedSuccessfully: true, Result: true })
             return SceneGeometryAvailability.Unavailable;
-        }
 
         geometry = entry.Geometry.Result!;
-        return geometry is not null && entry.Acceleration.Result
-            ? SceneGeometryAvailability.Ready
-            : SceneGeometryAvailability.Unavailable;
-    }
-
-    private CacheEntry? FindGeometry(string modelPath, bool requestAcceleration)
-    {
-        if (!ObjectResourcePathUtility.TryNormalizeTrackedPath(modelPath, out string path))
-            return null;
-
-        lock (_cacheLock)
-            return GetEntry(path, requestAcceleration);
+        return SceneGeometryAvailability.Ready;
     }
 
     public bool TryGetGeometry(string modelPath, out SceneSelectionGeometry geometry)
     {
         geometry = null!;
-        CacheEntry? entry = FindGeometry(modelPath, false);
+        CacheEntry? entry = FindGeometry(modelPath, Request.Selection).Entry;
 
         if (entry is null)
         {
@@ -130,39 +98,55 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
         }
     }
 
-    private CacheEntry? GetEntry(string normalizedPath, bool requestAcceleration)
+    private (CacheEntry? Entry, bool Deferred) FindGeometry(string modelPath, Request request)
     {
-        if (_disposed)
+        if (!ObjectResourcePathUtility.TryNormalizeTrackedPath(modelPath, out string path))
+            return default;
+
+        lock (_cacheLock)
         {
-            return null;
+            if (_disposed)
+                return default;
+
+            DateTime now = DateTime.UtcNow;
+            TrimExpired(now);
+
+            if (_cache.TryGetValue(path, out CacheEntry? entry)
+                && entry.Geometry.IsCompletedSuccessfully && entry.Geometry.Result is null
+                && now - entry.CreatedUtc >= ObjectAssetFileUtility.AssetReadRetryDelay)
+            {
+                _cache.Remove(path);
+                entry = null;
+            }
+
+            if (request == Request.Picker && (entry is null || entry.Acceleration is null && !entry.IsPending))
+            {
+                int pending = 0;
+                foreach (var item in _cache.Values)
+                {
+                    if (item.IsPending && ++pending >= MaxConcurrentBuilds)
+                        return (null, true);
+                }
+            }
+
+            entry ??= StartLoad(path);
+            entry.LastTouchedUtc = now;
+
+            if (request != Request.Selection)
+            {
+                entry.Acceleration ??= BuildAccelerationAsync(entry.Geometry, path);
+            }
+
+            return (entry, false);
         }
+    }
 
-        DateTime now = DateTime.UtcNow;
-        TrimExpired(now);
-
-        if (_cache.TryGetValue(normalizedPath, out CacheEntry? entry)
-            && entry.Geometry.IsCompletedSuccessfully && entry.Geometry.Result is null
-            && now - entry.CreatedUtc >= ObjectAssetFileUtility.AssetReadRetryDelay)
-        {
-            _cache.Remove(normalizedPath);
-            entry = null;
-        }
-
-        if (entry is null)
-        {
-            entry = new CacheEntry(Task.Factory.StartNew(() => LoadGeometry(normalizedPath),
-                _disposeToken, TaskCreationOptions.DenyChildAttach, _buildScheduler.ConcurrentScheduler));
-            _cache.Add(normalizedPath, entry);
-            TrimToBudget(entry);
-        }
-
-        entry.LastTouchedUtc = now;
-
-        if (requestAcceleration)
-        {
-            entry.Acceleration ??= BuildAccelerationAsync(entry.Geometry, normalizedPath);
-        }
-
+    private CacheEntry StartLoad(string path)
+    {
+        var entry = new CacheEntry(Task.Factory.StartNew(() => LoadGeometry(path),
+            _disposeToken, TaskCreationOptions.DenyChildAttach, _buildScheduler.ConcurrentScheduler));
+        _cache.Add(path, entry);
+        TrimToBudget(entry);
         return entry;
     }
 
@@ -266,14 +250,14 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
                 return null;
             }
 
-            if (!ModelPreviewGeometryReader.TryLoad(data, out var previewGeometry, out string? reason))
+            if (!ModelPreviewGeometryReader.TryLoadTriangles(data, out var triangles, out string? reason, _disposeToken))
             {
                 _logger.LogDebug("object selection geometry decode failed for {ModelPath}: {Reason}", modelPath, reason);
                 return null;
             }
 
-            _disposeToken.ThrowIfCancellationRequested();
-            return new SceneSelectionGeometry(previewGeometry.Positions, previewGeometry.Indices);
+            SceneSelectionGeometry geometry = new(triangles.Positions, triangles.Indices, _disposeToken);
+            return float.IsFinite(geometry.BoundsRadius) ? geometry : null;
         }
         catch (OperationCanceledException) when (_disposeToken.IsCancellationRequested)
         {
@@ -295,11 +279,10 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
 
         _nextTrimUtc = now + TrimInterval;
 
-        foreach (string path in _cache.Where(pair => pair.Value.Geometry.IsCompleted
-                     && pair.Value.Acceleration?.IsCompleted != false
-                     && now - pair.Value.LastTouchedUtc >= EntryTtl).Select(pair => pair.Key).ToArray())
+        foreach (var (path, entry) in _cache)
         {
-            _cache.Remove(path);
+            if (!entry.IsPending && now - entry.LastTouchedUtc >= EntryTtl)
+                _cache.Remove(path);
         }
     }
 

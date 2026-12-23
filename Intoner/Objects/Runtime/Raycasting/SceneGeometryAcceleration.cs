@@ -1,4 +1,5 @@
 using Intoner.Objects.Utils;
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -26,7 +27,7 @@ internal sealed class SceneGeometryAcceleration
     }
 
     [StructLayout(LayoutKind.Auto)]
-    private readonly record struct BuildItem(int NodeIndex, int Depth);
+    private readonly record struct BuildItem(int NodeIndex, int Depth, int First, int Count);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct TriangleBuildData
@@ -71,43 +72,39 @@ internal sealed class SceneGeometryAcceleration
         int estimatedLeafCount = (triangleOrder.Length + LeafTriangleCount - 1) / LeafTriangleCount;
         _nodes = new Node[Math.Max(1, checked(estimatedLeafCount * 2))];
         int nodeCount = 1;
-        _nodes[0] = CreateLeaf(0, triangleOrder.Length, buildData);
-
-        var pending = new Stack<BuildItem>();
-        pending.Push(new BuildItem(0, 1));
-        while (pending.TryPop(out BuildItem item))
+        Span<BuildItem> pending = stackalloc BuildItem[MaximumDepth];
+        int pendingCount = 1;
+        pending[0] = new(0, 1, 0, triangleOrder.Length);
+        while (pendingCount > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Node node = _nodes[item.NodeIndex];
-            if (node.Count <= LeafTriangleCount
-                || item.Depth >= MaximumDepth
-                || !TryFindSplit(node, buildData, out int axis, out float splitValue))
+            BuildItem item = pending[--pendingCount];
+            Span<int> order = triangleOrder.AsSpan(item.First, item.Count);
+            Bounds bounds = Bounds.Empty;
+            Bounds centers = Bounds.Empty;
+            foreach (int index in order)
             {
-                continue;
+                ref readonly TriangleBuildData triangle = ref buildData[index];
+                bounds.Include(triangle);
+                centers.Include(triangle.Centroid, triangle.Centroid);
             }
 
-            int leftCount = Partition(node.First, node.Count, buildData, axis, splitValue);
-            if (leftCount == 0 || leftCount == node.Count)
+            Node node = new() { BoundsMin = bounds.Min, BoundsMax = bounds.Max, First = item.First, Count = item.Count };
+            if (item.Count > LeafTriangleCount && item.Depth < MaximumDepth)
             {
-                continue;
+                int left = Partition(order, buildData, centers);
+                if (left > 0 && left < item.Count)
+                {
+                    EnsureNodeCapacity(nodeCount + 2);
+                    node.First = nodeCount;
+                    node.Count = 0;
+                    pending[pendingCount++] = new(nodeCount, item.Depth + 1, item.First, left);
+                    pending[pendingCount++] = new(nodeCount + 1, item.Depth + 1, item.First + left, item.Count - left);
+                    nodeCount += 2;
+                }
             }
 
-            EnsureNodeCapacity(nodeCount + 2);
-            int leftNodeIndex = nodeCount;
-            nodeCount += 2;
-            _nodes[leftNodeIndex] = CreateLeaf(node.First, leftCount, buildData);
-            _nodes[leftNodeIndex + 1] = CreateLeaf(node.First + leftCount, node.Count - leftCount, buildData);
-            _nodes[item.NodeIndex] = new Node
-            {
-                BoundsMin = node.BoundsMin,
-                BoundsMax = node.BoundsMax,
-                First = leftNodeIndex,
-                Count = 0,
-            };
-
-            int childDepth = item.Depth + 1;
-            pending.Push(new BuildItem(leftNodeIndex, childDepth));
-            pending.Push(new BuildItem(leftNodeIndex + 1, childDepth));
+            _nodes[item.NodeIndex] = node;
         }
 
         if (nodeCount != _nodes.Length)
@@ -118,10 +115,23 @@ internal sealed class SceneGeometryAcceleration
 
     public static SceneGeometryAcceleration? Build(SceneSelectionGeometry geometry, CancellationToken cancellationToken = default)
     {
-        TriangleBuildData[] buildData = BuildTriangleData(geometry, cancellationToken, out int[] triangleOrder);
-        return triangleOrder.Length >= MinimumTriangleCount
-            ? new SceneGeometryAcceleration(buildData, triangleOrder, cancellationToken)
-            : null;
+        cancellationToken.ThrowIfCancellationRequested();
+        int count = geometry.Indices.Length / 3;
+        if (count < MinimumTriangleCount)
+            return null;
+
+        var buildData = ArrayPool<TriangleBuildData>.Shared.Rent(count);
+        try
+        {
+            int[] order = BuildTriangleOrder(geometry, buildData, cancellationToken);
+            return order.Length >= MinimumTriangleCount
+                ? new SceneGeometryAcceleration(buildData, order, cancellationToken)
+                : null;
+        }
+        finally
+        {
+            ArrayPool<TriangleBuildData>.Shared.Return(buildData);
+        }
     }
 
     public bool TryRaycast(
@@ -223,14 +233,13 @@ internal sealed class SceneGeometryAcceleration
         return closestTriangle >= 0;
     }
 
-    private static TriangleBuildData[] BuildTriangleData(
+    private static int[] BuildTriangleOrder(
         SceneSelectionGeometry geometry,
-        CancellationToken cancellationToken,
-        out int[] triangleOrder)
+        TriangleBuildData[] buildData,
+        CancellationToken cancellationToken)
     {
         int triangleCount = geometry.Indices.Length / 3;
-        var buildData = new TriangleBuildData[triangleCount];
-        triangleOrder = new int[triangleCount];
+        var triangleOrder = new int[triangleCount];
         int validTriangleCount = 0;
         for (int triangleIndex = 0; triangleIndex < triangleCount; triangleIndex++)
         {
@@ -264,71 +273,32 @@ internal sealed class SceneGeometryAcceleration
         }
 
         Array.Resize(ref triangleOrder, validTriangleCount);
-        return buildData;
+        return triangleOrder;
     }
 
-    private Node CreateLeaf(int first, int count, TriangleBuildData[] buildData)
+    private static int Partition(Span<int> order, TriangleBuildData[] buildData, Bounds centers)
     {
-        Bounds bounds = Bounds.Empty;
-        int end = first + count;
-        for (int index = first; index < end; index++)
-        {
-            bounds.Include(buildData[_triangleOrder[index]]);
-        }
+        Vector3 extent = centers.Max - centers.Min;
+        int axis = LargestAxis(extent);
+        float split = centers.Min[axis] + extent[axis] * 0.5f;
+        if (!float.IsFinite(split) || extent[axis] <= SplitEpsilon)
+            return 0;
 
-        return new Node
-        {
-            BoundsMin = bounds.Min,
-            BoundsMax = bounds.Max,
-            First = first,
-            Count = count,
-        };
-    }
-
-    private bool TryFindSplit(
-        Node node,
-        TriangleBuildData[] buildData,
-        out int axis,
-        out float splitValue)
-    {
-        Bounds centroidBounds = Bounds.Empty;
-        int end = node.First + node.Count;
-        for (int index = node.First; index < end; index++)
-        {
-            Vector3 centroid = buildData[_triangleOrder[index]].Centroid;
-            centroidBounds.Include(centroid, centroid);
-        }
-
-        Vector3 extent = centroidBounds.Max - centroidBounds.Min;
-        axis = LargestAxis(extent);
-        float axisExtent = GetComponent(extent, axis);
-        splitValue = GetComponent(centroidBounds.Min, axis) + (axisExtent * 0.5f);
-        return float.IsFinite(splitValue) && axisExtent > SplitEpsilon;
-    }
-
-    private int Partition(
-        int first,
-        int count,
-        TriangleBuildData[] buildData,
-        int axis,
-        float splitValue)
-    {
-        int left = first;
-        int right = first + count - 1;
+        int left = 0;
+        int right = order.Length - 1;
         while (left <= right)
         {
-            int triangleIndex = _triangleOrder[left];
-            if (GetComponent(buildData[triangleIndex].Centroid, axis) < splitValue)
+            if (buildData[order[left]].Centroid[axis] < split)
             {
-                left++;
+                ++left;
                 continue;
             }
 
-            (_triangleOrder[left], _triangleOrder[right]) = (_triangleOrder[right], _triangleOrder[left]);
-            right--;
+            (order[left], order[right]) = (order[right], order[left]);
+            --right;
         }
 
-        return left - first;
+        return left;
     }
 
     private void EnsureNodeCapacity(int required)
@@ -352,12 +322,4 @@ internal sealed class SceneGeometryAcceleration
 
         return extent.Z > extent.X ? 2 : 0;
     }
-
-    private static float GetComponent(Vector3 value, int axis)
-        => axis switch
-        {
-            0 => value.X,
-            1 => value.Y,
-            _ => value.Z,
-        };
 }

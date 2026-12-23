@@ -11,16 +11,70 @@ internal static class ObjectShapeMath
 
     public const int WireCircleSegmentCount = 16;
 
-    public static bool IsValidBounds(AxisAlignedBounds bounds)
+    public static (Vector3 Center, float Radius) ComputeBoundingSphere(
+        ReadOnlySpan<Vector3> positions, CancellationToken cancellationToken, bool ignoreInvalidPositions = false)
+    {
+        Vector3 min = new(float.PositiveInfinity);
+        Vector3 max = new(float.NegativeInfinity);
+        for (int i = 0; i < positions.Length; ++i)
+        {
+            if ((i & 1023) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            Vector3 position = positions[i];
+            if (!NumericsUtility.IsFinite(position))
+            {
+                if (ignoreInvalidPositions)
+                    continue;
+
+                return (Vector3.Zero, float.NaN);
+            }
+
+            min = Vector3.Min(min, position);
+            max = Vector3.Max(max, position);
+        }
+
+        if (min.X > max.X)
+            return default;
+
+        Vector3 center = new(
+            (float)(((double)min.X + max.X) * 0.5),
+            (float)(((double)min.Y + max.Y) * 0.5),
+            (float)(((double)min.Z + max.Z) * 0.5));
+        double radiusSquared = 0;
+        for (int i = 0; i < positions.Length; ++i)
+        {
+            if ((i & 1023) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            Vector3 position = positions[i];
+            if (ignoreInvalidPositions && !NumericsUtility.IsFinite(position))
+                continue;
+
+            double x = (double)position.X - center.X;
+            double y = (double)position.Y - center.Y;
+            double z = (double)position.Z - center.Z;
+            radiusSquared = Math.Max(radiusSquared, x * x + y * y + z * z);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return (center, (float)Math.Sqrt(radiusSquared));
+    }
+
+    public static bool TryGetCenterAndHalfExtents(AxisAlignedBounds bounds, out Vector3 center, out Vector3 halfExtents)
     {
         Vector3 min = bounds.Min;
         Vector3 max = bounds.Max;
+        center = (min + max) * 0.5f;
+        halfExtents = (max - min) * 0.5f;
 
         // unavailable VFX sometimes can return float.MaxValue, which is finite but overflows distance calculations D:
         return min.X <= max.X && min.Y <= max.Y && min.Z <= max.Z
-            && float.IsFinite(((min + max) * 0.5f).LengthSquared())
-            && float.IsFinite(((max - min) * 0.5f).LengthSquared());
+            && float.IsFinite(center.LengthSquared()) && float.IsFinite(halfExtents.LengthSquared());
     }
+
+    public static bool IsValidBounds(AxisAlignedBounds bounds)
+        => TryGetCenterAndHalfExtents(bounds, out _, out _);
 
     public static bool IsValidBounds(OrientedBounds bounds)
     {
