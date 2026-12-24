@@ -131,9 +131,14 @@ internal sealed class EditorWorldPicker : IDisposable
 
         Vector2 size = viewport.Max - viewport.Min;
         _mouse.Configure(viewport.Min, size, true, ViewportMouseCapture.LeftButton);
+        Vector2? confirmedAt = null;
         for (int sample = 0; sample < 2 && _mouse.TryRead(out ViewportMouseInput input); ++sample)
         {
-            if (!input.Cancelled && input.Pressed && _picker.ConfirmScreen(viewport.Min, size, input.Position))
+            if (input.Cancelled || !input.Pressed)
+                continue;
+
+            confirmedAt = input.Position;
+            if (_picker.ConfirmScreen(viewport.Min, size, input.Position))
             {
                 _mouse.Cancel();
                 IsPointerInScene = false;
@@ -141,7 +146,8 @@ internal sealed class EditorWorldPicker : IDisposable
             }
         }
 
-        if (_picker.UpdateScreen(viewport.Min, size, pointerPosition) is { Status: WorldAssetPickStatus.Unavailable, Asset: null })
+        var hover = confirmedAt == pointerPosition ? State.Hover : _picker.UpdateScreen(viewport.Min, size, pointerPosition);
+        if (hover is { Status: WorldAssetPickStatus.Unavailable, Asset: null })
         {
             Cancel();
         }

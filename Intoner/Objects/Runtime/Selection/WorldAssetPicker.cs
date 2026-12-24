@@ -52,7 +52,7 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
         => FrameworkThreadUtility.Run(framework, () => Publish(State with { IsPicking = false, Hover = WorldAssetPickResult.None }));
 
     public WorldAssetPickResult Update(ScenePointerRay ray)
-        => FrameworkThreadUtility.Run(framework, () => UpdateCore(ray));
+        => FrameworkThreadUtility.Run(framework, () => UpdateCore(ray, hover: true));
 
     private WorldAssetPickResult SetHover(WorldAssetPickResult result)
     {
@@ -64,12 +64,13 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
     }
 
     public WorldAssetPickResult UpdateScreen(Vector2 viewportPosition, Vector2 viewportSize, Vector2 pointerPosition)
-        => FrameworkThreadUtility.Run(framework, () => UpdateScreenCore(viewportPosition, viewportSize, pointerPosition));
+        => FrameworkThreadUtility.Run(framework, () => UpdateScreenCore(viewportPosition, viewportSize, pointerPosition, hover: true));
 
     public bool ConfirmScreen(Vector2 viewportPosition, Vector2 viewportSize, Vector2 pointerPosition)
-        => FrameworkThreadUtility.Run(framework, () => ConfirmCore(UpdateScreenCore(viewportPosition, viewportSize, pointerPosition)));
+        => FrameworkThreadUtility.Run(framework, () => UpdateScreenCore(viewportPosition, viewportSize, pointerPosition, hover: false))
+            .Status == WorldAssetPickStatus.Hit;
 
-    private WorldAssetPickResult UpdateScreenCore(Vector2 viewportPosition, Vector2 viewportSize, Vector2 pointerPosition)
+    private WorldAssetPickResult UpdateScreenCore(Vector2 viewportPosition, Vector2 viewportSize, Vector2 pointerPosition, bool hover)
     {
         if (!State.IsPicking)
         {
@@ -77,25 +78,14 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
         }
 
         return SceneScreenRaycaster.TryBuildScreenRay(viewportPosition, viewportSize, pointerPosition, out Vector3 origin, out Vector3 direction)
-            ? UpdateCore(new(origin, direction))
+            ? UpdateCore(new(origin, direction), hover)
             : SetHover(new(WorldAssetPickStatus.Unavailable));
     }
 
     public bool Confirm(ScenePointerRay ray)
-        => FrameworkThreadUtility.Run(framework, () => ConfirmCore(UpdateCore(ray)));
+        => FrameworkThreadUtility.Run(framework, () => UpdateCore(ray, hover: false)).Status == WorldAssetPickStatus.Hit;
 
-    private bool ConfirmCore(WorldAssetPickResult result)
-    {
-        if (!State.IsPicking || result is not { Status: WorldAssetPickStatus.Hit, Asset: { } asset })
-        {
-            return false;
-        }
-
-        SelectCore(asset, asset);
-        return true;
-    }
-
-    private WorldAssetPickResult UpdateCore(ScenePointerRay ray)
+    private WorldAssetPickResult UpdateCore(ScenePointerRay ray, bool hover)
     {
         if (!State.IsPicking)
             return WorldAssetPickResult.None;
@@ -104,7 +94,7 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
             return SetHover(WorldAssetPickResult.None);
 
         ray = ray with { Direction = direction };
-        if (!Capture(ray, State.LiveSelection?.InstanceId ?? 0))
+        if (!Capture(new WorldAssetRay(ray, hover), State.LiveSelection?.InstanceId ?? 0))
             return SetHover(new(WorldAssetPickStatus.Unavailable));
 
         _candidates.Clear();
@@ -118,7 +108,14 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
         _candidates.Sort(static (left, right) => left.Distance.CompareTo(right.Distance));
         WorldAssetPickResult result = PickNearest(ray);
         _candidates.Clear();
-        return SetHover(result);
+        if (hover || result is not { Status: WorldAssetPickStatus.Hit, Asset: { } picked })
+            return SetHover(result);
+
+        if (!State.IsPicking)
+            return WorldAssetPickResult.None;
+
+        SelectCore(picked, picked);
+        return result;
     }
 
     private WorldAssetPickResult PickNearest(ScenePointerRay ray)
@@ -293,7 +290,7 @@ internal sealed class WorldAssetPicker(IFramework framework, IWorldAssetSource s
         }
     }
 
-    private bool Capture(ScenePointerRay? ray, long selectedInstance = 0)
+    private bool Capture(WorldAssetRay? ray, long selectedInstance = 0)
     {
         _assets.Clear();
         bool available = source.Capture(ray, _assets, selectedInstance);

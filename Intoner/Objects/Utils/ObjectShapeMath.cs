@@ -11,6 +11,22 @@ internal static class ObjectShapeMath
 
     public const int WireCircleSegmentCount = 16;
 
+    public static float ResolveBoundingScale(Matrix4x4 transform)
+    {
+        var x = new Vector3(transform.M11, transform.M12, transform.M13);
+        var y = new Vector3(transform.M21, transform.M22, transform.M23);
+        var z = new Vector3(transform.M31, transform.M32, transform.M33);
+        float xy = MathF.Abs(Vector3.Dot(x, y));
+        float xz = MathF.Abs(Vector3.Dot(x, z));
+        float yz = MathF.Abs(Vector3.Dot(y, z));
+        float scaleSquared = MathF.Max(
+            x.LengthSquared() + xy + xz,
+            MathF.Max(
+                y.LengthSquared() + xy + yz,
+                z.LengthSquared() + xz + yz));
+        return MathF.Sqrt(scaleSquared);
+    }
+
     public static (Vector3 Center, float Radius) ComputeBoundingSphere(
         ReadOnlySpan<Vector3> positions, CancellationToken cancellationToken, bool ignoreInvalidPositions = false)
     {

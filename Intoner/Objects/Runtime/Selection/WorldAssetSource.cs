@@ -7,6 +7,7 @@ using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
 using Intoner.Objects.Runtime;
 using Intoner.Objects.Utils;
+using System.Diagnostics;
 using System.Numerics;
 using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
 using SceneObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
@@ -36,39 +37,174 @@ internal sealed record WorldAsset(ObjectData Model, Matrix4x4 Transform, SceneOr
         => new() { Position = Transform.Translation, RotationDegrees = SceneTransformMath.ToRotationDegrees(Rotation), Scale = Scale };
 }
 
+internal readonly record struct WorldAssetRay(ScenePointerRay Ray, bool Hover = false)
+{
+    private const float OriginTolerance = 0.25f;
+    private const float DirectionTolerance = 0.035f;
+
+    public bool Covers(ScenePointerRay next)
+        => Vector3.DistanceSquared(Ray.Origin, next.Origin) <= OriginTolerance * OriginTolerance
+            && Vector3.DistanceSquared(Ray.Direction, next.Direction) <= DirectionTolerance * DirectionTolerance;
+
+    public bool MayIntersect(SceneOrientedBounds bounds)
+        => MayIntersect(bounds.Transform.Translation, bounds.HalfExtents.Length() * ObjectShapeMath.ResolveBoundingScale(bounds.Transform));
+
+    public bool MayIntersect(Vector3 center, float radius)
+    {
+        if (Hover && radius > 0)
+        {
+            // at distance t the ray can move by the origin offset plus t times the direction change
+            radius += OriginTolerance;
+            radius += DirectionTolerance * (Vector3.Distance(Ray.Origin, center) + radius);
+        }
+
+        return SceneRaycastMath.MayIntersectSphere(Ray, center, radius);
+    }
+}
+
 internal interface IWorldAssetSource
 {
     /// <summary> captures ray candidates, one selected instance, or all assets when neither is supplied </summary>
-    bool Capture(ScenePointerRay? ray, List<WorldAsset> assets, long selectedInstance = 0);
+    bool Capture(WorldAssetRay? ray, List<WorldAsset> assets, long selectedInstance = 0);
 
     void Clear();
 }
 
 internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldAssetSource
 {
-    private sealed record CachedAsset(nint ResourceHandle, string ResourcePath, WorldAsset Asset, AxisAlignedBounds LocalBounds, ObjectSnapshot? Owner)
+    private readonly record struct Resource(nint Handle, string Path, ObjectSnapshot? Owner)
     {
-        public bool Matches(nint handle, string path, ObjectSnapshot? owner)
-            => ResourceHandle == handle && Owner?.Id == owner?.Id
-                && (owner is null || owner.Kind != Asset.Kind || string.Equals(Asset.Path, owner.Model.RootResourcePath, StringComparison.Ordinal))
-                && string.Equals(ResourcePath, path, StringComparison.Ordinal);
+        public bool Matches(CachedAsset cached, ObjectKind kind)
+            => cached.Asset.Kind == kind && Handle == cached.Resource.Handle
+                && Owner?.Id == cached.Resource.Owner?.Id
+                && string.Equals(Path, cached.Resource.Path, StringComparison.Ordinal)
+                && (Owner?.Kind != kind || string.Equals(Owner.Model.RootResourcePath, cached.Asset.Path, StringComparison.Ordinal));
 
-        public bool CanReuse(WorldAsset asset, ObjectSnapshot? owner)
-            => ReferenceEquals(Asset, asset) && ReferenceEquals(Owner?.Model, owner?.Model);
+        public T? GetModel<T>(CachedAsset? cached) where T : ObjectData
+        {
+            if (cached is not null && SameModel(cached))
+                return cached.Asset.Model as T;
+
+            return Owner?.Model as T ?? cached?.Asset.Model as T;
+        }
+
+        private bool SameModel(CachedAsset cached)
+            => ReferenceEquals(cached.Resource.Owner?.Model, Owner?.Model);
+
+        public CachedAsset UpdateModel(CachedAsset cached, ObjectData model)
+        {
+            if (cached.Asset.Model != model)
+                return new(this, cached.Asset with { Model = model }, cached.LocalCenter);
+
+            return SameModel(cached) ? cached : new(this, cached.Asset, cached.LocalCenter);
+        }
+
+        public string ResolvePath(ObjectKind kind)
+        {
+            if (Owner?.Kind == kind)
+                return ObjectSnapshotUtility.GetRootResourcePath(Owner);
+
+            string path = Owner is null ? Path
+                : ObjectMemoryResourcePathUtility.GetGamePathOrSelf(ObjectScopedResourcePathUtility.Strip(Path));
+            return ObjectResolvedPath.FromGamePath(path).Path;
+        }
     }
 
-    private Dictionary<nint, CachedAsset> _assets = [];
-    private Dictionary<nint, CachedAsset> _captured = [];
+    private sealed record CachedAsset(Resource Resource, WorldAsset Asset, Vector3 LocalCenter)
+    {
+        public int Index { get; set; }
+
+        public bool MatchesTransform(SceneObject* node)
+            => Asset.Transform.Translation == (Vector3)node->Position && Asset.Rotation == (Quaternion)node->Rotation
+                && Asset.Scale == (Vector3)node->Scale;
+    }
+
+    private sealed class AssetCache
+    {
+        private readonly Dictionary<nint, CachedAsset> _assets = [];
+        private readonly List<(nint Address, CachedAsset? Cached)> _order = [];
+        private int _count;
+        private int _remaining;
+
+        public void Begin()
+        {
+            _count = 0;
+            _remaining = _assets.Count;
+        }
+
+        public CachedAsset? Find(nint address, bool fullScan)
+        {
+            if (!fullScan)
+                return _assets.GetValueOrDefault(address);
+
+            int index = _count++;
+            CachedAsset? cached = index < _order.Count && _order[index].Address == address
+                ? _order[index].Cached : Lookup(address, index);
+            if (cached is not null)
+                --_remaining;
+
+            return cached;
+        }
+
+        private CachedAsset? Lookup(nint address, int index)
+        {
+            CachedAsset? cached = _assets.GetValueOrDefault(address);
+            if (cached is not null)
+                cached.Index = index;
+
+            if (index == _order.Count)
+                _order.Add((address, cached));
+            else
+                _order[index] = (address, cached);
+
+            return cached;
+        }
+
+        public void Store(nint address, CachedAsset? previous, CachedAsset current)
+        {
+            current.Index = previous?.Index ?? _count - 1;
+            _assets[address] = current;
+            _order[current.Index] = (address, current);
+        }
+
+        public void Finish()
+        {
+            if (_count < _order.Count)
+                _order.RemoveRange(_count, _order.Count - _count);
+
+            if (_remaining == 0)
+                return;
+
+            foreach ((nint address, CachedAsset cached) in _assets)
+            {
+                if (cached.Index >= _count || _order[cached.Index].Address != address)
+                    _assets.Remove(address);
+            }
+        }
+
+        public void Clear()
+        {
+            _assets.Clear();
+            _order.Clear();
+        }
+    }
+
+    private readonly AssetCache _cache = new();
+    private readonly List<(WorldAsset Asset, Vector3 Min, Vector3 Max)> _hoverAssets = [];
+    private (long Refresh, long Active, long Selection) _hoverKey;
+    private WorldAssetRay _hoverRay;
+    private long _hoverTimestamp;
     private nint _activeLayout;
     private long _nextInstanceId;
     private readonly HashSet<nint> _excludedGraphics = [];
     private readonly HashSet<nint> _entryGraphics = [];
     private readonly Dictionary<nint, ObjectSnapshot> _localGraphics = [];
-    private readonly Dictionary<nint, string> _resourcePaths = [];
+    private readonly Dictionary<nint, (string Path, bool Owned)> _resourcePaths = [];
 
-    public bool Capture(ScenePointerRay? ray, List<WorldAsset> assets, long selectedInstance = 0)
+    public bool Capture(WorldAssetRay? ray, List<WorldAsset> assets, long selectedInstance = 0)
     {
-        if (scene.GetRefreshState().IsZoning)
+        ObjectSceneRefreshState refresh = scene.GetRefreshState();
+        if (refresh.IsZoning)
         {
             Clear();
             return false;
@@ -89,9 +225,38 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
             _activeLayout = (nint)layouts->ActiveLayout;
         }
 
-        _excludedGraphics.Clear();
-        _localGraphics.Clear();
-        _resourcePaths.Clear();
+        WorldAssetRay query = ray.GetValueOrDefault();
+        var key = query.Hover ? (refresh.Revision, scene.GetActiveRevision(), selectedInstance) : default;
+        bool reuse = query.Hover && _hoverRay.Hover && _hoverKey == key && _hoverRay.Covers(query.Ray)
+            && Stopwatch.GetElapsedTime(_hoverTimestamp) < TimeSpan.FromMilliseconds(100);
+        if (!reuse)
+        {
+            ClearCapture();
+            RefreshOwners();
+            _cache.Begin();
+            CaptureChildren((SceneObject*)world, ray, selectedInstance, assets);
+            if (ray.HasValue || selectedInstance == 0)
+                _cache.Finish();
+
+            if (!query.Hover)
+                return true;
+
+            _hoverRay = query;
+            _hoverKey = key;
+            _hoverTimestamp = Stopwatch.GetTimestamp();
+        }
+
+        foreach ((WorldAsset asset, Vector3 min, Vector3 max) in _hoverAssets)
+        {
+            if (asset.InstanceId == selectedInstance || SceneRaycastMath.TryIntersectBounds(query.Ray, min, max, float.PositiveInfinity, out _))
+                assets.Add(asset);
+        }
+
+        return true;
+    }
+
+    private void RefreshOwners()
+    {
         IReadOnlyList<ObjectSceneEntry> entries = scene.GetEntriesSnapshot();
         for (int index = 0; index < entries.Count; ++index)
         {
@@ -109,189 +274,146 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
                 _localGraphics[address] = entry.Snapshot;
             }
         }
+    }
 
-        CaptureChildren((SceneObject*)world, ray, selectedInstance, assets);
-        if (ray.HasValue || selectedInstance == 0)
-        {
-            (_assets, _captured) = (_captured, _assets);
-            _captured.Clear();
-        }
-
-        return true;
+    private void CacheHoverAsset(WorldAsset asset)
+    {
+        AxisAlignedBounds bounds = ObjectShapeMath.CreateAxisAlignedBounds(asset.Bounds.Transform, asset.Bounds.HalfExtents);
+        Vector3 min = bounds.Min;
+        Vector3 max = bounds.Max;
+        Vector3 padding = (Vector3.One + Vector3.Max(Vector3.Abs(min), Vector3.Abs(max))) * NumericsUtility.ScalarEpsilon;
+        _hoverAssets.Add((asset, min - padding, max + padding));
     }
 
     public void Clear()
     {
-        _assets.Clear();
-        _captured.Clear();
+        _cache.Clear();
         _activeLayout = 0;
+        ClearCapture();
+    }
+
+    private void ClearCapture()
+    {
+        _hoverRay = default;
+        _hoverAssets.Clear();
         _excludedGraphics.Clear();
         _entryGraphics.Clear();
         _localGraphics.Clear();
         _resourcePaths.Clear();
     }
 
-    private bool CaptureChildren(SceneObject* parent, ScenePointerRay? ray, long selectedInstance, List<WorldAsset> assets)
+    private bool CaptureChildren(SceneObject* parent, WorldAssetRay? ray, long selectedInstance, List<WorldAsset> assets)
     {
         bool fullScan = ray.HasValue || selectedInstance == 0;
-        var destination = fullScan ? _captured : _assets;
         foreach (SceneObject* child in parent->ChildObjects)
         {
-            if (_excludedGraphics.Contains((nint)child))
-            {
+            nint address = (nint)child;
+            if (_excludedGraphics.Count != 0 && _excludedGraphics.Contains(address))
                 continue;
-            }
 
-            _assets.TryGetValue((nint)child, out CachedAsset? cached);
+            CachedAsset? cached = _cache.Find(address, fullScan);
             bool selected = selectedInstance != 0 && cached?.Asset.InstanceId == selectedInstance;
-
             if (fullScan || selected)
             {
-                ScenePointerRay? captureRay = selected ? null : ray;
+                WorldAssetRay? filter = selected ? null : ray;
                 CachedAsset? current = child->GetObjectType() switch
                 {
-                    ObjectType.BgObject => CaptureBgObject((BgObject*)child, captureRay, cached),
-                    ObjectType.VfxObject => CaptureVfx((VfxObject*)child, captureRay, cached),
+                    ObjectType.BgObject => CaptureBgObject((BgObject*)child, filter, cached),
+                    ObjectType.VfxObject => CaptureVfx((VfxObject*)child, filter, cached),
                     _ => null,
                 };
 
                 if (current is not null)
-                    assets.Add(current.Asset);
+                {
+                    if (!ReferenceEquals(current, cached))
+                        _cache.Store(address, cached, current);
 
-                if ((current ?? cached) is { } entry)
-                    destination[(nint)child] = entry;
+                    if (ray is { Hover: true })
+                        CacheHoverAsset(current.Asset);
+                    else
+                        assets.Add(current.Asset);
+                }
+
+                if (!fullScan)
+                    return true;
             }
 
-            if (selected && !fullScan || child->ChildObject != null && CaptureChildren(child, ray, selectedInstance, assets))
-            {
+            if (child->ChildObject != null && CaptureChildren(child, ray, selectedInstance, assets))
                 return true;
-            }
         }
 
         return false;
     }
 
-    private CachedAsset? CaptureBgObject(BgObject* model, ScenePointerRay? ray, CachedAsset? cached)
+    private CachedAsset? CaptureBgObject(BgObject* model, WorldAssetRay? ray, CachedAsset? cached)
     {
-        if (!BgObjectSceneInterop.IsModelLoaded(model) || !model->IsVisible
-            || model->ModelResourceHandle->AxisAlignedBounds == null)
-        {
+        AxisAlignedBounds* boundsPtr = BgObjectSceneInterop.GetModelBounds(model);
+
+        if (boundsPtr == null || !model->IsVisible
+            || !ObjectShapeMath.TryGetCenterAndHalfExtents(*boundsPtr, out var center, out var halfExtents))
             return null;
-        }
 
-        var localBounds = *model->ModelResourceHandle->AxisAlignedBounds;
-
-        if (!ObjectShapeMath.TryGetCenterAndHalfExtents(localBounds, out var center, out var halfExtents))
-        {
-            return null;
-        }
-
-        Quaternion rotation = model->Rotation;
-        Vector3 scale = model->Scale;
         if (ray is { } broadRay)
         {
+            Quaternion rotation = model->Rotation;
+            Vector3 scale = model->Scale;
             Vector3 worldCenter = Vector3.Transform(center * scale, rotation) + (Vector3)model->Position;
             float vectorLengthSquared = rotation.X * rotation.X + rotation.Y * rotation.Y + rotation.Z * rotation.Z;
             float rotationScaleSquared = MathF.Max(1f, 1f + 4f * vectorLengthSquared * (rotation.LengthSquared() - 1f));
             float radius = MathF.Sqrt((halfExtents * scale).LengthSquared() * rotationScaleSquared);
-            if (!SceneRaycastMath.MayIntersectSphere(broadRay, worldCenter, radius))
-            {
+            if (!broadRay.MayIntersect(worldCenter, radius))
                 return null;
-            }
         }
 
-        nint resource = (nint)model->ModelResourceHandle;
-        string path = ReadResourcePath(&model->ModelResourceHandle->ResourceHandle, cached);
-        _localGraphics.TryGetValue((nint)model, out ObjectSnapshot? owner);
-        if (ObjectResourcePathUtility.IsOwnedResourcePath(path) && owner is null)
-        {
+        return ReadBgObject(model, cached, center, halfExtents);
+    }
+
+    private CachedAsset? ReadBgObject(BgObject* model, CachedAsset? cached, Vector3 center, Vector3 halfExtents)
+    {
+        if (!TryReadResource((nint)model, &model->ModelResourceHandle->ResourceHandle, cached, out Resource resource))
             return null;
-        }
 
-        Vector4 dye = model->StainBuffer == null ? Vector4.One : model->StainBuffer->LinearFloatColor;
-        if (model->StainBuffer != null)
+        Vector4 dye = Vector4.One;
+        var stain = model->StainBuffer;
+        if (stain != null)
         {
-            dye.W = model->StainBuffer->SrgbByteColor.A / 255f;
+            dye = stain->LinearFloatColor;
+            dye.W = stain->SrgbByteColor.A / 255f;
         }
 
         float transparency = model->GetTransparency();
         bool covered = model->IsCoveredFromRain;
-        WorldAssetUnavailableReason animation = model->LoadedAnimationData != null && model->LoadedAnimationData->RenderSkeleton != null
-            ? WorldAssetUnavailableReason.Animated : WorldAssetUnavailableReason.None;
-        bool sameResource = cached?.Asset.Model is BgObjectModel && cached.Matches(resource, path, owner)
-            && (cached.Asset.UnavailableReason == WorldAssetUnavailableReason.Animated) == (animation == WorldAssetUnavailableReason.Animated);
-        bool sameGeometry = sameResource && cached!.Asset.Transform.Translation == (Vector3)model->Position
-            && cached.Asset.Rotation == rotation && cached.Asset.Scale == scale
-            && (Vector3)cached.LocalBounds.Min == (Vector3)localBounds.Min
-            && (Vector3)cached.LocalBounds.Max == (Vector3)localBounds.Max;
-        Matrix4x4 transform;
-        SceneOrientedBounds bounds;
+        bool animated = model->LoadedAnimationData != null && model->LoadedAnimationData->RenderSkeleton != null;
+        if (cached is not null && (!resource.Matches(cached, ObjectKind.BgObject)
+            || animated != (cached.Asset.UnavailableReason == WorldAssetUnavailableReason.Animated)))
+            cached = null;
 
-        if (sameGeometry)
-        {
-            transform = cached!.Asset.Transform;
-            bounds = cached.Asset.Bounds;
-        }
-        else
-        {
-            transform = Matrix4x4.CreateScale(scale)
-                * Matrix4x4.CreateFromQuaternion(rotation) * Matrix4x4.CreateTranslation(model->Position);
-            bounds = new(Matrix4x4.CreateTranslation(center) * transform, halfExtents);
+        WorldAsset? previous = cached?.Asset;
+        string path = previous?.Path ?? resource.ResolvePath(ObjectKind.BgObject);
+        BgObjectModel data = resource.GetModel<BgObjectModel>(cached) ?? new BgObjectModel { ModelPath = path.Length > 0 ? path : resource.Path };
+        if (data.DyeColor != dye || data.Transparency.CompareTo(transparency) != 0 || data.IsCoveredFromRain != covered)
+            data = data with { DyeColor = dye, Transparency = transparency, IsCoveredFromRain = covered };
 
-            if (!NumericsUtility.IsFinite(transform) || !Matrix4x4.Invert(transform, out Matrix4x4 inverse)
-                || !NumericsUtility.IsFinite(inverse))
-            {
-                return null;
-            }
-        }
+        if (cached is not null && cached.LocalCenter == center && cached.Asset.Bounds.HalfExtents == halfExtents
+            && cached.MatchesTransform((SceneObject*)model))
+            return resource.UpdateModel(cached, data);
 
-        if (ray is { } pointer && !SceneBoundsRaycaster.TryIntersectOrientedBoundsNormalized(pointer, bounds, out _))
-        {
+        Matrix4x4 transform = CreateTransform((SceneObject*)model);
+        if (!NumericsUtility.IsFinite(transform) || !Matrix4x4.Invert(transform, out var inverse) || !NumericsUtility.IsFinite(inverse))
             return null;
-        }
 
-        WorldAsset snapshot;
-        if (sameResource)
+        SceneOrientedBounds bounds = new(Matrix4x4.CreateTranslation(center) * transform, halfExtents);
+        WorldAssetUnavailableReason reason = previous?.UnavailableReason ?? (ObjectAssetPathRules.IsCatalogModelPath(path)
+            ? WorldAssetUnavailableReason.None : WorldAssetUnavailableReason.UnresolvedResource);
+        WorldAsset asset = new(data, transform, bounds, animated ? WorldAssetUnavailableReason.Animated : reason)
         {
-            BgObjectModel previous = (BgObjectModel)cached!.Asset.Model;
-            BgObjectModel data = ReferenceEquals(cached.Owner?.Model, owner?.Model)
-                ? previous : owner?.Model as BgObjectModel ?? previous;
-
-            if (data.DyeColor != dye || data.Transparency.CompareTo(transparency) != 0 || data.IsCoveredFromRain != covered)
-            {
-                data = data with { DyeColor = dye, Transparency = transparency, IsCoveredFromRain = covered };
-            }
-
-            snapshot = sameGeometry && data == previous ? cached.Asset : cached.Asset with
-            {
-                Transform = transform, Bounds = bounds, Rotation = rotation, Scale = scale, Model = data,
-            };
-        }
-        else
-        {
-            string assetPath = ResolveAssetPath(owner, path, ObjectKind.BgObject);
-            WorldAssetUnavailableReason reason = ObjectAssetPathRules.IsCatalogModelPath(assetPath)
-                ? WorldAssetUnavailableReason.None : WorldAssetUnavailableReason.UnresolvedResource;
-            if (animation != WorldAssetUnavailableReason.None)
-            {
-                reason = animation;
-            }
-
-            BgObjectModel data = owner?.Model as BgObjectModel ?? new BgObjectModel { ModelPath = assetPath.Length > 0 ? assetPath : path };
-            snapshot = new WorldAsset(data with
-            {
-                DyeColor = dye, Transparency = transparency, IsCoveredFromRain = covered,
-            }, transform, bounds, reason)
-            {
-                InstanceId = ++_nextInstanceId, Rotation = rotation, Scale = scale,
-                GeometryPath = ObjectResourcePathUtility.NormalizeTrackedPath(path),
-            };
-        }
-
-        return cached?.CanReuse(snapshot, owner) == true ? cached : new(resource, path, snapshot, localBounds, owner);
+            InstanceId = previous?.InstanceId ?? ++_nextInstanceId, Rotation = model->Rotation, Scale = model->Scale,
+            GeometryPath = previous?.GeometryPath ?? ObjectResourcePathUtility.NormalizeTrackedPath(resource.Path),
+        };
+        return new(resource, asset, center);
     }
 
-    private CachedAsset? CaptureVfx(VfxObject* vfx, ScenePointerRay? ray, CachedAsset? cached)
+    private CachedAsset? CaptureVfx(VfxObject* vfx, WorldAssetRay? ray, CachedAsset? cached)
     {
         ApricotResourceHandle* handle = ObjectSceneInterop.GetVfxResourceHandle(vfx);
         if (!ObjectSceneInterop.IsDrawObjectLoaded((DrawObject*)vfx) || !vfx->IsVisible
@@ -302,89 +424,62 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
 
         bool hasBounds = ObjectSceneInterop.TryGetDrawObjectOrientedBounds((DrawObject*)vfx, out var nativeBounds);
         SceneOrientedBounds bounds = hasBounds ? new(nativeBounds.Transform, nativeBounds.HalfExtents) : default;
-        if (ray is { } pointer && (!hasBounds || !SceneBoundsRaycaster.TryIntersectOrientedBoundsNormalized(pointer, bounds, out _)))
-        {
+        if (ray is { } pointer && (!hasBounds || !pointer.MayIntersect(bounds)))
             return null;
-        }
 
-        Matrix4x4 transform = Matrix4x4.CreateScale(vfx->Scale) * Matrix4x4.CreateFromQuaternion(vfx->Rotation)
-            * Matrix4x4.CreateTranslation(vfx->Position);
-        if (!NumericsUtility.IsFinite(transform) || !NumericsUtility.IsFinite((Vector4)vfx->Color) || !float.IsFinite(vfx->Speed))
-        {
+        return ReadVfx(vfx, handle, cached, hasBounds ? bounds : null);
+    }
+
+    private CachedAsset? ReadVfx(VfxObject* vfx, ApricotResourceHandle* handle, CachedAsset? cached,
+        in SceneOrientedBounds? capturedBounds)
+    {
+        SceneOrientedBounds bounds = capturedBounds.GetValueOrDefault();
+        if (!NumericsUtility.IsFinite((Vector4)vfx->Color) || !float.IsFinite(vfx->Speed))
             return null;
-        }
 
-        string path = ReadResourcePath((ResourceHandle*)handle, cached);
-        _localGraphics.TryGetValue((nint)vfx, out ObjectSnapshot? owner);
-        if (ObjectResourcePathUtility.IsOwnedResourcePath(path) && owner is null)
-        {
+        if (!TryReadResource((nint)vfx, (ResourceHandle*)handle, cached, out Resource resource))
             return null;
-        }
 
-        bool sameResource = cached?.Asset.Model is VfxModel && cached.Matches((nint)handle, path, owner);
-        string assetPath = sameResource ? cached!.Asset.Path : ResolveAssetPath(owner, path, ObjectKind.Vfx);
-        VfxModel data;
-        if (sameResource && ReferenceEquals(cached!.Owner?.Model, owner?.Model))
-        {
-            data = (VfxModel)cached.Asset.Model;
-        }
-        else
-        {
-            data = owner?.Model as VfxModel ?? new VfxModel { VfxPath = assetPath };
-        }
+        if (cached is not null && !resource.Matches(cached, ObjectKind.Vfx))
+            cached = null;
 
+        WorldAsset? previous = cached?.Asset;
+        string path = previous?.Path ?? resource.ResolvePath(ObjectKind.Vfx);
+        VfxModel data = resource.GetModel<VfxModel>(cached) ?? new VfxModel { VfxPath = path };
         if (data.Color != (Vector4)vfx->Color || data.Speed.CompareTo(vfx->Speed) != 0)
-        {
             data = data with { Color = vfx->Color, Speed = vfx->Speed };
-        }
 
-        WorldAsset snapshot;
-        if (sameResource && cached!.Asset.Transform == transform && cached.Asset.Bounds == bounds
-            && cached.Asset.HasBounds == hasBounds && cached.Asset.Model == data)
-        {
-            snapshot = cached.Asset;
-        }
-        else
-        {
-            snapshot = new WorldAsset(data, transform, bounds,
-                GameAssetPathRules.IsFileKind(assetPath, GameAssetFileKind.Avfx)
-                    ? WorldAssetUnavailableReason.None : WorldAssetUnavailableReason.UnresolvedResource)
-            {
-                InstanceId = sameResource ? cached!.Asset.InstanceId : ++_nextInstanceId,
-                Rotation = vfx->Rotation, Scale = vfx->Scale, HasBounds = hasBounds,
-            };
-        }
+        if (cached is not null && cached.Asset.HasBounds == capturedBounds.HasValue && cached.Asset.Bounds == bounds
+            && cached.MatchesTransform((SceneObject*)vfx))
+            return resource.UpdateModel(cached, data);
 
-        return cached?.CanReuse(snapshot, owner) == true ? cached : new((nint)handle, path, snapshot, default, owner);
+        Matrix4x4 transform = CreateTransform((SceneObject*)vfx);
+        if (!NumericsUtility.IsFinite(transform))
+            return null;
+
+        WorldAsset asset = new(data, transform, bounds, GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Avfx)
+            ? WorldAssetUnavailableReason.None : WorldAssetUnavailableReason.UnresolvedResource)
+        {
+            InstanceId = previous?.InstanceId ?? ++_nextInstanceId,
+            Rotation = vfx->Rotation, Scale = vfx->Scale, HasBounds = capturedBounds.HasValue,
+        };
+        return new(resource, asset, default);
     }
 
-    private string ReadResourcePath(ResourceHandle* handle, CachedAsset? cached)
+    private static Matrix4x4 CreateTransform(SceneObject* node)
+        => Matrix4x4.CreateScale(node->Scale) * Matrix4x4.CreateFromQuaternion(node->Rotation) * Matrix4x4.CreateTranslation(node->Position);
+
+    private bool TryReadResource(nint address, ResourceHandle* handle, CachedAsset? cached, out Resource resource)
     {
-        if (!_resourcePaths.TryGetValue((nint)handle, out string? path))
+        if (!_resourcePaths.TryGetValue((nint)handle, out var entry))
         {
-            ObjectResourcePathEncoding.TryReadHandlePath(handle, out path, cached?.ResourcePath);
-            _resourcePaths.Add((nint)handle, path);
+            ObjectResourcePathEncoding.TryReadHandlePath(handle, out string path, cached?.Resource.Path);
+            entry = (path, ObjectResourcePathUtility.IsOwnedResourcePath(path));
+            _resourcePaths.Add((nint)handle, entry);
         }
 
-        return path;
-    }
-
-    private static string ResolveAssetPath(ObjectSnapshot? owner, string path, ObjectKind kind)
-    {
-        if (owner is not null)
-        {
-            if (owner.Kind == kind)
-            {
-                return ObjectSnapshotUtility.GetRootResourcePath(owner);
-            }
-
-            path = ObjectScopedResourcePathUtility.Strip(path);
-            if (ObjectMemoryResourcePathUtility.TryParse(path, out ObjectMemoryResourcePath memory))
-            {
-                path = memory.GamePath;
-            }
-        }
-
-        return ObjectResolvedPath.FromGamePath(path).Path;
+        _localGraphics.TryGetValue(address, out ObjectSnapshot? owner);
+        resource = new((nint)handle, entry.Path, owner);
+        return owner is not null || !entry.Owned;
     }
 }
