@@ -16,7 +16,6 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
     private readonly BgCollisionInstance   _collision;
     private readonly IObjectResourceLoader _resourceLoader;
     private readonly string                _collectionId;
-    private BgColliderDefinition? _requestedColliderDefinition;
     private DeferredVisualState<BgObjectModel> _visualState;
     private readonly ObjectResourceTracker _resourceTracker;
     private readonly ObjectResourceScope   _resource;
@@ -53,9 +52,7 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
         _resourceLoader  = resourceLoader;
         _collectionId    = snapshot.CollectionId;
 
-        BgObjectModel model = (BgObjectModel)snapshot.Model;
-        _requestedColliderDefinition = model.ColliderDefinition;
-        _collision = cameraCollision.CreateBg(model, collisionRevision.HasValue ? model.ColliderDefinition : null, snapshot.Transform, snapshot.Visible);
+        _collision = cameraCollision.CreateBg(snapshot, collisionRevision.HasValue);
         _visualState = new(ApplyRuntimeStateUnsafe, static (model, previous) => model.NeedsVisualState(previous), TryApplyVisualStateUnsafe);
     }
 
@@ -116,21 +113,17 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
             snapshot.CollectionId, scope.Collection, out _);
 
         if (!string.Equals(_collectionId, snapshot.CollectionId, StringComparison.OrdinalIgnoreCase)
-         || _resource.HasCollection != (scope.Collection is { Redirects.Count: > 0 })
-         || ResourceRevision is not { } loaded || revision is not { } current || current.Primary != loaded.Primary)
+         || ResourceRevision is not { } loaded || revision is not { } current
+         || _resource.HasCollection != current.UsesResourceScope || current.Primary != loaded.Primary)
         {
             return ObjectRuntimeUpdateResult.RequiresRecreate;
         }
 
-        BgObjectModel model = (BgObjectModel)snapshot.Model;
-        BgColliderDefinition? definition = current.Collision.HasValue ? model.ColliderDefinition : null;
-
-        if (!_collision.TryApply(model, definition, snapshot.Transform, snapshot.Visible, replace: true))
+        if (!_collision.TryBind(snapshot, current.Collision.HasValue))
         {
             return ObjectRuntimeUpdateResult.Rejected;
         }
 
-        _requestedColliderDefinition = model.ColliderDefinition;
         ResourceRevision = current;
         return ObjectRuntimeUpdateResult.Applied;
     }
@@ -192,31 +185,22 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
 
     private bool TryUpdateCollision(ObjectSnapshot snapshot)
     {
-        BgObjectModel model = (BgObjectModel)snapshot.Model;
-        bool resolveDefinition = model.ColliderDefinition != _requestedColliderDefinition
-            || model.CameraCollision && !_collision.CameraCollision;
-        using ObjectResourceLoadScopeToken scope = resolveDefinition
-            ? _resourceLoader.EnterRootLoadScope(snapshot.CollectionId) : default;
-        long? collisionRevision = 0;
-        BgColliderDefinition? definition = _collision.Definition;
-
-        if (resolveDefinition)
+        if (!_collision.NeedsBinding(snapshot))
         {
-            collisionRevision = snapshot.CollectionId.Length == 0 ? 0 : ObjectResourceRoots.FromModel(model).GetCollectionCollisionRevision(scope.Collection);
-            definition = collisionRevision.HasValue ? model.ColliderDefinition : null;
+            return _collision.TryUpdate(snapshot);
         }
 
-        if (!_collision.TryApply(model, definition, snapshot.Transform, snapshot.Visible))
+        ObjectResourceRoots roots = ObjectResourceRoots.FromModel(snapshot.Model);
+        using ObjectResourceLoadScopeToken scope = roots.Collision.Length > 0
+            ? _resourceLoader.EnterRootLoadScope(snapshot.CollectionId) : default;
+        long? revision = roots.GetCollisionRevision(snapshot.CollectionId, scope.Collection);
+
+        if (!_collision.TryBind(snapshot, revision.HasValue))
         {
             return false;
         }
 
-        if (resolveDefinition)
-        {
-            ResourceRevision = ResourceRevision is { } current ? current with { Collision = collisionRevision } : null;
-            _requestedColliderDefinition = model.ColliderDefinition;
-        }
-
+        ResourceRevision = ResourceRevision is { } current ? current with { Collision = revision } : null;
         return true;
     }
 

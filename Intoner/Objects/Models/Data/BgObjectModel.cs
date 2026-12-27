@@ -6,15 +6,29 @@ namespace Intoner.Objects.Models;
 
 internal sealed record BgObjectModel : ObjectData
 {
+    private readonly bool _hasCameraCollider;
+
     internal override ObjectKind Kind => ObjectKind.BgObject;
     internal override string RootResourcePath { get => ModelPath; init => ModelPath = value; }
 
     public string ModelPath { get; init; } = string.Empty;
-    public BgColliderDefinition? ColliderDefinition { get; init; }
+    public BgColliderDefinition? ColliderDefinition
+    {
+        get;
+        init
+        {
+            field = value;
+            _hasCameraCollider = value is not null && BgColliderDefinitionUtility.SupportsCameraCollision(value);
+        }
+    }
+
     public bool CameraCollision { get; init; } = true;
     public float Transparency { get; init; }
     public Vector4 DyeColor { get; init; } = Vector4.One;
     public bool IsCoveredFromRain { get; init; }
+
+    internal BgColliderDefinition? CameraCollider => _hasCameraCollider ? ColliderDefinition : null;
+    internal bool UsesCameraCollision => CameraCollision && _hasCameraCollider;
 
     public bool NeedsVisualState(BgObjectModel? previousModel)
     {

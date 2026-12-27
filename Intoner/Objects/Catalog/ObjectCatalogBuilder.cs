@@ -139,8 +139,8 @@ internal sealed class ObjectCatalogBuilder
         => definitions.Count switch
         {
             0 => [],
-            1 => definitions[0].Kind == BgCollisionKind.None ? [] : definitions,
-            _ => definitions.Where(static definition => definition.Kind != BgCollisionKind.None).ToArray(),
+            1 => BgColliderDefinitionUtility.SupportsCameraCollision(definitions[0]) ? definitions : [],
+            _ => definitions.Where(BgColliderDefinitionUtility.SupportsCameraCollision).ToArray(),
         };
 
     public IReadOnlyList<ObjectCatalogEntry> BuildFurnitureEntries(LoadProgress progress)

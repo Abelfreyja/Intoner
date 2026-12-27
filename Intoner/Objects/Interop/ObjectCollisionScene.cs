@@ -35,9 +35,8 @@ namespace Intoner.Objects.Interop
         public SceneWrapper* RouteFactory(SceneWrapper* original)
             => original->Manager == _module->SceneManager ? _manager->FirstScene : original;
 
-        public Collider* CreateBgCollider(BgColliderDefinition definition, SceneTransform transform)
+        public Collider* CreateBgCollider(BgColliderDefinition definition, FileLayerGroupTransform transform)
         {
-            ResolveBgTransform(definition, transform, out Vector3 position, out Vector3 rotation, out Vector3 scale);
             SceneWrapper* scene = _manager->FirstScene;
             Collider* collider;
             switch (definition.Kind)
@@ -54,23 +53,23 @@ namespace Intoner.Objects.Interop
                     fixed (byte* pointer = path)
                     {
                         collider = (Collider*)scene->AddColliderMesh(CameraLayer, pointer, *(int*)((byte*)_manager + 0x10) == 1,
-                            &position, &rotation, &scale);
+                            &transform.Translation, &transform.Rotation, &transform.Scale);
                     }
 
                     break;
                 case BgCollisionKind.Box:
-                    collider = (Collider*)scene->AddColliderBox(CameraLayer, &position, &rotation, &scale);
+                    collider = (Collider*)scene->AddColliderBox(CameraLayer, &transform.Translation, &transform.Rotation, &transform.Scale);
                     break;
                 case BgCollisionKind.Sphere:
-                    scale = new Vector3(scale.X);
-                    collider = (Collider*)scene->AddColliderSphere(CameraLayer, &position, &rotation, &scale);
+                    transform.Scale = new Vector3(transform.Scale.X);
+                    collider = (Collider*)scene->AddColliderSphere(CameraLayer, &transform.Translation, &transform.Rotation, &transform.Scale);
                     break;
                 case BgCollisionKind.Cylinder:
-                    scale.Z = scale.X;
-                    collider = (Collider*)scene->AddColliderMeshCylinder(CameraLayer, &position, &rotation, &scale);
+                    transform.Scale.Z = transform.Scale.X;
+                    collider = (Collider*)scene->AddColliderMeshCylinder(CameraLayer, &transform.Translation, &transform.Rotation, &transform.Scale);
                     break;
                 case BgCollisionKind.Plane:
-                    collider = (Collider*)scene->AddColliderPlane(CameraLayer, &position, &rotation, &scale);
+                    collider = (Collider*)scene->AddColliderPlane(CameraLayer, &transform.Translation, &transform.Rotation, &transform.Scale);
                     break;
                 default:
                     throw new ArgumentException("collider definition has no supported shape", nameof(definition));
@@ -95,61 +94,54 @@ namespace Intoner.Objects.Interop
             return collider;
         }
 
-        public void UpdateBgCollider(Collider* collider, BgColliderDefinition definition, SceneTransform transform)
+        public void UpdateBgCollider(Collider* collider, BgColliderDefinition definition, FileLayerGroupTransform transform)
         {
-            ResolveBgTransform(definition, transform, out Vector3 position, out Vector3 rotation, out Vector3 scale);
-            collider->SetTranslation(&position);
-            collider->SetRotation(&rotation);
+            collider->SetTranslation(&transform.Translation);
+            collider->SetRotation(&transform.Rotation);
 
             if (definition.Kind == BgCollisionKind.Cylinder)
             {
-                _bindings.SetCylinderMeshBounds((ColliderMesh*)collider, &scale);
+                _bindings.SetCylinderMeshBounds((ColliderMesh*)collider, &transform.Scale);
             }
             else
             {
-                collider->SetScale(&scale);
+                collider->SetScale(&transform.Scale);
             }
         }
 
         public void RemoveCollider(Collider* collider)
             => _manager->FirstScene->RemoveCollider(collider);
 
-        private void ResolveBgTransform(BgColliderDefinition definition, SceneTransform transform,
-            out Vector3 position, out Vector3 rotation, out Vector3 scale)
+        public FileLayerGroupTransform? ResolveBgTransform(BgColliderDefinition definition, SceneTransform transform)
         {
             Transform placed = ObjectLayoutInterop.CreateTransform(transform);
-            position = rotation = scale = default;
-            fixed (Vector3* p = &position, r = &rotation, s = &scale)
-            {
-                if (definition.Kind == BgCollisionKind.Mesh)
-                {
-                    _bindings.TransformGetComponents(p, r, s, &placed);
-                }
-                else
-                {
-                    BgAnalyticShape shape = definition.Shape ?? throw new ArgumentException("analytic collider definition has no shape", nameof(definition));
-                    FileLayerGroupTransform file = new() { Translation = shape.Translation, Rotation = shape.Rotation, Scale = shape.Scale };
-                    AnalyticShapeData analytic = new()
-                    {
-                        BoundsMin = shape.BoundsMin,
-                        BoundsMax = shape.BoundsMax,
-                        MaterialId = shape.MaterialId,
-                        MaterialMask = shape.MaterialMask,
-                    };
-                    _bindings.TransformFromFile(&analytic.Transform, &file);
-                    analytic.Transform.Type = (int)definition.Kind - 1;
+            FileLayerGroupTransform result = default;
 
-                    if (_bindings.GetAnalyticColliderTransform(null, p, r, s, &placed, &analytic) == 0)
-                    {
-                        throw new InvalidOperationException("analytic collision transform could not be resolved");
-                    }
+            if (definition.Shape is { } shape)
+            {
+                FileLayerGroupTransform file = new() { Translation = shape.Translation, Rotation = shape.Rotation, Scale = shape.Scale };
+                AnalyticShapeData analytic = new()
+                {
+                    BoundsMin = shape.BoundsMin,
+                    BoundsMax = shape.BoundsMax,
+                    MaterialId = shape.MaterialId,
+                    MaterialMask = shape.MaterialMask,
+                };
+                _bindings.TransformFromFile(&analytic.Transform, &file);
+                analytic.Transform.Type = (int)definition.Kind - 1;
+
+                if (_bindings.GetAnalyticColliderTransform(null, &result.Translation, &result.Rotation, &result.Scale, &placed, &analytic) == 0)
+                {
+                    return null;
                 }
             }
-
-            if (!NumericsUtility.IsFinite(position) || !NumericsUtility.IsFinite(rotation) || !NumericsUtility.IsFinite(scale))
+            else
             {
-                throw new InvalidOperationException("collision transform is not finite");
+                _bindings.TransformGetComponents(&result.Translation, &result.Rotation, &result.Scale, &placed);
             }
+
+            return NumericsUtility.IsFinite(result.Translation) && NumericsUtility.IsFinite(result.Rotation) && NumericsUtility.IsFinite(result.Scale)
+                ? result : null;
         }
 
         [SuppressMessage("Major Code Smell", "S1244", Justification = "The camera helper distinguishes an exactly zero segment.")]

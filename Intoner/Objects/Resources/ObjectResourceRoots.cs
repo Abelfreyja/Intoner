@@ -13,14 +13,19 @@ internal readonly record struct ObjectResourceRoots(string Primary, string Colli
     public bool IsEmpty => Primary.Length == 0 && Collision.Length == 0;
 
     public ObjectResourceRevision MissingCollectionRevision
-        => new(0, GetCollectionCollisionRevision(null));
+        => new(0, Collision.Length == 0 ? 0 : null);
 
-    public long? GetCollectionCollisionRevision(ObjectCollectionResolveData? collection)
-        => Collision.Length == 0 ? 0 : collection?.GetResourceRevision(Collision);
+    public long? GetCollisionRevision(string collectionId, ObjectCollectionResolveData? collection)
+    {
+        if (collectionId.Length == 0)
+            return 0;
+
+        return collection is null ? MissingCollectionRevision.Collision : collection.GetResourceRevision(Collision);
+    }
 
     public ObjectResourceRevision? GetLoadedRevision(string collectionId, ObjectCollectionResolveData? collection, out long? collisionRevision)
     {
-        collisionRevision = collectionId.Length == 0 ? 0 : GetCollectionCollisionRevision(collection);
+        collisionRevision = GetCollisionRevision(collectionId, collection);
 
         if (collectionId.Length == 0 || collection is null || IsEmpty)
         {

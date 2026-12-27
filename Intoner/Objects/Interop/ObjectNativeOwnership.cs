@@ -164,7 +164,7 @@ namespace Intoner.Objects.Interop
             lock (_lock)
             {
                 nint address = (nint)collider;
-                RemoveColliderCore(address);
+                RemoveColliderCore(address, root);
                 _colliders.Add(address, root);
                 (root.ColliderLayers ??= []).Add(address, layerMask);
 
@@ -211,10 +211,15 @@ namespace Intoner.Objects.Interop
             }
         }
 
-        private void RemoveColliderCore(nint address)
+        private void RemoveColliderCore(nint address, ObjectCollisionOwner? nextOwner = null)
         {
             if (_colliders.Remove(address, out ObjectCollisionOwner? root))
             {
+                if (root is BgCollisionInstance bg && bg != nextOwner)
+                {
+                    bg.Detach(address);
+                }
+
                 root.ColliderLayers!.Remove(address, out ulong layerMask);
 
                 if (Participates(root, layerMask))

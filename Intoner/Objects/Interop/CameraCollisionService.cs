@@ -6,7 +6,6 @@ using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using Intoner.Logging;
 using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
-using Intoner.Scene;
 using Intoner.Services.Interop;
 using Intoner.Utils;
 using Microsoft.Extensions.Logging;
@@ -160,16 +159,13 @@ namespace Intoner.Objects.Interop
             => _ownership.Contains((ILayoutInstance*)root.Instance, root);
 
         public bool CanCreateBg(BgObjectModel model)
-            => !NeedsBgCollider(model.ColliderDefinition, model.CameraCollision) || IsBgAvailable;
+            => IsBgAvailable || !model.UsesCameraCollision;
 
-        private static bool NeedsBgCollider(BgColliderDefinition? definition, bool cameraCollision)
-            => cameraCollision && definition is { Kind: not BgCollisionKind.None };
-
-        public BgCollisionInstance CreateBg(BgObjectModel model, BgColliderDefinition? resolvedDefinition, SceneTransform transform, bool visible)
+        public BgCollisionInstance CreateBg(ObjectSnapshot snapshot, bool resourceAvailable)
         {
             ObjectDisposedException.ThrowIf(IsDisposing || _engineStopping, this);
             bool isolated = IsBgAvailable;
-            BgCollisionInstance instance = new(this, isolated, visible, model.CameraCollision);
+            BgCollisionInstance instance = new(this, isolated, snapshot.Visible, ((BgObjectModel)snapshot.Model).CameraCollision);
 
             if (isolated)
             {
@@ -178,7 +174,7 @@ namespace Intoner.Objects.Interop
 
             try
             {
-                if (!instance.TryApply(model, resolvedDefinition, transform, visible))
+                if (!instance.TryBind(snapshot, resourceAvailable))
                 {
                     throw new InvalidOperationException("BG collider creation failed");
                 }
@@ -212,75 +208,69 @@ namespace Intoner.Objects.Interop
             }
         }
 
-        internal bool TryApplyBg(BgCollisionInstance instance, BgObjectModel model, BgColliderDefinition? resolvedDefinition,
-            SceneTransform transform, bool visible, bool replace)
+        internal bool TryApplyBg(BgCollisionInstance instance, ObjectSnapshot snapshot, bool resourceAvailable, bool replace)
         {
-            bool cameraCollision = model.CameraCollision;
+            BgObjectModel model = (BgObjectModel)snapshot.Model;
 
-            if (!instance.IsIsolated || _scene == null || _engineStopping || IsDisposing)
+            if (!instance.IsIsolated)
             {
-                if (NeedsBgCollider(model.ColliderDefinition, cameraCollision))
-                {
+                if (model.UsesCameraCollision)
                     return false;
-                }
 
-                instance.Definition = resolvedDefinition;
-                instance.Transform = transform;
-
-                if (!instance.IsIsolated && !_engineStopping && !IsDisposing
-                 && (instance.Visible != visible || instance.CameraCollision != cameraCollision))
-                {
-                    _ownership.SetParticipation(instance, visible, cameraCollision);
-                }
-
+                instance.Visible = snapshot.Visible;
+                instance.CameraCollision = model.CameraCollision;
                 return true;
             }
 
-            if (!replace && instance.Definition == resolvedDefinition && instance.Transform == transform
-             && instance.Visible == visible && instance.CameraCollision == cameraCollision)
-            {
+            if (_scene == null || _engineStopping || IsDisposing)
+                return false;
+
+            BgColliderDefinition? definition = model.CameraCollision && resourceAvailable ? model.CameraCollider : null;
+            bool participationChanged = instance.Visible != snapshot.Visible || instance.CameraCollision != model.CameraCollision;
+            bool update = definition != null
+                ? replace || instance.Transform != snapshot.Transform
+                : instance.Instance != null;
+
+            if (!update && !participationChanged)
                 return true;
-            }
 
             using CollisionLock writeLock = CollisionLock.Write(_module);
 
             if (!_ownership.ContainsOwner(instance))
-            {
                 return false;
-            }
 
-            bool needsCollider = NeedsBgCollider(resolvedDefinition, cameraCollision);
-            bool create = needsCollider && (replace || instance.Instance == null || instance.Definition != resolvedDefinition);
-            Collider* replacement = null;
-
-            if (create)
+            if (update)
             {
-                using ObjectNativeOwnership.Scope ownership = _ownership.EnterCreation(instance);
-                replacement = _scene.CreateBgCollider(resolvedDefinition!, transform);
-
-                if (replacement == null)
+                if (definition is null || _scene.ResolveBgTransform(definition, snapshot.Transform) is not { } native)
                 {
-                    return false;
+                    RemoveBgCollider(instance);
                 }
+                else if (!replace)
+                {
+                    Collider* current = instance.Instance;
+                    if (current == null)
+                        return false;
+
+                    _scene.UpdateBgCollider(current, definition, native);
+                }
+                else
+                {
+                    Collider* replacement;
+                    using (_ownership.EnterCreation(instance))
+                        replacement = _scene.CreateBgCollider(definition, native);
+
+                    if (replacement == null)
+                        return false;
+
+                    RemoveBgCollider(instance);
+                    instance.Instance = replacement;
+                }
+
+                instance.Transform = snapshot.Transform;
             }
 
-            if (!needsCollider || create)
-            {
-                RemoveBgCollider(instance);
-                instance.Instance = replacement;
-            }
-            else if (instance.Transform != transform)
-            {
-                _scene.UpdateBgCollider(instance.Instance, resolvedDefinition!, transform);
-            }
-
-            instance.Definition = resolvedDefinition;
-            instance.Transform = transform;
-
-            if (instance.Visible != visible || instance.CameraCollision != cameraCollision)
-            {
-                _ownership.SetParticipation(instance, visible, cameraCollision);
-            }
+            if (participationChanged)
+                _ownership.SetParticipation(instance, snapshot.Visible, model.CameraCollision);
 
             return true;
         }
@@ -294,12 +284,8 @@ namespace Intoner.Objects.Interop
 
             using CollisionLock writeLock = CollisionLock.Write(_module);
 
-            if (!_ownership.RemoveOwner(instance))
-            {
-                return;
-            }
-
-            RemoveBgCollider(instance);
+            if (_ownership.RemoveOwner(instance))
+                RemoveBgCollider(instance);
         }
 
         private void RemoveBgCollider(BgCollisionInstance instance)
@@ -343,19 +329,25 @@ namespace Intoner.Objects.Interop
             }
         }
 
-        private SceneWrapper* FactoryScene(SceneWrapper* scene)
-            => _ownership.CurrentOwner is FurnitureNativeInstance owner && _ownership.ContainsOwner(owner) && _scene != null
-                ? _scene.RouteFactory(scene) : scene;
+        private bool TryRouteFactory(ref SceneWrapper* scene)
+        {
+            if (_ownership.CurrentOwner is not { } owner || _scene is not { } isolated || !_ownership.ContainsOwner(owner))
+                return false;
+
+            if (owner is FurnitureNativeInstance)
+                scene = isolated.RouteFactory(scene);
+
+            return scene->Manager == isolated.Manager;
+        }
 
         private ColliderMesh* CreateMesh(SceneWrapper* scene, ulong layer, byte* path, bool flag,
             Vector3* position, Vector3* rotation, Vector3* scale)
         {
             using InteropHookCollection.CallbackScope callback = Hooks.EnterCallback();
-            SceneWrapper* target = callback.IsActive ? FactoryScene(scene) : scene;
+            bool isolated = callback.IsActive && TryRouteFactory(ref scene);
             string requestPath = string.Empty;
 
-            if (callback.IsActive && _ownership.CurrentOwner is { } owner && _ownership.ContainsOwner(owner)
-             && _scene != null && target->Manager == _scene.Manager)
+            if (isolated)
             {
                 if (!ObjectResourcePathEncoding.TryReadPcbPath(path, out requestPath))
                 {
@@ -366,12 +358,10 @@ namespace Intoner.Objects.Interop
             }
 
             using ObjectResourceLoadScope.CollisionRequest? request = _resourceLoadScope.EnterCollisionRequest(requestPath);
-            ColliderMesh* collider = _meshHook!.OriginalDisposeSafe(target, layer, path, flag, position, rotation, scale);
+            ColliderMesh* collider = _meshHook!.OriginalDisposeSafe(scene, layer, path, flag, position, rotation, scale);
 
-            if (callback.IsActive)
-            {
+            if (isolated)
                 TrackCollider((Collider*)collider, layer);
-            }
 
             return collider;
         }
@@ -402,13 +392,11 @@ namespace Intoner.Objects.Interop
             hook = Hooks.CreateRequired(_interop, address, (PrimitiveFactoryDelegate)((scene, layer, position, rotation, scale) =>
             {
                 using InteropHookCollection.CallbackScope callback = Hooks.EnterCallback();
-                SceneWrapper* target = callback.IsActive ? FactoryScene(scene) : scene;
-                Collider* collider = hook!.OriginalDisposeSafe(target, layer, position, rotation, scale);
+                bool isolated = callback.IsActive && TryRouteFactory(ref scene);
+                Collider* collider = hook!.OriginalDisposeSafe(scene, layer, position, rotation, scale);
 
-                if (callback.IsActive)
-                {
+                if (isolated)
                     TrackCollider(collider, layer);
-                }
 
                 return collider;
             }), "primitive collider creation");

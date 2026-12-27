@@ -1,11 +1,25 @@
 using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
 using Intoner.Objects.Utils;
+using System.Numerics;
 
 namespace Intoner.Objects.Assets;
 
 internal static class BgColliderDefinitionUtility
 {
+    public static bool SupportsCameraCollision(BgColliderDefinition definition)
+    {
+        if (definition.Shape is not { } shape)
+        {
+            return definition.Kind == BgCollisionKind.Mesh;
+        }
+
+        const float minimumLengthSquared = 1f / (1 << 23);
+        Vector3 halfExtents = (shape.BoundsMax - shape.BoundsMin) * 0.5f * shape.Scale;
+        Vector3 lengthsSquared = halfExtents * halfExtents;
+        return NumericsUtility.IsFinite(lengthsSquared) && Vector3.GreaterThanAll(lengthsSquared, new Vector3(minimumLengthSquared));
+    }
+
     public static bool IsValid(BgColliderDefinition definition, string modelPath)
     {
         if (definition.ModelPath is null || definition.SourcePath is null || definition.PcbPath is null

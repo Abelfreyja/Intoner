@@ -6,7 +6,8 @@ using System.Text;
 namespace Intoner.Objects.Interop
 {
     /// <summary> owns one native furniture root </summary>
-    internal sealed unsafe class FurnitureNativeInstance : ObjectCollisionOwner
+    internal sealed unsafe class FurnitureNativeInstance(CameraCollisionService collision, bool visible, bool cameraCollision)
+        : ObjectCollisionOwner(collision, true, visible, cameraCollision)
     {
         private ResourceBindings? _resources;
         private nint _address;
@@ -16,10 +17,6 @@ namespace Intoner.Objects.Interop
         internal ObjectSoundState Sound { get; } = new();
         internal FurnitureWallpaper Wallpaper;
         internal volatile bool EmoteTargetsDirty;
-
-        internal FurnitureNativeInstance(CameraCollisionService collision, bool visible, bool cameraCollision)
-            : base(collision, true, visible, cameraCollision)
-        { }
 
         public SharedGroupLayoutInstance* Instance
         {
@@ -66,9 +63,7 @@ namespace Intoner.Objects.Interop
         protected override void Dispose(bool disposing)
         {
             if (disposing)
-            {
                 Collision.DestroyRoot(this);
-            }
         }
 
         internal uint ReleaseKey()

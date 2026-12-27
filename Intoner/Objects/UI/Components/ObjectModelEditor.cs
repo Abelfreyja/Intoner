@@ -24,7 +24,7 @@ internal static class ObjectModelEditor
         static (model, value) => model with { IsCoveredFromRain = value });
 
     internal static readonly ModelProperty<BgObjectModel, BgColliderDefinition?> BgColliderProperty = new(
-        "Camera Collider", "BgCollider", "Change Camera Collider", static model => model.ColliderDefinition,
+        "Camera Collider", "BgCollider", "Change Camera Collider", static model => model.CameraCollider,
         static (model, value) => model with { ColliderDefinition = value });
 
     internal static void DrawBgSurface<TRows>(TRows rows) where TRows : IModelPropertyRows<BgObjectModel>, allows ref struct
@@ -42,9 +42,9 @@ internal static class ObjectModelEditor
         using (ImRaii.Disabled(availableCollider is null))
             rows.Toggle(CameraCollisionProperty(_ => availableCollider));
 
-        IntonerTooltip.Attach(rows.Model.ColliderDefinition switch
+        IntonerTooltip.Attach(rows.Model.CameraCollider switch
         {
-            { Kind: not BgCollisionKind.None } => "Stops the camera at this object's set collision. Player collision is unchanged!",
+            { } => "Stops the camera at this object's set collision. Player collision is unchanged!",
             _ when availableCollider is not null => "Enable camera collision to use this collider.",
             _ when definitions.Count > 1 => "Select a collider below to enable camera collision.",
             _ when catalogInfo is { ColliderDefinitionsComplete: false } => "Collision discovery is incomplete.",
@@ -61,11 +61,11 @@ internal static class ObjectModelEditor
 
     internal static ModelProperty<BgObjectModel, bool> CameraCollisionProperty(Func<BgObjectModel, BgColliderDefinition?> resolve)
         => new("Camera Collision", "BgCameraCollision", "Change Camera Collision",
-            static model => model.CameraCollision && model.ColliderDefinition is { Kind: not BgCollisionKind.None },
+            static model => model.UsesCameraCollision,
             (model, enabled) => model with { ColliderDefinition = resolve(model), CameraCollision = enabled });
 
     public static BgColliderDefinition? ResolveBgCameraCollider(BgObjectModel model, ObjectCatalogBgObjectInfo? catalogInfo)
-        => model.ColliderDefinition is { Kind: not BgCollisionKind.None } current ? current : catalogInfo?.SingleColliderDefinition;
+        => model.CameraCollider ?? catalogInfo?.SingleColliderDefinition;
 
     public static bool DrawBgColliderRow(IReadOnlyList<BgColliderDefinition> definitions,
         ref BgColliderDefinition? current, bool mixed = false)
