@@ -539,7 +539,7 @@ internal sealed partial class CollectionsWorkspace
         Mods,
     }
 
-    internal void DrawCollectionsWorkspace(IReadOnlyList<ObjectSnapshot> placedSnapshots, IReadOnlySet<Guid> activeObjectIds)
+    internal void DrawCollectionsWorkspace(EditorSceneState.EditorSceneData scene)
     {
         IReadOnlyList<ObjectCollectionSnapshot> collections = _objectCollectionManager.GetCollections();
         SyncSelectedObjectCollection(collections);
@@ -549,28 +549,24 @@ internal sealed partial class CollectionsWorkspace
             Vector2.Zero,
             false,
             ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse,
-            () => DrawObjectCollectionWorkspace(collections, placedSnapshots, activeObjectIds),
+            () => DrawObjectCollectionWorkspace(collections, scene),
             transparentBackground: false);
 
         DrawObjectCollectionAddModPopup(collections);
     }
 
     private void DrawObjectCollectionWorkspace(
-        IReadOnlyList<ObjectCollectionSnapshot> collections,
-        IReadOnlyList<ObjectSnapshot> placedSnapshots,
-        IReadOnlySet<Guid> activeObjectIds)
+        IReadOnlyList<ObjectCollectionSnapshot> collections, EditorSceneState.EditorSceneData scene)
     {
         ObjectCollectionSnapshot? selectedCollection = TryResolveSelectedObjectCollection(
             collections,
             out ObjectCollectionSnapshot resolvedCollection)
                 ? resolvedCollection
                 : null;
-        IReadOnlyList<ObjectSnapshot> selectedSnapshots = placedSnapshots
-            .Where(snapshot => _interaction.Selection.Items.Includes(snapshot.Id))
-            .ToList();
+        var selectedSnapshots = _interaction.Selection.Items.ResolveObjects();
         IReadOnlyList<ObjectSnapshot> assignedSnapshots = selectedCollection is null
             ? []
-            : placedSnapshots
+            : scene.Objects
                 .Where(snapshot => string.Equals(
                     snapshot.CollectionId,
                     selectedCollection.Record.CollectionId,
@@ -618,7 +614,7 @@ internal sealed partial class CollectionsWorkspace
         DrawObjectCollectionContent(
             selectedCollection,
             assignedSnapshots,
-            activeObjectIds,
+            scene.ActiveObjectIds,
             panelWidth,
             panelHeight);
 

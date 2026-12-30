@@ -28,6 +28,7 @@ internal sealed record BgObjectModelPatch : ObjectDataPatch<BgObjectModel>
     public BgColliderDefinition? ColliderDefinition { get; init; }
     public bool ClearColliderDefinition { get; init; }
     public bool? CameraCollision { get; init; }
+    public MaterialEmission? Emission { get; init; }
     public float? Transparency { get; init; }
     public Vector4? DyeColor { get; init; }
     public bool? IsCoveredFromRain { get; init; }
@@ -37,6 +38,7 @@ internal sealed record BgObjectModelPatch : ObjectDataPatch<BgObjectModel>
            || ColliderDefinition is not null
            || ClearColliderDefinition
            || CameraCollision.HasValue
+           || Emission.HasValue
            || Transparency.HasValue
            || DyeColor.HasValue
            || IsCoveredFromRain.HasValue;
@@ -54,6 +56,7 @@ internal sealed record BgObjectModelPatch : ObjectDataPatch<BgObjectModel>
             ModelPath = ModelPath ?? model.ModelPath,
             CameraCollision = CameraCollision ?? model.CameraCollision,
             ColliderDefinition = collider,
+            Emission = Emission ?? model.Emission,
             Transparency = Transparency ?? model.Transparency,
             DyeColor = DyeColor ?? model.DyeColor,
             IsCoveredFromRain = IsCoveredFromRain ?? model.IsCoveredFromRain,
@@ -87,6 +90,7 @@ internal sealed record FurnitureModelPatch : ObjectDataPatch<FurnitureModel>
     public bool? CameraCollision { get; init; }
     public bool? SoundEnabled { get; init; }
     public FurnitureColorPatch? Color { get; init; }
+    public MaterialEmission? Emission { get; init; }
     public float? Transparency { get; init; }
     public ObjectOutlineColor? OutlineColor { get; init; }
 
@@ -94,6 +98,7 @@ internal sealed record FurnitureModelPatch : ObjectDataPatch<FurnitureModel>
         => SharedGroupPath is not null
            || CameraCollision.HasValue
            || SoundEnabled.HasValue
+           || Emission.HasValue
            || Transparency.HasValue
            || OutlineColor.HasValue
            || Color?.HasChanges == true;
@@ -105,6 +110,7 @@ internal sealed record FurnitureModelPatch : ObjectDataPatch<FurnitureModel>
             CameraCollision = CameraCollision ?? model.CameraCollision,
             SoundEnabled = SoundEnabled ?? model.SoundEnabled,
             Color = Color?.Apply(model.Color) ?? model.Color,
+            Emission = Emission ?? model.Emission,
             Transparency = Transparency ?? model.Transparency,
             OutlineColor = OutlineColor ?? model.OutlineColor,
         };

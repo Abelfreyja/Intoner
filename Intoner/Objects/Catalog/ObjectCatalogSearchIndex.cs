@@ -535,7 +535,7 @@ namespace Intoner.Objects.Catalog
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     ReadOnlySpan<char> name = Path.GetFileName(entries[entry].PlacementPath.AsSpan());
-                    if (ObjectCatalogSearchQuery.IsPlacementFileName(name))
+                    if (ObjectAssetPathRules.IsPlacementFileName(name))
                     {
                         hashes.Span[count] = GetFileNameHash(name);
                         order[count++] = entry;

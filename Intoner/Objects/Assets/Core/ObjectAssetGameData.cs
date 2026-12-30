@@ -1,5 +1,6 @@
 using Dalamud.Game;
 using Dalamud.Plugin.Services;
+using Intoner.Objects.Resources;
 using Intoner.Services.Loading;
 using Lumina.Data;
 using Lumina.Excel;
@@ -79,6 +80,9 @@ internal interface IObjectAssetFiles
     /// <returns>file bytes, complete absence, or an incomplete read; read errors may throw</returns>
     ObjectAssetFileData ReadFile(string path, CancellationToken cancellationToken);
 
+    /// <summary> reads registered bytes by their private memory path </summary>
+    ObjectAssetFileData ReadMemoryFile(string path);
+
     /// <summary> visits a standard resource without allocating its complete contents </summary>
     /// <returns>false if the provider could not complete the read, read and callback errors may throw</returns>
     bool VisitFile(string path, Action<Stream> visitor, CancellationToken cancellationToken);
@@ -132,7 +136,7 @@ internal interface IObjectAssetGameData : IObjectAssetSheets, IObjectAssetFiles,
     AssetDependencyPaths ReadNativeAssetPaths(CancellationToken cancellationToken);
 }
 
-internal sealed class DalamudObjectAssetGameData(IDataManager gameData, SqpackAssetReader reader) : IObjectAssetGameData
+internal sealed class DalamudObjectAssetGameData(IDataManager gameData, SqpackAssetReader reader, ObjectMemoryResourceRegistry memory) : IObjectAssetGameData
 {
     public ClientLanguage Language
         => gameData.Language;
@@ -164,6 +168,9 @@ internal sealed class DalamudObjectAssetGameData(IDataManager gameData, SqpackAs
 
     public ObjectAssetFileData ReadFile(string path, CancellationToken cancellationToken)
         => reader.ReadFile(path, cancellationToken);
+
+    public ObjectAssetFileData ReadMemoryFile(string path)
+        => memory.TryGetResource(path, out ObjectMemoryResource resource) ? new(resource.Data, true) : default;
 
     public ObjectAssetFileData ReadIndexedFile(SqpackIndex1EntryKey key, uint magic, CancellationToken cancellationToken)
         => reader.ReadIndexedFile(key, magic, cancellationToken);

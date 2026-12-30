@@ -88,6 +88,6 @@ internal sealed partial class SceneItemInspector
         if (!_locationMetadata.Locations.AsSpan().SequenceEqual(locations))
             _locationMetadata = (locations, SceneItemPresentation.BuildLocationBadges(locations, _sceneLocationService));
 
-        return new(transforms, pivots, models, kinds, badges.ToArray());
+        return new(transforms, pivots, kinds, badges.ToArray());
     }
 }

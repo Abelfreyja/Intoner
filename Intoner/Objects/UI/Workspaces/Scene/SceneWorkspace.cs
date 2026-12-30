@@ -241,7 +241,7 @@ internal sealed class SceneWorkspace
     {
         IEnumerable<SceneListState> owners = owner is null ? _list.Owners : [owner];
         SceneSelectionMenu.DrawChildren(_interaction.Selection,
-            owners.SelectMany(static layout => layout.AllItems),
+            owners.SelectMany(static layout => layout.SelectionRoots),
             owners.SelectMany(static layout => layout.Environments, static (layout, entry) => (layout.LayoutId, entry)));
     }
 
@@ -476,7 +476,7 @@ internal sealed class SceneWorkspace
     private void DrawPlacedFolderContextMenu(PlacedTreeNode group)
     {
         SceneListRow.DrawContextActions(
-            selection: () => SceneSelectionMenu.DrawChildren(_interaction.Selection, group.AllObjects,
+            selection: () => SceneSelectionMenu.DrawChildren(_interaction.Selection, SceneItemSelection.Roots(group.AllObjects, group.Groups),
                     ObjectFolderUtility.EnvironmentsInFolder(_sceneView.GetPlacedEnvironments(group.LayoutId), group.FolderKey)
                         .Select(entry => (group.LayoutId, entry))),
             clipboard: () => DrawFolderClipboardActions(group),

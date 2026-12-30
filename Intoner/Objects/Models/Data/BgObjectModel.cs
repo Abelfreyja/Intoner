@@ -4,7 +4,7 @@ using System.Numerics;
 
 namespace Intoner.Objects.Models;
 
-internal sealed record BgObjectModel : ObjectData
+internal sealed record BgObjectModel : MaterialModel
 {
     private readonly bool _hasCameraCollider;
 
@@ -22,8 +22,6 @@ internal sealed record BgObjectModel : ObjectData
         }
     }
 
-    public bool CameraCollision { get; init; } = true;
-    public float Transparency { get; init; }
     public Vector4 DyeColor { get; init; } = Vector4.One;
     public bool IsCoveredFromRain { get; init; }
 
@@ -47,13 +45,14 @@ internal sealed record BgObjectModel : ObjectData
 
     internal override BgObjectModel? Sanitize()
     {
-        if (!float.IsFinite(Transparency) || !NumericsUtility.IsFinite(DyeColor)
+        if (!HasValidMaterialValues || !NumericsUtility.IsFinite(DyeColor)
          || ColliderDefinition is not null && !BgColliderDefinitionUtility.IsValid(ColliderDefinition, ModelPath))
             return null;
 
         return this with
         {
             Transparency = Math.Clamp(Transparency, 0f, 1f),
+            Emission = Emission.Sanitize(),
             DyeColor = ColorUtility.ClampNormalizedColor(DyeColor),
         };
     }

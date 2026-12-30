@@ -30,17 +30,43 @@ internal readonly record struct ObjectResourceScope
     public string ResolvedPath { get; } = string.Empty;
     public long ResourceScopeId { get; }
 
-    public bool HasCollection => !string.IsNullOrEmpty(ResourceCollectionId);
+    public bool IsScoped => ResourceScopeId > 0 || !string.IsNullOrEmpty(ResourceCollectionId);
+
+    public static ObjectResourceScope FromCollection(ObjectCollectionResolveData? collection, string path)
+        => new(collection?.CollectionId ?? string.Empty, path, collection?.ResourceScopeId ?? 0);
+
+    public ObjectResourceScope WithPrimaryPath(string path)
+    {
+        if (ObjectScopedResourcePathUtility.IsForeignScopedPath(path))
+            return default;
+
+        if (ObjectScopedResourcePathUtility.IsObjectScopedPath(path))
+        {
+            if (!ObjectScopedResourcePathUtility.TryParse(path, out ObjectScopedResourcePath scoped)
+                || ResourceScopeId != 0 && scoped.ResourceScopeId != ResourceScopeId)
+                return default;
+
+            return new(ResourceCollectionId, scoped.Path, scoped.ResourceScopeId);
+        }
+
+        ObjectResourceScope primary = new(ResourceCollectionId, path, ResourceScopeId);
+        return MatchesActualPath(primary.ResolvedPath) ? this : primary;
+    }
 
     public bool Equals(ObjectResourceScope other)
-        => ResourceScopeId == other.ResourceScopeId
-            && string.Equals(ResourceCollectionId, other.ResourceCollectionId, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(ResolvedPath, other.ResolvedPath, StringComparison.OrdinalIgnoreCase);
+        => ResourceScopeId == other.ResourceScopeId && MatchesResource(other);
+
+    public bool MatchesCollection(string collectionId)
+        => string.Equals(ResourceCollectionId, collectionId, StringComparison.OrdinalIgnoreCase);
+
+    public bool MatchesResource(ObjectResourceScope other)
+        => MatchesCollection(other.ResourceCollectionId) && string.Equals(ResolvedPath, other.ResolvedPath, StringComparison.OrdinalIgnoreCase);
 
     public override int GetHashCode()
         => HashCode.Combine(ResourceScopeId,
             StringComparer.OrdinalIgnoreCase.GetHashCode(ResourceCollectionId ?? string.Empty),
             StringComparer.OrdinalIgnoreCase.GetHashCode(ResolvedPath ?? string.Empty));
+
     public bool MatchesPath(string path)
     {
         if (ObjectScopedResourcePathUtility.IsForeignScopedPath(path))
@@ -50,27 +76,26 @@ internal readonly record struct ObjectResourceScope
 
         if (ObjectScopedResourcePathUtility.IsObjectScopedPath(path))
         {
-            if (!ObjectScopedResourcePathUtility.TryParse(path, out ObjectScopedResourcePath declared)
-             || declared.ResourceScopeId != ResourceScopeId)
-            {
-                return false;
-            }
-
-            return string.Equals(declared.Path, ResolvedPath, StringComparison.OrdinalIgnoreCase);
+            return ObjectScopedResourcePathUtility.TryParse(path, out ObjectScopedResourcePath declared) && MatchesPath(declared);
         }
 
-        string currentPath = ObjectScopedResourcePathUtility.Create(0, path);
-        return currentPath.Length > 0
-            && (string.Equals(currentPath, ResolvedPath, StringComparison.OrdinalIgnoreCase)
-                || ObjectMemoryResourcePathUtility.TryParse(ResolvedPath, out ObjectMemoryResourcePath memoryPath)
-                    && string.Equals(currentPath, memoryPath.GamePath, StringComparison.OrdinalIgnoreCase));
+        return MatchesActualPath(ObjectScopedResourcePathUtility.Create(0, path));
     }
+
+    public bool MatchesPath(ObjectScopedResourcePath path)
+        => path.ResourceScopeId == ResourceScopeId && string.Equals(path.Path, ResolvedPath, StringComparison.OrdinalIgnoreCase);
+
+    private bool MatchesActualPath(string path)
+        => path.Length > 0
+            && (string.Equals(path, ResolvedPath, StringComparison.OrdinalIgnoreCase)
+                || ObjectMemoryResourcePathUtility.TryParse(ResolvedPath, out ObjectMemoryResourcePath memoryPath)
+                    && string.Equals(path, memoryPath.GamePath, StringComparison.OrdinalIgnoreCase));
 }
 
 internal enum ObjectResourceRegistrationKind
 {
-    RootHandle,
-    RootInstance,
+    Handle,
+    Instance,
 }
 
 /// <summary> tracked native object root resource registration </summary>
@@ -85,10 +110,10 @@ internal struct ObjectResourceRegistration
     public readonly bool IsRegistered => Address != 0;
 
     public void UpdateRootHandle(ObjectResourceTracker tracker, nint handle, ObjectResourceScope scope)
-        => Update(tracker, ObjectResourceRegistrationKind.RootHandle, handle, scope);
+        => Update(tracker, ObjectResourceRegistrationKind.Handle, handle, scope);
 
     public void UpdateRootInstance(ObjectResourceTracker tracker, nint instance, ObjectResourceScope scope)
-        => Update(tracker, ObjectResourceRegistrationKind.RootInstance, instance, scope);
+        => Update(tracker, ObjectResourceRegistrationKind.Instance, instance, scope);
 
     public void Clear(ObjectResourceTracker tracker)
     {
@@ -97,10 +122,7 @@ internal struct ObjectResourceRegistration
 
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();
 
-        if (_kind == ObjectResourceRegistrationKind.RootInstance)
-            tracker.RemoveRootInstance(_address, _ownerId);
-        else
-            tracker.RemoveRootHandle(_address, _ownerId);
+        tracker.RemoveRootScope(_kind, _address, _ownerId);
 
         _address = nint.Zero;
         _scope = default;
@@ -113,7 +135,7 @@ internal struct ObjectResourceRegistration
         nint address,
         ObjectResourceScope scope)
     {
-        if (address == nint.Zero || !scope.HasCollection || string.IsNullOrEmpty(scope.ResolvedPath))
+        if (address == nint.Zero || !scope.IsScoped || string.IsNullOrEmpty(scope.ResolvedPath))
         {
             Clear(tracker);
             return;
@@ -127,20 +149,13 @@ internal struct ObjectResourceRegistration
         if (_ownerId == Guid.Empty)
             _ownerId = Guid.NewGuid();
 
-        if (_address != address || _kind != kind)
-        {
-            Clear(tracker);
-        }
+        bool registered = tracker.RegisterOrUpdateRootScope(kind, address, _ownerId, scope);
 
-        bool registered = kind == ObjectResourceRegistrationKind.RootInstance
-            ? tracker.RegisterOrUpdateRootInstance(address, _ownerId, scope)
-            : tracker.RegisterOrUpdateRootHandle(address, _ownerId, scope);
+        if (!registered || _address != address || _kind != kind)
+            Clear(tracker);
 
         if (!registered)
-        {
-            Clear(tracker);
             return;
-        }
 
         _address = address;
         _kind = kind;
@@ -156,6 +171,48 @@ internal sealed class ObjectResourceTracker : IDisposable
         public readonly Dictionary<Guid, ObjectResourceScope> RootScopes = [];
         public readonly HashSet<ObjectResourceScope> RedirectedScopes = [];
         public readonly Dictionary<long, ObjectResourceCollectionLease> Leases = [];
+
+        public void ReleaseIfUnused(long generation)
+        {
+            foreach (ObjectResourceScope root in RootScopes.Values)
+            {
+                if (root.ResourceScopeId == generation)
+                    return;
+            }
+
+            foreach (ObjectResourceScope handle in RedirectedScopes)
+            {
+                if (handle.ResourceScopeId == generation)
+                    return;
+            }
+
+            if (Leases.Remove(generation, out ObjectResourceCollectionLease? lease))
+                lease.Dispose();
+        }
+
+        public bool TryResolve(out ObjectResourceScope scope)
+        {
+            scope = default;
+
+            if (RedirectedScopes.Count > 1)
+                return false;
+
+            foreach (ObjectResourceScope handle in RedirectedScopes)
+                scope = handle;
+
+            foreach (ObjectResourceScope root in RootScopes.Values)
+            {
+                if (scope.IsScoped && scope != root)
+                {
+                    scope = default;
+                    return false;
+                }
+
+                scope = root;
+            }
+
+            return scope.IsScoped;
+        }
 
         public void Dispose()
         {
@@ -185,12 +242,6 @@ internal sealed class ObjectResourceTracker : IDisposable
         _loadScope = loadScope;
     }
 
-    public bool RegisterOrUpdateRootHandle(nint resourceHandleAddress, Guid ownerId, ObjectResourceScope handleScope)
-        => RegisterOrUpdateRootScope(_handleScopes, resourceHandleAddress, ownerId, handleScope);
-
-    public bool RegisterOrUpdateRootInstance(nint instanceAddress, Guid ownerId, ObjectResourceScope instanceScope)
-        => RegisterOrUpdateRootScope(_instanceScopes, instanceAddress, ownerId, instanceScope);
-
     public ObjectResourceLoadScopeToken EnterHandleScope(nint resourceHandleAddress, ObjectScopedResourcePath path)
     {
         ObjectResourceLoadScopeToken scope = _loadScope.EnterResourceScope(path.ResourceScopeId);
@@ -198,7 +249,7 @@ internal sealed class ObjectResourceTracker : IDisposable
         {
             if (scope.Collection is { } collection)
             {
-                RegisterOrUpdateHandleScope(resourceHandleAddress, new ObjectResourceScope(collection.CollectionId, path.Path, path.ResourceScopeId));
+                RegisterOrUpdateHandleScope(resourceHandleAddress, ObjectResourceScope.FromCollection(collection, path.Path));
             }
 
             return scope;
@@ -212,26 +263,17 @@ internal sealed class ObjectResourceTracker : IDisposable
 
     public void RegisterOrUpdateHandleScope(nint resourceHandleAddress, ObjectResourceScope handleScope)
     {
-        ValidateRegistration(resourceHandleAddress, handleScope);
+        ValidateArguments(resourceHandleAddress, handleScope);
 
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();
 
-        if (!TryValidateRegistrationPath(resourceHandleAddress, Guid.Empty, handleScope))
-        {
+        if (!TryValidateRegistration(ObjectResourceRegistrationKind.Handle, resourceHandleAddress, Guid.Empty, ref handleScope))
             return;
-        }
-
-        if (!TryValidateHandleScope(resourceHandleAddress, Guid.Empty, ref handleScope))
-        {
-            return;
-        }
 
         lock (_lock)
         {
             if (_disposed)
-            {
                 return;
-            }
 
             TrackedResourceScopes trackedScopes = GetOrAddTrackedScopes(_handleScopes, resourceHandleAddress);
             if (!TryRetainScope(trackedScopes, handleScope, out ObjectResourceScope retainedScope))
@@ -240,11 +282,12 @@ internal sealed class ObjectResourceTracker : IDisposable
                 return;
             }
 
-            if (trackedScopes.RedirectedScopes.Add(retainedScope))
-            {
-                LogRegistration("registered", "handle", resourceHandleAddress, Guid.Empty, retainedScope);
+            if (!trackedScopes.RedirectedScopes.Add(retainedScope))
+                return;
+
+            LogRegistration("registered", ObjectResourceRegistrationKind.Handle, resourceHandleAddress, Guid.Empty, retainedScope);
+            if (!trackedScopes.TryResolve(out _))
                 LogScopeConflict(resourceHandleAddress, trackedScopes);
-            }
         }
     }
 
@@ -260,17 +303,11 @@ internal sealed class ObjectResourceTracker : IDisposable
     public bool TryGetInstanceScope(nint instanceAddress, out ObjectResourceScope instanceScope, out bool isTracked)
         => TryGetScope(_instanceScopes, instanceAddress, out instanceScope, out isTracked);
 
-    public bool RemoveRootHandle(nint resourceHandleAddress, Guid ownerId)
-        => RemoveRootScope(_handleScopes, resourceHandleAddress, ownerId);
-
-    public bool RemoveRootInstance(nint instanceAddress, Guid ownerId)
-        => RemoveRootScope(_instanceScopes, instanceAddress, ownerId);
-
     public bool RemoveTrackedHandle(nint resourceHandleAddress, string reason = "removed")
-        => RemoveTrackedScope(_handleScopes, resourceHandleAddress, reason);
+        => RemoveTrackedScope(ObjectResourceRegistrationKind.Handle, resourceHandleAddress, reason);
 
     public bool RemoveTrackedInstance(nint instanceAddress, string reason = "removed")
-        => RemoveTrackedScope(_instanceScopes, instanceAddress, reason);
+        => RemoveTrackedScope(ObjectResourceRegistrationKind.Instance, instanceAddress, reason);
 
     public void Dispose()
     {
@@ -296,13 +333,21 @@ internal sealed class ObjectResourceTracker : IDisposable
         }
     }
 
-    private bool RegisterOrUpdateRootScope(
-        Dictionary<nint, TrackedResourceScopes> scopesByAddress,
+    private Dictionary<nint, TrackedResourceScopes> ScopesFor(ObjectResourceRegistrationKind kind)
+        => kind switch
+        {
+            ObjectResourceRegistrationKind.Handle => _handleScopes,
+            ObjectResourceRegistrationKind.Instance => _instanceScopes,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+        };
+
+    public bool RegisterOrUpdateRootScope(
+        ObjectResourceRegistrationKind kind,
         nint address,
         Guid ownerId,
         ObjectResourceScope scope)
     {
-        ValidateRegistration(address, scope);
+        ValidateArguments(address, scope);
         if (ownerId == Guid.Empty)
         {
             throw new ArgumentException("root scope owner id must not be empty", nameof(ownerId));
@@ -310,16 +355,9 @@ internal sealed class ObjectResourceTracker : IDisposable
 
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();
 
-        if (!TryValidateRegistrationPath(address, ownerId, scope))
-        {
+        var scopesByAddress = ScopesFor(kind);
+        if (!TryValidateRegistration(kind, address, ownerId, ref scope))
             return false;
-        }
-
-        if (ReferenceEquals(scopesByAddress, _handleScopes)
-         && !TryValidateHandleScope(address, ownerId, ref scope))
-        {
-            return false;
-        }
 
         lock (_lock)
         {
@@ -329,109 +367,73 @@ internal sealed class ObjectResourceTracker : IDisposable
             }
 
             TrackedResourceScopes trackedScopes = GetOrAddTrackedScopes(scopesByAddress, address);
-            string kind = ReferenceEquals(scopesByAddress, _handleScopes) ? "root handle" : "root instance";
             bool hadScope = trackedScopes.RootScopes.TryGetValue(ownerId, out ObjectResourceScope previousScope);
-            bool changed;
             bool retained = TryRetainScope(trackedScopes, scope, out ObjectResourceScope retainedScope);
 
             if (retained)
             {
-                trackedScopes.RootScopes[ownerId] = retainedScope;
-                changed = !hadScope || previousScope != retainedScope;
-                if (changed)
-                {
-                    if (hadScope)
-                    {
-                        LogRegistration("replaced", kind, address, ownerId, previousScope);
-                    }
+                if (hadScope && previousScope == retainedScope)
+                    return true;
 
-                    LogRegistration("registered", kind, address, ownerId, retainedScope);
-                }
+                trackedScopes.RootScopes[ownerId] = retainedScope;
+
+                if (hadScope)
+                    LogRegistration("replaced", kind, address, ownerId, previousScope);
+
+                LogRegistration("registered", kind, address, ownerId, retainedScope);
             }
             else
             {
-                changed = trackedScopes.RootScopes.Remove(ownerId);
-                ObjectResourceLog.Write(() => _logger.LogWarning("object resource registration rejected; reason=collection generation unavailable, ambiguous or mismatched; address=0x{Address:X}; owner={OwnerId}; collection={CollectionId}; generation={ResourceScopeId}; path={Path}",
-                    (ulong)address, ownerId, scope.ResourceCollectionId, scope.ResourceScopeId, scope.ResolvedPath));
-                if (changed)
-                {
+                RejectRegistration(address, ownerId, scope, string.Empty, "collection generation unavailable, ambiguous or mismatched");
+
+                if (trackedScopes.RootScopes.Remove(ownerId))
                     LogRegistration("removed", kind, address, ownerId, previousScope);
-                }
+
+                RemoveAddressIfEmpty(scopesByAddress, address, trackedScopes);
             }
 
-            ReleaseUnusedScopes(trackedScopes);
-            RemoveAddressIfEmpty(scopesByAddress, address, trackedScopes);
-            if (changed)
-            {
+            if (hadScope && previousScope.ResourceScopeId != retainedScope.ResourceScopeId)
+                trackedScopes.ReleaseIfUnused(previousScope.ResourceScopeId);
+
+            if ((retained || hadScope) && !trackedScopes.TryResolve(out _))
                 LogScopeConflict(address, trackedScopes);
-            }
 
             return retained;
         }
     }
 
-    private unsafe bool TryValidateHandleScope(nint address, Guid ownerId, ref ObjectResourceScope scope)
-    {
-        if (!ObjectResourcePathEncoding.TryReadHandlePath((ResourceHandle*)address, out string handlePath))
-        {
-            return true;
-        }
-
-        string reason;
-
-        if (ObjectScopedResourcePathUtility.IsForeignScopedPath(handlePath))
-        {
-            reason = "foreign private path";
-        }
-        else if (ObjectScopedResourcePathUtility.IsObjectScopedPath(handlePath))
-        {
-            if (!ObjectScopedResourcePathUtility.TryParse(handlePath, out ObjectScopedResourcePath scopedPath))
-            {
-                reason = "malformed private path";
-            }
-            else if (scope.ResourceScopeId != 0 && scope.ResourceScopeId != scopedPath.ResourceScopeId)
-            {
-                reason = "generation mismatch";
-            }
-            else if (!_collectionStore.TryGetCollectionByResourceScopeId(scopedPath.ResourceScopeId, out ObjectCollectionResolveData? collection)
-                  || !string.Equals(collection.CollectionId, scope.ResourceCollectionId, StringComparison.OrdinalIgnoreCase))
-            {
-                reason = "collection unavailable or mismatched";
-            }
-            else
-            {
-                if (scope.ResourceScopeId == 0)
-                {
-                    scope = new ObjectResourceScope(scope.ResourceCollectionId, scope.ResolvedPath, scopedPath.ResourceScopeId);
-                }
-
-                if (scope.MatchesPath(handlePath))
-                {
-                    return true;
-                }
-
-                reason = "path mismatch";
-            }
-        }
-        else
-        {
-            if (scope.MatchesPath(handlePath))
-            {
-                return true;
-            }
-
-            reason = "path mismatch";
-        }
-
-        return RejectRegistration(address, ownerId, scope, handlePath, reason);
-    }
-
-    private bool TryValidateRegistrationPath(nint address, Guid ownerId, ObjectResourceScope scope)
+    private unsafe bool TryValidateRegistration(ObjectResourceRegistrationKind kind, nint address, Guid ownerId, ref ObjectResourceScope scope)
     {
         if (ObjectScopedResourcePathUtility.Create(0, scope.ResolvedPath).Length == 0)
-        {
             return RejectRegistration(address, ownerId, scope, string.Empty, "invalid registration path");
-        }
+
+        if (kind != ObjectResourceRegistrationKind.Handle)
+            return true;
+
+        if (!ObjectResourcePathEncoding.TryReadHandlePath((ResourceHandle*)address, out string handlePath))
+            return true;
+
+        if (ObjectScopedResourcePathUtility.IsForeignScopedPath(handlePath))
+            return RejectRegistration(address, ownerId, scope, handlePath, "foreign private path");
+
+        if (!ObjectScopedResourcePathUtility.IsObjectScopedPath(handlePath))
+            return scope.MatchesPath(handlePath) || RejectRegistration(address, ownerId, scope, handlePath, "path mismatch");
+
+        if (!ObjectScopedResourcePathUtility.TryParse(handlePath, out var scopedPath))
+            return RejectRegistration(address, ownerId, scope, handlePath, "malformed private path");
+
+        if (scope.ResourceScopeId != 0 && scope.ResourceScopeId != scopedPath.ResourceScopeId)
+            return RejectRegistration(address, ownerId, scope, handlePath, "generation mismatch");
+
+        if (!_collectionStore.TryGetCollectionByResourceScopeId(scopedPath.ResourceScopeId, out var collection)
+            || !scope.MatchesCollection(collection.CollectionId))
+            return RejectRegistration(address, ownerId, scope, handlePath, "collection unavailable or mismatched");
+
+        if (scope.ResourceScopeId == 0)
+            scope = ObjectResourceScope.FromCollection(collection, scope.ResolvedPath);
+
+        if (!scope.MatchesPath(scopedPath))
+            return RejectRegistration(address, ownerId, scope, handlePath, "path mismatch");
 
         return true;
     }
@@ -451,74 +453,48 @@ internal sealed class ObjectResourceTracker : IDisposable
         if (resourceScopeId == 0)
         {
             // root registration follows the generation already returned by the native loader
-            foreach (ObjectResourceScope redirectedScope in trackedScopes.RedirectedScopes)
+            foreach (var redirected in trackedScopes.RedirectedScopes)
             {
-                if (!string.Equals(redirectedScope.ResourceCollectionId, scope.ResourceCollectionId, StringComparison.OrdinalIgnoreCase)
-                 || !string.Equals(redirectedScope.ResolvedPath, scope.ResolvedPath, StringComparison.OrdinalIgnoreCase))
-                {
+                if (!scope.MatchesResource(redirected))
                     continue;
-                }
 
-                if (resourceScopeId != 0 && resourceScopeId != redirectedScope.ResourceScopeId)
-                {
+                if (resourceScopeId != 0 && resourceScopeId != redirected.ResourceScopeId)
                     return false;
-                }
 
-                resourceScopeId = redirectedScope.ResourceScopeId;
+                resourceScopeId = redirected.ResourceScopeId;
             }
+
+            if (resourceScopeId == 0 && _loadScope.TryReadActiveCollection(out var active) && scope.MatchesCollection(active.CollectionId))
+                resourceScopeId = active.ResourceScopeId;
         }
 
-        if (resourceScopeId == 0
-         && _loadScope.TryReadActiveCollection(out ObjectCollectionResolveData activeCollection)
-         && string.Equals(activeCollection.CollectionId, scope.ResourceCollectionId, StringComparison.OrdinalIgnoreCase))
-        {
-            resourceScopeId = activeCollection.ResourceScopeId;
-        }
-
-        if (!trackedScopes.Leases.TryGetValue(resourceScopeId, out ObjectResourceCollectionLease? lease))
+        bool acquired = !trackedScopes.Leases.TryGetValue(resourceScopeId, out var lease);
+        if (acquired)
         {
             lease = resourceScopeId == 0
                 ? _collectionStore.AcquireCollection(scope.ResourceCollectionId)
                 : _collectionStore.AcquireResourceScope(resourceScopeId);
-            if (lease is null)
-            {
-                return false;
-            }
-
-            if (!string.Equals(lease.Snapshot.CollectionId, scope.ResourceCollectionId, StringComparison.OrdinalIgnoreCase))
-            {
-                lease.Dispose();
-                return false;
-            }
-
-            resourceScopeId = lease.Snapshot.ResourceScopeId;
-            if (!trackedScopes.Leases.TryAdd(resourceScopeId, lease))
-            {
-                lease.Dispose();
-            }
         }
-        else if (!string.Equals(lease.Snapshot.CollectionId, scope.ResourceCollectionId, StringComparison.OrdinalIgnoreCase))
+
+        if (lease == null)
+            return false;
+
+        if (!scope.MatchesCollection(lease.Snapshot.CollectionId))
         {
+            if (acquired)
+                lease.Dispose();
+
             return false;
         }
 
-        retainedScope = new ObjectResourceScope(scope.ResourceCollectionId, scope.ResolvedPath, resourceScopeId);
+        resourceScopeId = lease.Snapshot.ResourceScopeId;
+        if (acquired && !trackedScopes.Leases.TryAdd(resourceScopeId, lease))
+            lease.Dispose();
+
+        retainedScope = scope.ResourceScopeId == resourceScopeId
+            ? scope
+            : new ObjectResourceScope(scope.ResourceCollectionId, scope.ResolvedPath, resourceScopeId);
         return true;
-    }
-
-    private static void ReleaseUnusedScopes(TrackedResourceScopes trackedScopes)
-    {
-        foreach (long scopeId in trackedScopes.Leases.Keys.ToArray())
-        {
-            if (trackedScopes.RootScopes.Values.Any(scope => scope.ResourceScopeId == scopeId)
-             || trackedScopes.RedirectedScopes.Any(scope => scope.ResourceScopeId == scopeId))
-            {
-                continue;
-            }
-
-            trackedScopes.Leases.Remove(scopeId, out ObjectResourceCollectionLease? lease);
-            lease!.Dispose();
-        }
     }
 
     private bool TryGetScope(
@@ -536,11 +512,11 @@ internal sealed class ObjectResourceTracker : IDisposable
                 return false;
             }
 
-            return TryResolveSingleScope(trackedScopes!, out scope);
+            return trackedScopes!.TryResolve(out scope);
         }
     }
 
-    private bool RemoveRootScope(Dictionary<nint, TrackedResourceScopes> scopesByAddress, nint address, Guid ownerId)
+    public bool RemoveRootScope(ObjectResourceRegistrationKind kind, nint address, Guid ownerId)
     {
         if (address == nint.Zero || ownerId == Guid.Empty)
         {
@@ -550,24 +526,23 @@ internal sealed class ObjectResourceTracker : IDisposable
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();
         lock (_lock)
         {
+            var scopesByAddress = ScopesFor(kind);
             if (!scopesByAddress.TryGetValue(address, out TrackedResourceScopes? trackedScopes))
             {
                 return false;
             }
 
-            bool removed = trackedScopes.RootScopes.Remove(ownerId, out ObjectResourceScope scope);
-            if (removed)
-            {
-                LogRegistration("removed", ReferenceEquals(scopesByAddress, _handleScopes) ? "root handle" : "root instance", address, ownerId, scope);
-            }
+            if (!trackedScopes.RootScopes.Remove(ownerId, out ObjectResourceScope scope))
+                return false;
 
-            ReleaseUnusedScopes(trackedScopes);
+            LogRegistration("removed", kind, address, ownerId, scope);
+            trackedScopes.ReleaseIfUnused(scope.ResourceScopeId);
             RemoveAddressIfEmpty(scopesByAddress, address, trackedScopes);
-            return removed;
+            return true;
         }
     }
 
-    private bool RemoveTrackedScope(Dictionary<nint, TrackedResourceScopes> scopesByAddress, nint address, string reason)
+    private bool RemoveTrackedScope(ObjectResourceRegistrationKind kind, nint address, string reason)
     {
         if (address == nint.Zero)
         {
@@ -577,17 +552,16 @@ internal sealed class ObjectResourceTracker : IDisposable
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();
         lock (_lock)
         {
-            if (!scopesByAddress.Remove(address, out TrackedResourceScopes? trackedScopes))
+            if (!ScopesFor(kind).Remove(address, out TrackedResourceScopes? trackedScopes))
             {
                 return false;
             }
 
-            string kind = ReferenceEquals(scopesByAddress, _handleScopes) ? "handle" : "instance";
             int rootCount = trackedScopes.RootScopes.Count;
             int redirectCount = trackedScopes.RedirectedScopes.Count;
             string generations = string.Join(",", trackedScopes.Leases.Keys);
             ObjectResourceLog.Write(() => _logger.LogDebug("object resource tracking removed; reason={Reason}; kind={Kind}; address=0x{Address:X}; roots={RootCount}; redirects={RedirectCount}; generations={Generations}",
-                reason, kind, (ulong)address, rootCount, redirectCount, generations));
+                reason, kind == ObjectResourceRegistrationKind.Handle ? "handle" : "instance", (ulong)address, rootCount, redirectCount, generations));
             trackedScopes.Dispose();
             return true;
         }
@@ -618,72 +592,31 @@ internal sealed class ObjectResourceTracker : IDisposable
         return trackedScopes;
     }
 
-    private static void ValidateRegistration(nint address, ObjectResourceScope scope)
+    private static void ValidateArguments(nint address, ObjectResourceScope scope)
     {
         if (address == nint.Zero)
         {
             throw new ArgumentException("resource scope address must not be zero", nameof(address));
         }
 
-        if (string.IsNullOrEmpty(scope.ResourceCollectionId) || string.IsNullOrEmpty(scope.ResolvedPath))
+        if (!scope.IsScoped || string.IsNullOrEmpty(scope.ResolvedPath))
         {
-            throw new ArgumentException("tracked resource scope must include collection id and resolved path", nameof(scope));
+            throw new ArgumentException("tracked resource scope must include a generation or collection id and a resolved path", nameof(scope));
         }
     }
 
-    private static bool TryResolveSingleScope(
-        TrackedResourceScopes trackedScopes,
-        out ObjectResourceScope resolvedScope)
-    {
-        resolvedScope = default;
-        bool hasScope = false;
-        foreach (ObjectResourceScope scope in trackedScopes.RootScopes.Values)
-        {
-            if (!TryAcceptScope(scope, ref resolvedScope, ref hasScope))
-            {
-                return false;
-            }
-        }
-
-        foreach (ObjectResourceScope scope in trackedScopes.RedirectedScopes)
-        {
-            if (!TryAcceptScope(scope, ref resolvedScope, ref hasScope))
-            {
-                return false;
-            }
-        }
-
-        return hasScope;
-    }
-
-    private static bool TryAcceptScope(
-        ObjectResourceScope scope,
-        ref ObjectResourceScope currentScope,
-        ref bool hasScope)
-    {
-        if (!hasScope)
-        {
-            currentScope = scope;
-            hasScope = true;
-            return true;
-        }
-
-        if (currentScope == scope)
-        {
-            return true;
-        }
-
-        currentScope = default;
-        return false;
-    }
-
-    private void LogRegistration(string action, string kind, nint address, Guid ownerId, ObjectResourceScope scope)
+    private void LogRegistration(string action, ObjectResourceRegistrationKind kind, nint address, Guid ownerId, ObjectResourceScope scope)
         => ObjectResourceLog.Write(() => _logger.LogDebug("object resource registration {Action}; kind={Kind}; address=0x{Address:X}; owner={OwnerId}; collection={CollectionId}; generation={ResourceScopeId}; path={Path}",
-            action, kind, (ulong)address, ownerId, scope.ResourceCollectionId, scope.ResourceScopeId, scope.ResolvedPath));
+            action, kind switch
+            {
+                ObjectResourceRegistrationKind.Instance => "root instance",
+                _ when ownerId == Guid.Empty => "handle",
+                _ => "root handle",
+            }, (ulong)address, ownerId, scope.ResourceCollectionId, scope.ResourceScopeId, scope.ResolvedPath));
 
     private void LogScopeConflict(nint address, TrackedResourceScopes scopes)
     {
-        if (!TryResolveSingleScope(scopes, out _) && scopes.RootScopes.Count + scopes.RedirectedScopes.Count > 0)
+        if (scopes.RootScopes.Count + scopes.RedirectedScopes.Count > 0)
         {
             string roots = string.Join("; ", scopes.RootScopes);
             string redirects = string.Join("; ", scopes.RedirectedScopes);

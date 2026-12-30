@@ -33,9 +33,6 @@ namespace Intoner.Objects.Catalog
             return false;
         }
 
-        internal static bool IsPlacementFileName(ReadOnlySpan<char> path)
-            => GameAssetPathRules.ClassifyNormalizedFilePath(path) is GameAssetFileKind.Mdl or GameAssetFileKind.Sgb or GameAssetFileKind.Avfx;
-
         internal bool MatchesRemainingTokens(string field)
         {
             for (int i = 1; i < Tokens.Length; ++i)
@@ -243,7 +240,7 @@ namespace Intoner.Objects.Catalog
             {
                 ExactName = SearchTermUtility.NormalizeWords(text),
                 DirectoryIdentifier = path.Contains('_') && !ContainsWhiteSpace(path) ? path : null,
-                FileName = IsPlacementFileName(path) ? path : null,
+                FileName = ObjectAssetPathRules.IsPlacementFileName(path) ? path : null,
             };
         }
     }

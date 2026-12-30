@@ -42,9 +42,8 @@ internal sealed class SelectionAxisEditor<TItem> where TItem : ObjectSceneItemSn
 
         public void Apply(float value, InspectorAxisAction action) => apply(axis, value, action);
 
-        public string FormatDelta()
-            => initial is { } start ? (start + Delta).ToString("0.###", CultureInfo.InvariantCulture)
-                : Delta.ToString("+0.###;-0.###;0", CultureInfo.InvariantCulture);
+        public string Preview(FloatDragFormat format)
+            => initial is { } start ? format.FormatValue(start + Delta) : format.FormatDelta(Delta);
 
         public void BeginTyping()
         {
@@ -97,7 +96,7 @@ internal sealed class SelectionAxisEditor<TItem> where TItem : ObjectSceneItemSn
 
             float? first = values[axis];
             float delta = edit?.RawDelta ?? 0f;
-            string display = edit is { Moved: true } ? edit.FormatDelta() : first?.ToString("0.###", CultureInfo.InvariantCulture) ?? string.Empty;
+            string display = edit is { Moved: true } ? edit.Preview(drag.Format) : drag.Format.FormatValue(first);
             bool moved = ImGui.DragFloat("##axis", ref delta, drag.Speed, 0, 0, display, ImGuiSliderFlags.NoInput);
             if (display.Length == 0)
                 EditorFieldFrame.DrawMixedInput();

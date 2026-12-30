@@ -51,7 +51,6 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
     private readonly ILogger _lightLogger;
     private readonly ILogger<ObjectRuntimeFactory> _logger;
     private readonly IFramework _framework;
-    private readonly IDataManager _gameData;
     private readonly ObjectNativeBindings _nativeBindings;
     private readonly ObjectLayoutService _layouts;
     private readonly FurnitureMaterialService _materials;
@@ -68,7 +67,6 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
     public ObjectRuntimeFactory(
         ILoggerFactory loggerFactory,
         IFramework framework,
-        IDataManager gameData,
         ObjectNativeBindings nativeBindings,
         ObjectLayoutService layouts,
         FurnitureMaterialService materials,
@@ -83,7 +81,6 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
         ObjectFrameworkDiagnostics frameworkDiagnostics)
     {
         _framework = framework;
-        _gameData = gameData;
         _nativeBindings = nativeBindings;
         _layouts = layouts;
         _materials = materials;
@@ -201,7 +198,7 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                 bgObject,
                 _nativeBindings.BgObjects,
                 _resourceTracker,
-                resolvedResource.ToResourceScope(),
+                resolvedResource.Scope,
                 _resourceLoader,
                 _cameraCollision,
                 collisionRevision),
@@ -291,7 +288,7 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                 throw new InvalidOperationException("furniture ownership was not initialized");
             }
 
-            native.BindResources(_resourceTracker, resolvedResource.ToResourceScope());
+            native.BindResources(_resourceTracker, resolvedResource.Scope);
             handedOff = true;
             return FinalizeRuntimeCreate(
                 () => new FurnitureObjectRuntime(
@@ -423,7 +420,7 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                 snapshot with { Model = new VfxModel { VfxPath = vfxModel.VfxPath, SoundEnabled = vfxModel.SoundEnabled } },
                 vfxObject,
                 sound,
-                resolvedResource.ToResourceScope(),
+                resolvedResource.Scope,
                 _nativeBindings.Vfx,
                 _resourceTracker),
             () => DrawObjectRuntime.DestroyNative((DrawObject*)vfxObject),
@@ -484,7 +481,7 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                 "created {ObjectType} 0x{Address:X} using path {Path}",
                 objectType,
                 (ulong)address,
-                resolvedResource.ResolvedPath);
+                resolvedResource.Scope.ResolvedPath);
             return;
         }
 
@@ -492,13 +489,13 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
             "created {ObjectType} 0x{Address:X} using redirected path {ResolvedPath} from {RequestedPath} in collection {CollectionId}",
             objectType,
             (ulong)address,
-            resolvedResource.ResolvedPath,
+            resolvedResource.Scope.ResolvedPath,
             resolvedResource.RequestedPath,
-            resolvedResource.ResourceCollectionId);
+            resolvedResource.Scope.ResourceCollectionId);
     }
 
     private ObjectRootCacheIsolationScope EnterVfxCacheIsolationScope(ObjectResolvedRootPath resolvedResource)
-        => resolvedResource.ResourceCollectionId.Length == 0
+        => !resolvedResource.Scope.IsScoped
             && resolvedResource.ResolvedPathKind == ObjectResolvedPathKind.GamePath
             && GameAssetPathRules.IsFileKind(resolvedResource.CreatePath, GameAssetFileKind.Avfx)
             ? _resourceLoader.EnterRootCacheIsolation(resolvedResource.CreatePath)
@@ -514,9 +511,9 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
     {
         resolvedResource = _pathResolver.ResolveRootPath(kind, requestedPath, collection);
         logger.LogDebug("object root path resolved; collection={CollectionId}; requested={RequestedPath}; resolved={ResolvedPath}; resolvedKind={ResolvedKind}; status={Status}",
-            resolvedResource.ResourceCollectionId, resolvedResource.RequestedPath,
-            resolvedResource.ResolvedPath, resolvedResource.ResolvedPathKind, resolvedResource.Status);
-        if (ObjectResourcePathUtility.Exists(_gameData, resolvedResource))
+            resolvedResource.Scope.ResourceCollectionId, resolvedResource.RequestedPath,
+            resolvedResource.Scope.ResolvedPath, resolvedResource.ResolvedPathKind, resolvedResource.Status);
+        if (resolvedResource.IsReady)
         {
             failure = default;
             return true;
@@ -531,13 +528,13 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
         };
 
-        if (!resolvedResource.IsReady)
+        if (resolvedResource.Status != ObjectResolvedRootPathStatus.MissingAsset)
         {
             logger.LogDebug(
                 "{ObjectType} create rejected {PathLabel} {Path} with status {Status}",
                 objectType,
                 pathLabel,
-                resolvedResource.ResolvedPath,
+                resolvedResource.Scope.ResolvedPath,
                 resolvedResource.Status);
         }
         else
@@ -546,29 +543,20 @@ internal sealed unsafe class ObjectRuntimeFactory : IObjectRuntimeFactory
                 "{ObjectType} create rejected missing {PathLabel} {Path}",
                 objectType,
                 pathLabel,
-                resolvedResource.ResolvedPath);
+                resolvedResource.Scope.ResolvedPath);
         }
 
-        failure = ObjectRuntimeCreateResult.Failed(ResolveRootResourceFailureCode(resolvedResource));
-        return false;
-    }
-
-    private static string ResolveRootResourceFailureCode(ObjectResolvedRootPath resolvedResource)
-    {
-        if (!resolvedResource.IsReady)
+        failure = ObjectRuntimeCreateResult.Failed(resolvedResource.Status switch
         {
-            return resolvedResource.Status switch
-            {
-                ObjectResolvedRootPathStatus.ResourceHooksUnavailable => ObjectRuntimeFailureCodes.ResourceHooksUnavailable,
-                ObjectResolvedRootPathStatus.InvalidRedirectKind => ObjectRuntimeFailureCodes.InvalidRedirectKind,
-                ObjectResolvedRootPathStatus.UnsupportedLocalFile => ObjectRuntimeFailureCodes.UnsupportedLocalFile,
-                ObjectResolvedRootPathStatus.UnsupportedMemoryResource => ObjectRuntimeFailureCodes.UnsupportedMemoryResource,
-                _ => ObjectRuntimeFailureCodes.CreateFailed,
-            };
-        }
-
-        return resolvedResource.Redirected
-            ? ObjectRuntimeFailureCodes.MissingRedirectAsset
-            : ObjectRuntimeFailureCodes.MissingAsset;
+            ObjectResolvedRootPathStatus.ResourceHooksUnavailable => ObjectRuntimeFailureCodes.ResourceHooksUnavailable,
+            ObjectResolvedRootPathStatus.InvalidRedirectKind => ObjectRuntimeFailureCodes.InvalidRedirectKind,
+            ObjectResolvedRootPathStatus.UnsupportedLocalFile => ObjectRuntimeFailureCodes.UnsupportedLocalFile,
+            ObjectResolvedRootPathStatus.UnsupportedMemoryResource => ObjectRuntimeFailureCodes.UnsupportedMemoryResource,
+            ObjectResolvedRootPathStatus.MissingAsset => resolvedResource.Redirected
+                ? ObjectRuntimeFailureCodes.MissingRedirectAsset
+                : ObjectRuntimeFailureCodes.MissingAsset,
+            _ => ObjectRuntimeFailureCodes.CreateFailed,
+        });
+        return false;
     }
 }

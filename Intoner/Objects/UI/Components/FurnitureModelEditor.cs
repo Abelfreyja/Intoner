@@ -1,6 +1,6 @@
-using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility.Raii;
+using Intoner.Objects.Assets;
 using Intoner.Objects.Catalog;
 using Intoner.Objects.Interop;
 using Intoner.Objects.Models;
@@ -11,13 +11,12 @@ namespace Intoner.Objects.UI.Components;
 internal sealed class FurnitureModelEditor(
     IFurnitureStainService stains,
     FurnitureMaterialService materials,
-    EditorAssetSoundQuery sound,
+    EditorAssetFeatureQuery assets,
     ObjectLayoutService layouts,
     UiSharedService ui)
 {
-    private static readonly ModelScalarProperty<FurnitureModel> TransparencyProperty = new(
-        new("Transparency", "FurnitureTransparency", "Change Furniture Transparency", static model => model.Transparency,
-            static (model, value) => model with { Transparency = value }), 0f, 1f);
+    private static readonly ModelScalarProperty<FurnitureModel> TransparencyProperty =
+        MaterialPropertyRows<FurnitureModel>.Transparency(ObjectKind.Furniture);
 
     private static readonly ModelProperty<FurnitureModel, ObjectOutlineColor> OutlineProperty = new(
         "Outline Color", "FurnitureOutlineColor", "Change Furniture Outline Color", static model => model.OutlineColor,
@@ -92,12 +91,14 @@ internal sealed class FurnitureModelEditor(
             }
         }
 
-        if (sound.HasSound(rows.Model.SharedGroupPath, source?.CollectionId ?? string.Empty))
+        AssetFeatures features = assets.Get(rows.Model.SharedGroupPath, source?.CollectionId ?? string.Empty);
+        MaterialPropertyRows<FurnitureModel>.Draw(rows, features);
+        if (features.Sound == true)
             rows.Toggle(SoundProperty);
         rows.Toggle(CameraCollisionProperty);
     }
 
-    public void DrawSelection(SelectionModelRows<FurnitureModel> models, SelectionModelRows<FurnitureModel>? audible)
+    public void DrawSelection(SelectionModelRows<FurnitureModel> models)
     {
         DrawSurface(models);
 
@@ -126,7 +127,9 @@ internal sealed class FurnitureModelEditor(
             }
         }
 
-        audible?.Toggle(SoundProperty);
+        var features = assets.ForSelection();
+        MaterialPropertyRows<FurnitureModel>.DrawSelection(models, features);
+        models.Matching(features, static (item, read) => read(item).Sound == true)?.Toggle(SoundProperty);
         models.Toggle(CameraCollisionProperty);
     }
 

@@ -1,4 +1,5 @@
 using Dalamud.Interface.Utility.Raii;
+using Intoner.Objects.Assets;
 using Intoner.Objects.Catalog;
 using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
@@ -12,20 +13,16 @@ namespace Intoner.Objects.UI.Components;
 internal sealed class InspectorModelEditor(
     FurnitureModelEditor furnitureEditor,
     ObjectEditorCatalog catalogInfo,
-    EditorAssetSoundQuery assetSound,
+    EditorAssetFeatureQuery assets,
     EditorSceneState sceneState,
     IHistoryCoordinator history)
 {
-    private readonly Dictionary<(string Path, string CollectionId), bool> _soundByAsset = [];
     private readonly SelectionPropertyRows<ObjectSnapshot> _rows = new();
 
     public EditorColorField Colors => _rows.Colors;
 
     public void Reset()
-    {
-        _rows.Reset();
-        _soundByAsset.Clear();
-    }
+        => _rows.Reset();
 
     public void DrawSingle(ObjectSnapshot snapshot)
     {
@@ -42,14 +39,15 @@ internal sealed class InspectorModelEditor(
             {
                 ModelPropertyEditor<BgObjectModel> rows = EditModel(snapshot, ref bgObject);
                 rows.Path(catalogInfo.BgObjectPath);
-                ObjectModelEditor.DrawBgObjectRows(rows, catalogInfo.ResolveBgObjectCatalogInfo(bgObject.ModelPath));
+                ObjectModelEditor.DrawBgObjectRows(rows, catalogInfo.ResolveBgObjectCatalogInfo(bgObject.ModelPath),
+                    assets.Get(bgObject.ModelPath, snapshot.CollectionId));
                 break;
             }
             case VfxModel vfx:
             {
                 ModelPropertyEditor<VfxModel> rows = EditModel(snapshot, ref vfx);
                 rows.Path(catalogInfo.VfxPath);
-                ObjectModelEditor.DrawVfxRows(rows, catalogInfo.CanLoopVfx(vfx.VfxPath), assetSound.HasSound(vfx.VfxPath, snapshot.CollectionId));
+                ObjectModelEditor.DrawVfxRows(rows, catalogInfo.CanLoopVfx(vfx.VfxPath), assets.Get(vfx.VfxPath, snapshot.CollectionId).Sound == true);
                 break;
             }
             case LightModel light:
@@ -66,7 +64,7 @@ internal sealed class InspectorModelEditor(
             case FurnitureModel:
                 SelectionModelRows<FurnitureModel> rows = new(selection, _rows);
                 rows.AssetPath(catalogInfo.FurniturePath, ObjectRootPathKind.FurnitureSharedGroup);
-                furnitureEditor.DrawSelection(rows, WithSound(rows));
+                furnitureEditor.DrawSelection(rows);
                 break;
             case BgObjectModel:
                 DrawBgObject(new(selection, _rows));
@@ -96,6 +94,7 @@ internal sealed class InspectorModelEditor(
     {
         models.AssetPath(catalogInfo.BgObjectPath, ObjectRootPathKind.BgModel);
         ObjectModelEditor.DrawBgSurface(models);
+        MaterialPropertyRows<BgObjectModel>.DrawSelection(models, assets.ForSelection());
 
         bool sharedPath = models.TryGet(static model => model.ModelPath, out string path, StringComparer.OrdinalIgnoreCase);
         ObjectCatalogBgObjectInfo? sharedInfo = sharedPath ? catalogInfo.ResolveBgObjectCatalogInfo(path) : null;
@@ -123,7 +122,7 @@ internal sealed class InspectorModelEditor(
     {
         var path = catalogInfo.VfxPath;
         models.AssetPath(path, ObjectRootPathKind.Vfx);
-        var audible = WithSound(models);
+        var audible = models.Matching(assets.ForSelection(), static (item, read) => read(item).Sound == true);
         SelectionModelRows<VfxModel>? loopable;
         if (models.TryGet(path.Read, out string vfxPath, StringComparer.OrdinalIgnoreCase))
             loopable = catalogInfo.CanLoopVfx(vfxPath) ? models : null;
@@ -131,24 +130,5 @@ internal sealed class InspectorModelEditor(
             loopable = models.MatchingModels(model => catalogInfo.CanLoopVfx(path.Read(model)));
 
         ObjectModelEditor.DrawVfxRows(models, audible, loopable);
-    }
-
-    private SelectionModelRows<TModel>? WithSound<TModel>(SelectionModelRows<TModel> models)
-        where TModel : ObjectData
-    {
-        assetSound.PublishCompletedLookup();
-        _soundByAsset.Clear();
-        return models.Matching(item =>
-        {
-            (string Path, string CollectionId) key = (item.Model.RootResourcePath, item.CollectionId);
-
-            if (!_soundByAsset.TryGetValue(key, out bool hasSound))
-            {
-                hasSound = assetSound.HasSoundFromCurrentResults(key.Path, key.CollectionId);
-                _soundByAsset.Add(key, hasSound);
-            }
-
-            return hasSound;
-        });
     }
 }

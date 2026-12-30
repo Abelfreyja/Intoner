@@ -17,17 +17,10 @@ internal static class ObjectMaterialPathUtility
             return AssetDependencyPaths.Empty;
         }
 
-        using ObjectAssetFileData file = source.Kind switch
-        {
-            ObjectResolvedPathKind.GamePath => gameData.ReadModelMetadata(source.Path, cancellationToken),
-            ObjectResolvedPathKind.LocalFile => ModelFileReader.ReadLocalMetadata(source.Path, cancellationToken),
-            _ => default,
-        };
-        PenumbraMdlFile? model = ModelFileReader.ReadMetadata(file.Data.GetValueOrDefault());
-        cancellationToken.ThrowIfCancellationRequested();
+        var (model, complete) = ModelFileReader.ReadResolvedMetadata(gameData, source, cancellationToken);
         return model is not null
-            ? CollectModelMaterialPaths(modelPath, model, gameData.FileExists, cancellationToken, materialVariants).WithReadStatus(file.IsComplete)
-            : new([], file.Data is null && file.IsComplete && materialVariants is not { Count: > 0 });
+            ? CollectModelMaterialPaths(modelPath, model, gameData.FileExists, cancellationToken, materialVariants).WithReadStatus(complete)
+            : new([], complete && materialVariants is not { Count: > 0 });
     }
 
     public static AssetDependencyPaths CollectMaterialDependencyPaths(
@@ -43,11 +36,36 @@ internal static class ObjectMaterialPathUtility
             return AssetDependencyPaths.Empty;
         }
 
-        using ObjectAssetFileData file = ObjectAssetFileUtility.ReadResolvedFile(gameData, materialPath, cancellationToken);
-        PenumbraMtrlFile? material = TryLoadMaterial(file.Data.GetValueOrDefault().Span, cancellationToken);
-        return material is not null
-            ? CollectMaterialDependencyPaths(material, cancellationToken).WithReadStatus(file.IsComplete)
-            : new([], file.Data is null && file.IsComplete);
+        var (material, complete) = MaterialFile.Read(gameData, materialPath, cancellationToken);
+        return material is null
+            ? new([], complete)
+            : CollectMaterialDependencyPaths(material, cancellationToken).WithReadStatus(complete);
+    }
+
+    public static AssetDependencyPaths ReadStaticMaterialPaths(IObjectAssetFiles gameData, ObjectResolvedPath source, CancellationToken cancellationToken)
+    {
+        var (model, complete) = ModelFileReader.ReadResolvedMetadata(gameData, source, cancellationToken);
+
+        if (model is null)
+            return AssetDependencyPaths.Incomplete;
+
+        List<string> paths = new(model.Materials.Length);
+        for (int slot = 0; slot < model.Materials.Length; ++slot)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if ((model.Flags3 & 2) != 0 && slot == model.BgChangeMaterialIndex)
+                continue;
+
+            string path = ObjectResolvedPath.FromGamePath(model.Materials[slot]).Path;
+
+            if (GameAssetPathRules.IsFileKind(path, GameAssetFileKind.Mtrl) && path.Contains('/'))
+                paths.Add(path);
+            else
+                complete = false;
+        }
+
+        return new(paths, complete);
     }
 
     /// <summary> resolves material paths from an already parsed model </summary>
@@ -129,29 +147,6 @@ internal static class ObjectMaterialPathUtility
         }
 
         return new(dependencyPaths);
-    }
-
-    private static PenumbraMtrlFile? TryLoadMaterial(ReadOnlySpan<byte> data, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (data.IsEmpty)
-        {
-            return null;
-        }
-
-        try
-        {
-            // material validation requires directories; the native loader also accepts dummy.tex :)
-            PenumbraMtrlFile material = new(data);
-            cancellationToken.ThrowIfCancellationRequested();
-            return material;
-        }
-        catch (Exception ex) when (ex is IOException or ArgumentException or IndexOutOfRangeException or OverflowException)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            return null;
-        }
     }
 
     private static void AddCandidatePath(ICollection<string> candidates, ISet<string> seenPaths, string path)

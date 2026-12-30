@@ -1,4 +1,4 @@
-using Intoner.Objects.Utils;
+using Intoner.Objects.Resources;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using MdlFile = Penumbra.GameData.Files.Models.MdlFile;
@@ -7,6 +7,9 @@ namespace Intoner.Objects.Assets
 {
     internal static class ModelFileReader
     {
+        internal static readonly ResolvedAssetReader Metadata = new(
+            static (files, path, token) => files.ReadModelMetadata(path, token), ReadLocalMetadata);
+
         public static MdlFile? Read(ReadOnlyMemory<byte> data)
             => TryGetMetadataLength(data.Span, data.Length, out _) ? Parse(data) : null;
 
@@ -20,7 +23,7 @@ namespace Intoner.Objects.Assets
                         : data.ToArray());
                 return file.Valid ? file : null;
             }
-            catch (Exception exception) when (exception is IOException or ArgumentException or IndexOutOfRangeException or OverflowException)
+            catch (Exception exception) when (ObjectAssetFileUtility.IsParseFailure(exception))
             {
                 return null;
             }
@@ -28,6 +31,13 @@ namespace Intoner.Objects.Assets
 
         public static bool IsSupportedVersion(uint version)
             => version is MdlFile.V5 or MdlFile.V6;
+
+        public static (MdlFile? Model, bool Complete) ReadResolvedMetadata(
+            IObjectAssetFiles gameData, ObjectResolvedPath source, CancellationToken cancellationToken)
+        {
+            using ObjectAssetFileData file = Metadata.Read(gameData, source, cancellationToken);
+            return file.Parse<MdlFile>(ReadMetadata, cancellationToken);
+        }
 
         /// <summary> reads metadata without retaining vertex and index buffers </summary>
         public static MdlFile? ReadMetadata(ReadOnlyMemory<byte> data)
@@ -53,38 +63,19 @@ namespace Intoner.Objects.Assets
             => data.Length >= sizeof(uint) && !IsSupportedVersion(BinaryPrimitives.ReadUInt32LittleEndian(data));
 
         /// <summary> reads local model metadata without reading geometry buffers </summary>
-        public static ObjectAssetFileData ReadLocalMetadata(string path, CancellationToken cancellationToken)
+        private static ObjectAssetFileData ReadLocalMetadata(Stream stream, CancellationToken cancellationToken)
         {
+            Span<byte> header = stackalloc byte[(int)MdlFile.FileHeaderSize];
+            stream.ReadExactly(header);
             cancellationToken.ThrowIfCancellationRequested();
-            string normalizedPath = ObjectLocalFilePathUtility.NormalizeLocalFilePath(path);
 
-            if (normalizedPath.Length == 0)
-            {
+            if (!TryGetMetadataLength(header, stream.Length, out int length))
                 return default;
-            }
 
-            try
-            {
-                using FileStream stream = ObjectAssetFileUtility.OpenSharedRead(ObjectLocalFilePathUtility.ToFileSystemPath(normalizedPath));
-                Span<byte> header = stackalloc byte[(int)MdlFile.FileHeaderSize];
-                stream.ReadExactly(header);
-                cancellationToken.ThrowIfCancellationRequested();
-
-                if (!TryGetMetadataLength(header, stream.Length, out int length))
-                {
-                    return default;
-                }
-
-                byte[] data = GC.AllocateUninitializedArray<byte>(length);
-                header.CopyTo(data);
-                ObjectAssetFileUtility.ReadExactly(stream, data.AsSpan(header.Length), cancellationToken);
-                return new(data, true);
-            }
-            catch (Exception exception) when (ObjectAssetFileUtility.IsReadFailure(exception))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                return default;
-            }
+            byte[] data = GC.AllocateUninitializedArray<byte>(length);
+            header.CopyTo(data);
+            ObjectAssetFileUtility.ReadExactly(stream, data.AsSpan(header.Length), cancellationToken);
+            return new(data, true);
         }
 
         /// <summary> checks supported MDL versions and the declared metadata extent </summary>

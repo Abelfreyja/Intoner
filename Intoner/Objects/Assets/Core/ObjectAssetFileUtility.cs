@@ -10,6 +10,9 @@ internal static class ObjectAssetFileUtility
     public static readonly TimeSpan AssetReadRetryDelay = TimeSpan.FromSeconds(45);
     public static readonly ArrayPool<byte> ReadBuffers = ArrayPool<byte>.Create(4 * 1024 * 1024, 2);
 
+    public static bool IsParseFailure(Exception exception)
+        => exception is IOException or InvalidDataException or ArgumentException or IndexOutOfRangeException or OverflowException;
+
     public static bool IsReadFailure(Exception exception)
         => exception is IOException or InvalidDataException or UnauthorizedAccessException or SqPackInflateException;
 
@@ -34,50 +37,51 @@ internal static class ObjectAssetFileUtility
 
         cancellationToken.ThrowIfCancellationRequested();
     }
+}
 
-    public static ObjectAssetFileData ReadResolvedFile(
-        IObjectAssetFiles gameData, ObjectResolvedPath path, CancellationToken cancellationToken)
+internal sealed class ResolvedAssetReader(
+    Func<IObjectAssetFiles, string, CancellationToken, ObjectAssetFileData> readGame,
+    Func<Stream, CancellationToken, ObjectAssetFileData> readLocal)
+{
+    public static readonly ResolvedAssetReader Full = new(
+        static (files, path, token) => files.ReadFile(path, token), ReadLocalFile);
+
+    public ObjectAssetFileData Read(IObjectAssetFiles gameData, ObjectResolvedPath path, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (path.Kind == ObjectResolvedPathKind.GamePath)
-        {
-            return gameData.ReadFile(path.Path, cancellationToken);
-        }
-
-        return path.IsLocalFile && TryReadLocalFileBytes(path.Path, cancellationToken) is { } data
-            ? new(data, true)
-            : default;
-    }
-
-    public static byte[]? TryReadLocalFileBytes(string path, CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrEmpty(path.Path))
+            return default;
 
         try
         {
-            string normalizedPath = ObjectLocalFilePathUtility.NormalizeLocalFilePath(path);
+            if (path.IsMemory)
+                return gameData.ReadMemoryFile(path.Path);
 
-            if (normalizedPath.Length == 0)
-            {
-                return null;
-            }
+            if (path.Kind == ObjectResolvedPathKind.GamePath)
+                return readGame(gameData, path.Path, cancellationToken);
 
-            using FileStream stream = OpenSharedRead(ObjectLocalFilePathUtility.ToFileSystemPath(normalizedPath));
-            long length = stream.Length;
-            if (length > Array.MaxLength)
-            {
-                return null;
-            }
+            if (!path.IsLocalFile)
+                return default;
 
-            byte[] data = GC.AllocateUninitializedArray<byte>((int)length);
-            ReadExactly(stream, data, cancellationToken);
-            return stream.Length == length ? data : null;
+            using FileStream stream = ObjectAssetFileUtility.OpenSharedRead(ObjectLocalFilePathUtility.ToFileSystemPath(path.Path));
+            return readLocal(stream, cancellationToken);
         }
-        catch (Exception ex) when (IsReadFailure(ex))
+        catch (Exception ex) when (ObjectAssetFileUtility.IsReadFailure(ex))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return null;
+            return default;
         }
+    }
+
+    private static ObjectAssetFileData ReadLocalFile(Stream stream, CancellationToken cancellationToken)
+    {
+        long length = stream.Length;
+        if (length > Array.MaxLength)
+            return default;
+
+        byte[] data = GC.AllocateUninitializedArray<byte>((int)length);
+        ObjectAssetFileUtility.ReadExactly(stream, data, cancellationToken);
+        return stream.Length == length ? new(data, true) : default;
     }
 }

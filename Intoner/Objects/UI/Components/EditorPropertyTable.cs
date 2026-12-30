@@ -5,14 +5,35 @@ using Dalamud.Interface.Utility.Raii;
 using Intoner.Objects.Models;
 using Intoner.Scene;
 using Intoner.UI;
+using System.Globalization;
 using System.Numerics;
 using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.UI.Components;
 
+internal sealed record FloatDragFormat(string Input, string Value, string Delta)
+{
+    public static readonly FloatDragFormat Default = new("%.3f", "0.###", "+0.###;-0.###;0");
+
+    public string FormatValue(float? value)
+        => value?.ToString(Value, CultureInfo.InvariantCulture) ?? string.Empty;
+
+    public string FormatDelta(float delta)
+        => delta.ToString(Delta, CultureInfo.InvariantCulture);
+
+    public static FloatDragFormat Fixed(int decimals)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(decimals);
+        string value = decimals == 0 ? "0" : "0." + new string('0', decimals);
+        return new($"%.{decimals}f", value, $"+{value};-{value};{value}");
+    }
+}
+
 [StructLayout(LayoutKind.Auto)]
 internal readonly record struct FloatDragSettings(float Min, float Max, float Speed)
 {
+    public FloatDragFormat Format { get; init; } = FloatDragFormat.Default;
+
     public float Clamp(float value) => Math.Clamp(value, Min, Max);
     public Vector3 Clamp(Vector3 value) => Vector3.Clamp(value, new Vector3(Min), new Vector3(Max));
 }
@@ -305,11 +326,11 @@ internal static class EditorPropertyTable
         return edited;
     }
 
-    internal static bool DrawDragFloatInput(string id, ref float value, FloatDragSettings drag, string format = "%.3f", float snapStep = 0f)
+    internal static bool DrawDragFloatInput(string id, ref float value, FloatDragSettings drag, string? format = null, float snapStep = 0f)
     {
         string label = $"##{id}";
         bool wasTyping = snapStep > 0f && ImGuiP.TempInputIsActive(ImGui.GetID(label));
-        bool changed = ImGui.DragFloat(label, ref value, drag.Speed, drag.Min, drag.Max, format);
+        bool changed = ImGui.DragFloat(label, ref value, drag.Speed, drag.Min, drag.Max, format ?? drag.Format.Input);
 
         if (changed && snapStep > 0f && !wasTyping && !ImGuiP.TempInputIsActive(ImGuiP.GetItemID()))
             value = drag.Clamp(SceneTransformSnapUtility.SnapValue(value, snapStep));

@@ -1,3 +1,4 @@
+using Dalamud.Plugin.Services;
 using Intoner.Objects.Assets;
 using Penumbra.Api.Enums;
 
@@ -21,66 +22,27 @@ internal enum ObjectResolvedRootPathStatus
     UnsupportedLocalFile,
     UnsupportedMemoryResource,
     InvalidNativePath,
+    MissingAsset,
 }
 
 /// <summary> resolved object root resource request </summary>
-internal readonly record struct ObjectResolvedRootPath
+internal readonly record struct ObjectResolvedRootPath(
+    string RequestedPath,
+    string CreatePath,
+    ObjectResourceScope Scope,
+    ObjectResolvedPathKind ResolvedPathKind,
+    ObjectResolvedRootPathStatus Status)
 {
-    internal ObjectResolvedRootPath(
-        string requestedPath,
-        string createPath,
-        string resolvedPath,
-        string resourceCollectionId,
-        ObjectResolvedPathKind resolvedPathKind,
-        ObjectResolvedRootPathStatus status)
-    {
-        RequestedPath = requestedPath;
-        CreatePath = createPath;
-        ResolvedPath = resolvedPath;
-        ResourceCollectionId = resourceCollectionId;
-        ResolvedPathKind = resolvedPathKind;
-        Status = status;
-    }
-
-    public string RequestedPath { get; } = string.Empty;
-    public string CreatePath { get; } = string.Empty;
-    public string ResolvedPath { get; } = string.Empty;
-    public string ResourceCollectionId { get; } = string.Empty;
-    public ObjectResolvedPathKind ResolvedPathKind { get; } = ObjectResolvedPathKind.GamePath;
-    public ObjectResolvedRootPathStatus Status { get; } = ObjectResolvedRootPathStatus.Ready;
-
     public bool Redirected
-        => !string.Equals(RequestedPath, ResolvedPath, StringComparison.OrdinalIgnoreCase);
+        => !string.Equals(RequestedPath, Scope.ResolvedPath, StringComparison.OrdinalIgnoreCase);
 
     public bool IsReady
         => Status == ObjectResolvedRootPathStatus.Ready;
-
-    public ObjectResourceScope ToResourceScope()
-        => new(ResourceCollectionId, ResolvedPath);
-
-    public ObjectResolvedPath ToResolvedPath()
-        => ResolvedPathKind switch
-        {
-            ObjectResolvedPathKind.LocalFile => ObjectResolvedPath.FromLocalFile(ResolvedPath),
-            ObjectResolvedPathKind.Memory => ObjectResolvedPath.FromMemory(ResolvedPath),
-            _ => ObjectResolvedPath.FromGamePath(ResolvedPath),
-        };
 }
 
 /// <summary> resolves object root paths against their resource collections </summary>
-internal sealed class ObjectPathResolver
+internal sealed class ObjectPathResolver(ObjectFileReadService fileReadService, IObjectResourceLoader resourceLoader, IDataManager gameData)
 {
-    private readonly ObjectFileReadService _fileReadService;
-    private readonly IObjectResourceLoader _resourceLoader;
-
-    public ObjectPathResolver(
-        ObjectFileReadService fileReadService,
-        IObjectResourceLoader resourceLoader)
-    {
-        _fileReadService = fileReadService;
-        _resourceLoader = resourceLoader;
-    }
-
     public ObjectResolvedRootPath ResolveRootPath(ObjectRootPathKind kind, string requestedPath, ObjectCollectionResolveData? collection)
     {
         ObjectResolvedPath resolvedPath = ObjectResolvedPath.FromGamePath(requestedPath);
@@ -88,20 +50,19 @@ internal sealed class ObjectPathResolver
 
         if (normalizedRequestedPath.Length == 0)
         {
-            return new ObjectResolvedRootPath(string.Empty, string.Empty, string.Empty, string.Empty,
+            return new ObjectResolvedRootPath(string.Empty, string.Empty, new(string.Empty, string.Empty),
                 ObjectResolvedPathKind.GamePath, ObjectResolvedRootPathStatus.InvalidNativePath);
         }
 
-        string resourceCollectionId = string.Empty;
+        ObjectCollectionResolveData? active = collection is { Redirects.Count: > 0 } ? collection : null;
         var status = ObjectResolvedRootPathStatus.Ready;
-        if (collection is { Redirects.Count: > 0 })
+        if (active is not null)
         {
-            resourceCollectionId = collection.CollectionId;
-            if (!_resourceLoader.CanResolveCollectionResources(kind))
+            if (!resourceLoader.CanResolveCollectionResources(kind))
             {
                 status = ObjectResolvedRootPathStatus.ResourceHooksUnavailable;
             }
-            else if (collection.TryResolvePath(normalizedRequestedPath, out ObjectResolvedPath redirectedPath))
+            else if (active.TryResolvePath(normalizedRequestedPath, out ObjectResolvedPath redirectedPath))
             {
                 resolvedPath = redirectedPath;
                 string gamePath = redirectedPath.Kind == ObjectResolvedPathKind.GamePath ? redirectedPath.ResourceGamePath : normalizedRequestedPath;
@@ -112,7 +73,7 @@ internal sealed class ObjectPathResolver
             }
         }
 
-        long resourceScopeId = resourceCollectionId.Length > 0 ? collection!.ResourceScopeId : 0;
+        long resourceScopeId = active?.ResourceScopeId ?? 0;
         string createPath = ObjectScopedResourcePathUtility.Create(resourceScopeId, normalizedRequestedPath);
 
         if (status == ObjectResolvedRootPathStatus.Ready
@@ -125,22 +86,24 @@ internal sealed class ObjectPathResolver
 
         if (status == ObjectResolvedRootPathStatus.Ready
             && resolvedPath.IsLocalFile
-            && !_fileReadService.CanLoadLocalFilePath(resolvedPath.Path, ResourceType.FromPath(normalizedRequestedPath)))
+            && !fileReadService.CanLoadLocalFilePath(resolvedPath.Path, ResourceType.FromPath(normalizedRequestedPath)))
         {
             status = ObjectResolvedRootPathStatus.UnsupportedLocalFile;
         }
         else if (status == ObjectResolvedRootPathStatus.Ready
             && resolvedPath.IsMemory
-            && !_fileReadService.CanLoadMemoryResourcePath(resolvedPath.Path))
+            && !fileReadService.CanLoadMemoryResourcePath(resolvedPath.Path))
         {
             status = ObjectResolvedRootPathStatus.UnsupportedMemoryResource;
         }
 
+        if (status == ObjectResolvedRootPathStatus.Ready && !ObjectResourcePathUtility.Exists(gameData, resolvedPath))
+            status = ObjectResolvedRootPathStatus.MissingAsset;
+
         return new ObjectResolvedRootPath(
             normalizedRequestedPath,
             createPath,
-            resolvedPath.Path,
-            resourceCollectionId,
+            ObjectResourceScope.FromCollection(active, resolvedPath.Path),
             resolvedPath.Kind,
             status);
     }

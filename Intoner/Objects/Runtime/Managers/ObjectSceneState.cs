@@ -91,10 +91,11 @@ internal interface IObjectSceneState
     bool TryRemoveEntry(Guid id, out ObjectSceneEntry entry);
 
     /// <summary>
-    /// Removes all active scene entries.
+    /// Removes active entries and runtime failures outside the requested scene.
     /// </summary>
+    /// <param name="except">The object ids to keep, or null to clear the scene.</param>
     /// <returns>The removed scene entries.</returns>
-    IReadOnlyList<ObjectSceneEntry> RemoveAllEntries();
+    IReadOnlyList<ObjectSceneEntry> RemoveAllEntries(IReadOnlySet<Guid>? except = null);
 
     /// <summary>
     /// Replaces the current active bounds snapshot list.
@@ -114,12 +115,6 @@ internal interface IObjectSceneState
     /// </summary>
     /// <param name="id">The object id.</param>
     void ClearRuntimeFailure(Guid id);
-
-    /// <summary>
-    /// Clears runtime failure codes for objects that are no longer relevant.
-    /// </summary>
-    /// <param name="ids">The object ids to keep.</param>
-    void ClearRuntimeFailuresExcept(IReadOnlySet<Guid> ids);
 
     /// <summary>
     /// Marks that the current location scene should be refreshed.
@@ -316,26 +311,46 @@ internal sealed class ObjectSceneState : IObjectSceneState
         }
     }
 
-    public IReadOnlyList<ObjectSceneEntry> RemoveAllEntries()
+    public IReadOnlyList<ObjectSceneEntry> RemoveAllEntries(IReadOnlySet<Guid>? except = null)
     {
         lock (_stateLock)
         {
-            var entries = _entries.Values.ToList();
-            if (entries.Count > 0)
+            IReadOnlyList<ObjectSceneEntry> removed;
+            if (except is { Count: > 0 })
             {
+                using var failures = _runtimeFailureCodes.Keys.GetEnumerator();
+                while (failures.MoveNext())
+                    if (!except.Contains(failures.Current))
+                        _runtimeFailureCodes.Remove(failures.Current);
+
+                List<ObjectSceneEntry>? entries = null;
+                foreach (var (id, entry) in _entries)
+                {
+                    if (except.Contains(id))
+                        continue;
+
+                    (entries ??= []).Add(entry);
+                    _entries.Remove(id);
+                }
+
+                if (entries == null)
+                    return [];
+
+                removed = entries;
+            }
+            else
+            {
+                removed = _entrySnapshot ?? _entries.Values.ToArray();
+                _entries.Clear();
+                _runtimeFailureCodes.Clear();
+            }
+
+            RemoveBoundsLocked();
+            _entrySnapshot = _entries.Count == 0 ? [] : null;
+            if (removed.Count != 0)
                 ++_activeRevision;
-            }
 
-            _entries.Clear();
-            _entrySnapshot = Array.Empty<ObjectSceneEntry>();
-            if (_boundsSnapshots.Count > 0)
-            {
-                _boundsSnapshots = Array.Empty<ObjectBoundsSnapshot>();
-                ++_boundsRevision;
-            }
-
-            _runtimeFailureCodes.Clear();
-            return entries;
+            return removed;
         }
     }
 
@@ -373,35 +388,39 @@ internal sealed class ObjectSceneState : IObjectSceneState
         return true;
     }
 
-    private void RemoveBoundsLocked(Guid id)
+    private void RemoveBoundsLocked(Guid? id = null)
     {
-        int retainedCount = 0;
-        for (int index = 0; index < _boundsSnapshots.Count; ++index)
-        {
-            if (_boundsSnapshots[index].Id != id)
-            {
-                ++retainedCount;
-            }
-        }
-
-        if (retainedCount == _boundsSnapshots.Count)
-        {
+        if (_boundsSnapshots.Count == 0)
             return;
-        }
 
-        ObjectBoundsSnapshot[] retainedBounds = new ObjectBoundsSnapshot[retainedCount];
-        int retainedIndex = 0;
-        for (int index = 0; index < _boundsSnapshots.Count; ++index)
+        if (_entries.Count == 0)
         {
-            ObjectBoundsSnapshot snapshot = _boundsSnapshots[index];
+            _boundsSnapshots = Array.Empty<ObjectBoundsSnapshot>();
+        }
+        else
+        {
+            bool Keep(Guid key) => id.HasValue ? key != id.Value : _entries.ContainsKey(key);
 
-            if (snapshot.Id != id)
+            int count = 0;
+            for (int i = 0; i < _boundsSnapshots.Count; ++i)
+                if (Keep(_boundsSnapshots[i].Id))
+                    ++count;
+
+            if (count == _boundsSnapshots.Count)
+                return;
+
+            var retained = new ObjectBoundsSnapshot[count];
+            int index = 0;
+            for (int i = 0; i < _boundsSnapshots.Count; ++i)
             {
-                retainedBounds[retainedIndex++] = snapshot;
+                var bounds = _boundsSnapshots[i];
+                if (Keep(bounds.Id))
+                    retained[index++] = bounds;
             }
+
+            _boundsSnapshots = Array.AsReadOnly(retained);
         }
 
-        _boundsSnapshots = Array.AsReadOnly(retainedBounds);
         ++_boundsRevision;
     }
 
@@ -418,28 +437,6 @@ internal sealed class ObjectSceneState : IObjectSceneState
         lock (_stateLock)
         {
             _runtimeFailureCodes.Remove(id);
-        }
-    }
-
-    public void ClearRuntimeFailuresExcept(IReadOnlySet<Guid> ids)
-    {
-        lock (_stateLock)
-        {
-            if (_runtimeFailureCodes.Count == 0)
-            {
-                return;
-            }
-
-            using var failures = _runtimeFailureCodes.Keys.GetEnumerator();
-            while (failures.MoveNext())
-            {
-                Guid failureId = failures.Current;
-
-                if (!ids.Contains(failureId))
-                {
-                    _runtimeFailureCodes.Remove(failureId);
-                }
-            }
         }
     }
 
@@ -516,6 +513,9 @@ internal sealed class ObjectSceneEntry
 
     public ObjectSnapshot Snapshot
         => Runtime.Snapshot;
+
+    public ObjectSceneEntry WithResources(SceneResourceCollectionState resources, ObjectSceneSource? source = null)
+        => new() { Runtime = Runtime, Source = source ?? Source, ResourceCollection = resources };
 }
 
 internal enum SceneResourceCollectionStatus

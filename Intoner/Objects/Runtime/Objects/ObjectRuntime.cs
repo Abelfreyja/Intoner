@@ -188,7 +188,7 @@ internal abstract class ObjectRuntime : IObjectRuntime
 {
     protected const byte DestroyFlagsFree = 1;
 
-    private bool _disposed;
+    private int _disposed;
 
     protected IFramework Framework { get; }
     protected ILogger Logger { get; }
@@ -240,12 +240,11 @@ internal abstract class ObjectRuntime : IObjectRuntime
 
     protected virtual void Dispose(bool disposing)
     {
-        if (_disposed || !disposing)
+        if (!disposing || Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         if (FrameworkThreadUtility.TryRun(Framework, () =>
             {
                 using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();

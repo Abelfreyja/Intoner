@@ -171,7 +171,6 @@ internal static class IntonerServiceCollectionExtensions
         services.AddScoped<IFurnitureStainService, FurnitureStainService>();
         services.AddSingleton<FurnitureMaterialService>();
         services.AddScoped<EditorLoadCoordinator>();
-        services.AddSingleton<ObjectPathResolver>();
         return services;
     }
 
@@ -179,6 +178,7 @@ internal static class IntonerServiceCollectionExtensions
     {
         services.AddSingleton<IObjectModDataSource, PenumbraObjectModDataSource>();
         services.AddSingleton<IObjectCollectionResolver, ObjectCollectionResolver>();
+        services.AddScoped<ObjectCollectionStore>();
         services.AddScoped<IObjectCollectionManager, ObjectCollectionManager>();
         services.AddSingleton<IObjectResolvedCollectionStore, ObjectResolvedCollectionStore>();
         services.AddScoped<ITemporaryCollectionService, TemporaryCollectionService>();
@@ -196,6 +196,7 @@ internal static class IntonerServiceCollectionExtensions
         services.AddSingleton<ObjectFileReadService>();
         services.AddSingleton<ObjectResourceTracker>();
         services.AddSingleton<IObjectResourceLoader, ObjectResourceLoader>();
+        services.AddSingleton<ObjectPathResolver>();
         return services;
     }
 
@@ -393,7 +394,7 @@ internal static class IntonerServiceCollectionExtensions
         services.AddScoped<EditorFilterBar>();
         services.AddScoped<SceneTransformEditor>();
         services.AddScoped<ObjectEditorCatalog>();
-        services.AddScoped<EditorAssetSoundQuery>();
+        services.AddScoped<EditorAssetFeatureQuery>();
         services.AddScoped<ObjectBrowserRowRenderer>();
         services.AddScoped<ObjectDestinationMenu>();
         services.AddScoped<SceneItemControls>();

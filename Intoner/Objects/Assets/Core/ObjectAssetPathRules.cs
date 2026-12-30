@@ -2,6 +2,9 @@ namespace Intoner.Objects.Assets;
 
 internal static class ObjectAssetPathRules
 {
+    public static bool IsPlacementFileName(ReadOnlySpan<char> path)
+        => GameAssetPathRules.ClassifyNormalizedFilePath(path) is GameAssetFileKind.Mdl or GameAssetFileKind.Sgb or GameAssetFileKind.Avfx;
+
     public static bool IsCatalogModelPath(string modelPath)
         => ClassifyKnownAssetPath(modelPath) == AssetPathKind.Model;
 

@@ -3,11 +3,9 @@ using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
 using Intoner.Objects.Runtime;
 using Intoner.Objects.Utils;
-using Intoner.Services.Serialization;
-using Intoner.Services.Storage;
 using Intoner.Utils;
 using Microsoft.Extensions.Logging;
-using System.Text.Json;
+using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.Collections;
 
@@ -53,10 +51,15 @@ internal interface IObjectCollectionManager : IAsyncDisposable
 
     /// <summary> ensures one object collection is materialized for current runtime usage </summary>
     /// <param name="collectionId">the collection id</param>
-    /// <param name="additionalSnapshots">optional snapshots that should be included in the current usage set before persistence catches up</param>
     /// <param name="forceResolve">when true, resolves again even if the current materialization is still current</param>
     /// <returns>the current materialization state after requesting the collection</returns>
-    ObjectCollectionMaterializationState EnsureCollectionMaterialized(string collectionId, IReadOnlyList<ObjectSnapshot>? additionalSnapshots = null, bool forceResolve = false);
+    ObjectCollectionMaterializationState EnsureCollectionMaterialized(string collectionId, bool forceResolve = false);
+
+    /// <summary> includes a pending object edit before runtime usage changes </summary>
+    ObjectCollectionMaterializationState EnsureCollectionMaterialized(ObjectSnapshot snapshot, bool forceResolve = false);
+
+    /// <summary> releases removed objects before resolving each affected collection once </summary>
+    void ReleaseCollectionUsage(IReadOnlyList<ObjectSnapshot> removed);
 
     /// <summary> refreshes tracked runtime collection usage after one object mutation succeeds </summary>
     /// <param name="previousSnapshot">the previous active snapshot when one existed</param>
@@ -66,49 +69,48 @@ internal interface IObjectCollectionManager : IAsyncDisposable
 
 internal sealed class ObjectCollectionManager : IObjectCollectionManager
 {
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
-    {
-        WriteIndented = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-        AllowDuplicateProperties = false,
-        UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
-    };
-
     private sealed class CollectionState
     {
         public required ObjectCollection Record { get; set; }
         public ObjectCollectionResolveState ResolveState { get; set; } = ObjectCollectionResolveState.Inactive;
-        public string StatusText { get; set; } = string.Empty;
+        public string StatusText { get; set; } = IdleStatusText;
         public IReadOnlyList<string> Warnings { get; set; } = [];
         public bool KeepingLastGoodSnapshot { get; set; }
         public int RedirectCount { get; set; }
         public long MaterializationGeneration { get; set; } = 1;
-        public Dictionary<Guid, ObjectSnapshot> TrackedSnapshots { get; } = [];
+        public CollectionUsage Usage { get; } = new();
         public long InvalidationVersion { get; set; } = 1;
-        public long UsageGeneration { get; set; } = 1;
         public CollectionMaterializationStamp CurrentMaterialization { get; set; } = CollectionMaterializationStamp.Empty;
         public CollectionMaterializationStamp PendingMaterialization { get; set; } = CollectionMaterializationStamp.Empty;
         public bool ForceNextRuntimeRefresh { get; set; }
         public CancellationTokenSource? ResolveCancellation { get; set; }
+        public bool IsResolving => ResolveState == ObjectCollectionResolveState.Resolving && ResolveCancellation is { IsCancellationRequested: false };
+    }
+
+    private readonly record struct UsageKey(ObjectResourceRoots Roots, ObjectKind Kind, uint Wallpaper)
+    {
+        public static UsageKey From(ObjectSnapshot snapshot)
+            => new(ObjectResourceRoots.FromModel(snapshot.Model), snapshot.Kind, (snapshot.Model as FurnitureModel)?.MaterialItem?.ItemId ?? 0);
     }
 
     private readonly record struct CollectionMaterializationStamp(
-        string UsageSignature,
+        HashSet<UsageKey> Signature,
         long MaterializationGeneration,
         long InvalidationVersion)
     {
-        public static CollectionMaterializationStamp Empty { get; } = new(string.Empty, 0, 0);
+        public static CollectionMaterializationStamp Empty { get; } = new([], 0, 0);
 
-        public bool MatchesUsage(string usageSignature, long materializationGeneration)
-            => MaterializationGeneration == materializationGeneration
-                && string.Equals(UsageSignature, usageSignature, StringComparison.Ordinal);
+        public bool MatchesUsage(CollectionMaterializationStamp other)
+            => MaterializationGeneration == other.MaterializationGeneration
+                && (Signature == other.Signature || Signature.SetEquals(other.Signature));
+
+        public bool Matches(CollectionMaterializationStamp other)
+            => InvalidationVersion == other.InvalidationVersion && MatchesUsage(other);
     }
 
     private const string IdleStatusText = "collection is idle until assigned to an object";
 
-    private readonly IPluginStoragePaths _pathService;
-    private readonly IPluginFileSystem _fileSystem;
+    private readonly ObjectCollectionStore _store;
     private readonly IObjectCollectionResolver _resolver;
     private readonly IObjectResolvedCollectionStore _resolvedCollectionStore;
     private readonly IObjectModDataSource _modDataSource;
@@ -120,17 +122,120 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
     private readonly Dictionary<string, CollectionState> _collections = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<CancellationTokenSource, Task> _resolveTasks = [];
     private readonly DisposalState _disposeState = new();
-    private bool _canWriteCollections = true;
-    private readonly record struct CollectionUsage(
-        IReadOnlyList<ObjectSnapshot> Snapshots,
-        string Signature,
-        long UsageGeneration);
+
+    private sealed class CollectionUsage
+    {
+        private sealed class Resource(UsageKey key)
+        {
+            public UsageKey Key { get; } = key;
+            public int Owners;
+        }
+
+        private readonly Dictionary<Guid, (ObjectSnapshot Item, Resource Resource)> _owners = [];
+        private readonly Dictionary<UsageKey, Resource> _resources = [];
+        private HashSet<UsageKey>? _signature;
+
+        public int Count => _owners.Count;
+        public HashSet<UsageKey> Signature => _signature ??= [.. _resources.Keys];
+
+        public HashSet<UsageKey> Including(ObjectSnapshot? edit)
+        {
+            if (edit is null)
+                return Signature;
+
+            _owners.TryGetValue(edit.Id, out var owner);
+            if (ReferenceEquals(owner.Item, edit))
+                return Signature;
+
+            var key = UsageKey.From(edit);
+            if (owner.Resource?.Key == key)
+                return Signature;
+
+            if (owner.Resource is not { Owners: 1 } && _resources.ContainsKey(key))
+                return Signature;
+
+            HashSet<UsageKey> result = new(Signature);
+            if (owner.Resource is { Owners: 1 })
+                result.Remove(owner.Resource.Key);
+
+            result.Add(key);
+            return result;
+        }
+
+        public ObjectSnapshot[] Capture(ObjectSnapshot? edit)
+        {
+            var owners = _owners.Values.AsEnumerable();
+            if (edit != null)
+            {
+                var key = UsageKey.From(edit);
+                owners = owners.Where(owner => owner.Item.Id != edit.Id && owner.Resource.Key != key);
+            }
+
+            if (_resources.Count < _owners.Count)
+                owners = owners.DistinctBy(static owner => owner.Resource).Take(_resources.Count);
+
+            var items = owners.Select(static owner => owner.Item);
+            if (edit != null)
+                items = items.Append(edit);
+
+            return items.OrderBy(static item => item.Id).ToArray();
+        }
+
+        public bool Set(ObjectSnapshot item)
+        {
+            bool tracked = _owners.TryGetValue(item.Id, out var owner);
+
+            if (ReferenceEquals(owner.Item, item))
+                return false;
+
+            var key = UsageKey.From(item);
+
+            if (tracked && owner.Resource.Key == key)
+            {
+                _owners[item.Id] = (item, owner.Resource);
+                return false;
+            }
+
+            bool changed = tracked && Release(owner.Resource);
+            ref var resource = ref CollectionsMarshal.GetValueRefOrAddDefault(_resources, key, out _);
+            resource ??= new(key);
+            _owners[item.Id] = (item, resource);
+
+            if (++resource.Owners > 1)
+                return changed;
+
+            _signature = null;
+            return true;
+        }
+
+        public bool Remove(Guid id)
+            => _owners.Remove(id, out var owner) && Release(owner.Resource);
+
+        private bool Release(Resource resource)
+        {
+            if (--resource.Owners > 0)
+                return false;
+
+            _resources.Remove(resource.Key);
+            _signature = null;
+            return true;
+        }
+    }
+
+    private sealed record ResolveRequest(string CollectionId, ObjectSnapshot[] Snapshots, HashSet<UsageKey> Tracked,
+        CollectionMaterializationStamp Stamp, CancellationTokenSource Cancellation)
+    {
+        public bool IsCurrent(CollectionState state)
+            => ReferenceEquals(state.ResolveCancellation, Cancellation)
+                && state.MaterializationGeneration == Stamp.MaterializationGeneration
+                && state.InvalidationVersion == Stamp.InvalidationVersion
+                && (state.Usage.Signature == Tracked || state.Usage.Signature.SetEquals(Stamp.Signature));
+    }
 
     public ObjectCollectionManager(
         ILogger<ObjectCollectionManager> logger,
         ObjectStateLock stateLock,
-        IPluginStoragePaths pathService,
-        IPluginFileSystem fileSystem,
+        ObjectCollectionStore store,
         IObjectCollectionResolver resolver,
         IObjectResolvedCollectionStore resolvedCollectionStore,
         IObjectModDataSource modDataSource,
@@ -140,8 +245,7 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
     {
         _logger = logger;
         _stateLock = stateLock.Value;
-        _pathService = pathService;
-        _fileSystem = fileSystem;
+        _store = store;
         _resolver = resolver;
         _resolvedCollectionStore = resolvedCollectionStore;
         _modDataSource = modDataSource;
@@ -149,7 +253,9 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
         _persistenceState = persistenceState;
         _revisionTracker = revisionTracker;
 
-        LoadPersistedCollections();
+        foreach (var record in store.Load())
+            _collections.Add(record.CollectionId, new CollectionState { Record = record });
+
         _modDataSource.StateChanged += HandleModDataChange;
     }
 
@@ -171,8 +277,7 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
         lock (_stateLock)
         {
             return _collections.Values
-                .OrderBy(static state => state.Record.Name, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(static state => state.Record.CollectionId, StringComparer.OrdinalIgnoreCase)
+                .OrderBy(static state => state.Record, ObjectCollection.NameOrder)
                 .Select(read)
                 .ToList();
         }
@@ -222,13 +327,8 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
                 CollectionId = collectionId,
                 Name = normalizedName,
             };
-            CollectionState state = new()
-            {
-                Record = record,
-                ResolveState = ObjectCollectionResolveState.Inactive,
-                StatusText = IdleStatusText,
-            };
-            if (IsDisposing || !TryWriteCollections(_collections.Values.Select(static current => current.Record).Append(record)))
+            CollectionState state = new() { Record = record };
+            if (IsDisposing || !_store.TrySave(_collections.Values.Select(static current => current.Record).Append(record)))
             {
                 snapshot = default!;
                 return false;
@@ -244,24 +344,23 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
 
     public bool TryUpdateCollection(ObjectCollection record, out ObjectCollectionSnapshot snapshot)
     {
-        if (IsDisposing)
+        if (IsDisposing || !ObjectCollection.TryNormalize(record, out var normalizedRecord))
         {
             snapshot = default!;
             return false;
         }
 
-        string collectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(record.CollectionId);
+        string collectionId = normalizedRecord.CollectionId;
         bool shouldMaterialize;
         lock (_stateLock)
         {
-            if (IsDisposing || !_collections.TryGetValue(collectionId, out CollectionState? state)
-                || !TryNormalizeRecord(record, out ObjectCollection normalizedRecord))
+            if (IsDisposing || !_collections.TryGetValue(collectionId, out CollectionState? state))
             {
                 snapshot = default!;
                 return false;
             }
 
-            bool materializationChanged = !AreEntriesEqual(state.Record.Entries, normalizedRecord.Entries);
+            bool materializationChanged = !state.Record.HasSameEntries(normalizedRecord);
             if (!materializationChanged
                 && string.Equals(state.Record.Name, normalizedRecord.Name, StringComparison.Ordinal))
             {
@@ -269,7 +368,7 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
                 return true;
             }
 
-            if (!TryWriteCollections(_collections.Values.Select(current => ReferenceEquals(current, state)
+            if (!_store.TrySave(_collections.Values.Select(current => ReferenceEquals(current, state)
                     ? normalizedRecord
                     : current.Record)))
             {
@@ -294,7 +393,7 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
             {
                 state.Record = previousRecord;
                 state.MaterializationGeneration = previousMaterializationGeneration;
-                bool restored = TryWriteCollections(_collections.Values.Select(static current => current.Record));
+                bool restored = _store.TrySave(_collections.Values.Select(static current => current.Record));
                 if (!restored)
                 {
                     state.Record = normalizedRecord;
@@ -314,7 +413,7 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
                 return false;
             }
 
-            bool hasTrackedUsage = state.TrackedSnapshots.Count > 0;
+            bool hasTrackedUsage = state.Usage.Count > 0;
             shouldMaterialize = materializationChanged && hasTrackedUsage;
             if (!hasTrackedUsage)
             {
@@ -350,7 +449,7 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
         {
             string normalizedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(collectionId);
             if (IsDisposing || !_collections.TryGetValue(normalizedCollectionId, out removedState)
-                || !TryWriteCollections(_collections
+                || !_store.TrySave(_collections
                     .Where(pair => !string.Equals(pair.Key, normalizedCollectionId, StringComparison.OrdinalIgnoreCase))
                     .Select(static pair => pair.Value.Record)))
             {
@@ -363,7 +462,7 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
             if (revisionStatus != PersistentMutationStatus.Success)
             {
                 _collections.Add(normalizedCollectionId, removedState);
-                bool restored = TryWriteCollections(_collections.Values.Select(static current => current.Record));
+                bool restored = _store.TrySave(_collections.Values.Select(static current => current.Record));
                 if (!restored)
                 {
                     _ = _collections.Remove(normalizedCollectionId);
@@ -385,7 +484,13 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
         return true;
     }
 
-    public ObjectCollectionMaterializationState EnsureCollectionMaterialized(string collectionId, IReadOnlyList<ObjectSnapshot>? additionalSnapshots = null, bool forceResolve = false)
+    public ObjectCollectionMaterializationState EnsureCollectionMaterialized(string collectionId, bool forceResolve = false)
+        => EnsureCollectionMaterialized(collectionId, null, forceResolve);
+
+    public ObjectCollectionMaterializationState EnsureCollectionMaterialized(ObjectSnapshot snapshot, bool forceResolve = false)
+        => EnsureCollectionMaterialized(snapshot.CollectionId, snapshot, forceResolve);
+
+    private ObjectCollectionMaterializationState EnsureCollectionMaterialized(string collectionId, ObjectSnapshot? edit, bool forceResolve)
     {
         string normalizedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(collectionId);
 
@@ -403,9 +508,9 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
                 return ObjectCollectionMaterializationState.Current;
             }
 
-            CollectionUsage usage = ResolveCollectionUsageLocked(state, additionalSnapshots);
+            var signature = state.Usage.Including(edit);
 
-            if (usage.Snapshots.Count == 0)
+            if (signature.Count == 0)
             {
                 stateChanged = ClearMaterializationLocked(state);
                 stateChanged |= _resolvedCollectionStore.RemoveCollection(normalizedCollectionId);
@@ -413,26 +518,18 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
             }
             else
             {
-                CollectionMaterializationStamp stamp = CreateMaterializationStampLocked(state, usage.Signature);
-                bool isCurrent = IsMaterializedLocked(state, stamp);
-                stateChanged = forceResolve || (!isCurrent && !HasPendingResolveLocked(state, stamp));
-                materializationState = isCurrent && !forceResolve
-                    ? ObjectCollectionMaterializationState.Current
-                    : ObjectCollectionMaterializationState.Pending;
+                CollectionMaterializationStamp stamp = new(signature, state.MaterializationGeneration, state.InvalidationVersion);
+                bool pending = state.IsResolving;
+                var existing = pending ? state.PendingMaterialization : state.CurrentMaterialization;
+                stateChanged = forceResolve || !existing.Matches(stamp);
+                materializationState = pending || stateChanged
+                    ? ObjectCollectionMaterializationState.Pending
+                    : ObjectCollectionMaterializationState.Current;
 
                 if (stateChanged)
                 {
-                    state.StatusText = "waiting to resolve object collection";
-                    state.ResolveState = ObjectCollectionResolveState.Resolving;
-                    state.Warnings = [];
-                    state.KeepingLastGoodSnapshot = false;
                     state.ForceNextRuntimeRefresh |= forceResolve;
-                    CancelResolveLocked(state.ResolveCancellation);
-                    CancellationTokenSource cancellation = new();
-                    state.ResolveCancellation = cancellation;
-                    state.PendingMaterialization = stamp;
-                    _resolveTasks.Add(cancellation, Task.Run(() =>
-                        ResolveCollectionAsync(normalizedCollectionId, usage, cancellation, stamp)));
+                    StartResolveLocked(state, state.Usage.Capture(edit), stamp);
                 }
             }
         }
@@ -445,26 +542,64 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
         return materializationState;
     }
 
+    private void StartResolveLocked(CollectionState state, ObjectSnapshot[] snapshots, CollectionMaterializationStamp stamp)
+    {
+        state.StatusText = "waiting to resolve object collection";
+        state.ResolveState = ObjectCollectionResolveState.Resolving;
+        state.Warnings = [];
+        state.KeepingLastGoodSnapshot = false;
+        CancelResolveLocked(state.ResolveCancellation);
+
+        string id = state.Record.CollectionId;
+        CancellationTokenSource cancellation = new();
+        state.ResolveCancellation = cancellation;
+        state.PendingMaterialization = stamp;
+        var request = new ResolveRequest(id, snapshots, state.Usage.Signature, stamp, cancellation);
+        _resolveTasks.Add(cancellation, Task.Run(() => ResolveCollectionAsync(request)));
+    }
+
     public void RefreshCollectionUsage(ObjectSnapshot? previousSnapshot, ObjectSnapshot? nextSnapshot)
     {
-        if (IsDisposing)
-        {
+        if (previousSnapshot?.CollectionId.Length is not > 0 && nextSnapshot?.CollectionId.Length is not > 0)
             return;
-        }
 
-        List<string> affectedCollectionIds;
+        if (previousSnapshot != null && nextSnapshot != null && previousSnapshot.Id == nextSnapshot.Id
+            && ObjectCollectionKeyUtility.Matches(previousSnapshot.CollectionId, nextSnapshot.CollectionId))
+            previousSnapshot = null;
+
+        string? removed;
+        string? added;
         lock (_stateLock)
         {
             if (IsDisposing)
                 return;
 
-            affectedCollectionIds = UpdateTrackedUsageLocked(previousSnapshot, nextSnapshot);
+            removed = previousSnapshot == null ? null : UpdateTrackedUsageLocked(previousSnapshot, remove: true);
+            added = nextSnapshot == null ? null : UpdateTrackedUsageLocked(nextSnapshot, remove: false);
         }
 
-        foreach (string collectionId in affectedCollectionIds)
+        if (removed != null && !string.Equals(removed, added, StringComparison.Ordinal))
+            EnsureCollectionMaterialized(removed);
+        if (added != null)
+            EnsureCollectionMaterialized(added);
+    }
+
+    public void ReleaseCollectionUsage(IReadOnlyList<ObjectSnapshot> removed)
+    {
+        HashSet<string>? affected = null;
+        lock (_stateLock)
         {
-            EnsureCollectionMaterialized(collectionId);
+            if (IsDisposing)
+                return;
+
+            for (int i = 0; i < removed.Count; ++i)
+                if (UpdateTrackedUsageLocked(removed[i], remove: true) is { } id)
+                    (affected ??= new(StringComparer.OrdinalIgnoreCase)).Add(id);
         }
+
+        if (affected != null)
+            foreach (string id in affected)
+                EnsureCollectionMaterialized(id);
     }
 
     public async ValueTask DisposeAsync()
@@ -520,107 +655,6 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
     private bool IsDisposing
         => _disposeState.IsDisposing;
 
-    private void LoadPersistedCollections()
-    {
-        ObjectCollectionsFile document = LoadCollectionsDocument();
-        lock (_stateLock)
-        {
-            _collections.Clear();
-            foreach (ObjectCollection? record in document.Collections)
-            {
-                if (!TryNormalizeRecord(record, out ObjectCollection normalizedRecord))
-                {
-                    _canWriteCollections = false;
-                    _logger.LogWarning(
-                        "skipping invalid persisted object collection record with collection id '{CollectionId}'",
-                        record?.CollectionId);
-                    continue;
-                }
-
-                if (!_collections.TryAdd(normalizedRecord.CollectionId, new CollectionState
-                    {
-                        Record = normalizedRecord,
-                        ResolveState = ObjectCollectionResolveState.Inactive,
-                        StatusText = IdleStatusText,
-                    }))
-                {
-                    _canWriteCollections = false;
-                    _logger.LogWarning("duplicate persisted object collection {CollectionId}; collection writes are disabled", normalizedRecord.CollectionId);
-                }
-            }
-        }
-    }
-
-    private ObjectCollectionsFile LoadCollectionsDocument()
-    {
-        if (!_fileSystem.FileExists(_pathService.ObjectCollectionsPath))
-        {
-            return new ObjectCollectionsFile();
-        }
-
-        _canWriteCollections = false;
-        try
-        {
-            ObjectCollectionsFile? document = JsonSerializer.Deserialize<ObjectCollectionsFile>(
-                JsonDocumentUtility.ReadFile(_fileSystem, _pathService.ObjectCollectionsPath),
-                JsonOptions);
-            if (document is null)
-            {
-                return new ObjectCollectionsFile();
-            }
-
-            if (document.Version != 1)
-            {
-                _logger.LogWarning("unsupported object collections version {Version}", document.Version);
-                return new ObjectCollectionsFile();
-            }
-
-            if (document.Collections is null)
-            {
-                _logger.LogWarning("object collections file has no collection list");
-                return new ObjectCollectionsFile();
-            }
-
-            _canWriteCollections = true;
-            return document;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "failed to load object collections");
-        }
-
-        return new ObjectCollectionsFile();
-    }
-
-    private bool TryWriteCollections(IEnumerable<ObjectCollection> collections)
-        => TryWriteDocument(new ObjectCollectionsFile
-        {
-            Collections = collections
-                .OrderBy(static record => record.Name, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(static record => record.CollectionId, StringComparer.OrdinalIgnoreCase)
-                .ToList(),
-        });
-
-    private bool TryWriteDocument(ObjectCollectionsFile document)
-    {
-        if (!_canWriteCollections)
-        {
-            return false;
-        }
-
-        try
-        {
-            string json = JsonSerializer.Serialize(document, JsonOptions);
-            JsonDocumentUtility.WriteFile(_fileSystem, _pathService.ObjectCollectionsPath, json);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "failed to save object collections");
-            return false;
-        }
-    }
-
     private static void ResetRuntimeStateLocked(CollectionState state)
     {
         state.ResolveState = ObjectCollectionResolveState.Inactive;
@@ -643,84 +677,15 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
         return changed;
     }
 
-    private static CollectionUsage ResolveCollectionUsageLocked(CollectionState state, IReadOnlyList<ObjectSnapshot>? additionalSnapshots)
+    private string? UpdateTrackedUsageLocked(ObjectSnapshot snapshot, bool remove)
     {
-        IReadOnlyCollection<ObjectSnapshot> usage = state.TrackedSnapshots.Values;
+        var id = snapshot.CollectionId.AsSpan().Trim();
 
-        if (additionalSnapshots is { Count: > 0 })
-        {
-            Dictionary<Guid, ObjectSnapshot> usageById = new(state.TrackedSnapshots);
-            foreach (ObjectSnapshot snapshot in additionalSnapshots.Where(snapshot =>
-                         string.Equals(snapshot.CollectionId, state.Record.CollectionId, StringComparison.OrdinalIgnoreCase)))
-                usageById[snapshot.Id] = snapshot;
+        if (id.IsEmpty || !_collections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(id, out var state))
+            return null;
 
-            usage = usageById.Values;
-        }
-
-        IReadOnlyList<ObjectSnapshot> snapshots = usage.OrderBy(static snapshot => snapshot.Id).ToList();
-        return new CollectionUsage(snapshots, BuildUsageSignature(snapshots), state.UsageGeneration);
-    }
-
-    private List<string> UpdateTrackedUsageLocked(ObjectSnapshot? previousSnapshot, ObjectSnapshot? nextSnapshot)
-    {
-        HashSet<string> affectedCollectionIds = new(StringComparer.OrdinalIgnoreCase);
-        UpdateTrackedUsageLocked(previousSnapshot, affectedCollectionIds, remove: true);
-        UpdateTrackedUsageLocked(nextSnapshot, affectedCollectionIds, remove: false);
-        return affectedCollectionIds.ToList();
-    }
-
-    private void UpdateTrackedUsageLocked(ObjectSnapshot? snapshot, ISet<string> affectedCollectionIds, bool remove)
-    {
-        if (snapshot is null)
-        {
-            return;
-        }
-
-        string collectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId);
-        if (collectionId.Length == 0
-         || !_collections.TryGetValue(collectionId, out CollectionState? state))
-        {
-            return;
-        }
-
-        affectedCollectionIds.Add(collectionId);
-        if (remove)
-        {
-            if (state.TrackedSnapshots.Remove(snapshot.Id))
-            {
-                checked
-                {
-                    state.UsageGeneration++;
-                }
-            }
-
-            return;
-        }
-
-        if (!state.TrackedSnapshots.TryGetValue(snapshot.Id, out ObjectSnapshot? previousSnapshot)
-         || !Equals(previousSnapshot, snapshot))
-        {
-            checked
-            {
-                state.UsageGeneration++;
-            }
-        }
-
-        state.TrackedSnapshots[snapshot.Id] = snapshot;
-    }
-
-    private static string BuildUsageSignature(IReadOnlyCollection<ObjectSnapshot> snapshots)
-    {
-        if (snapshots.Count == 0)
-        {
-            return string.Empty;
-        }
-
-        return string.Join(
-            "\n",
-            snapshots
-                .Select(static snapshot => $"{snapshot.Id:N}|{snapshot.Kind}|{ObjectResourceRoots.FromModel(snapshot.Model)}|{(snapshot.Model as FurnitureModel)?.MaterialItem?.ItemId ?? 0}")
-                .OrderBy(static signature => signature, StringComparer.OrdinalIgnoreCase));
+        bool changed = remove ? state.Usage.Remove(snapshot.Id) : state.Usage.Set(snapshot);
+        return changed ? state.Record.CollectionId : null;
     }
 
     private void HandleModDataChange(ObjectModDataChange invalidation)
@@ -746,7 +711,7 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
                 }
 
                 affectedCollectionIds.Add(collectionId);
-                if (state.TrackedSnapshots.Count == 0)
+                if (state.Usage.Count == 0)
                 {
                     continue;
                 }
@@ -784,12 +749,10 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
         }
     }
 
-    private async Task ResolveCollectionAsync(
-        string collectionId,
-        CollectionUsage usage,
-        CancellationTokenSource resolveCancellation,
-        CollectionMaterializationStamp materializationStamp)
+    private async Task ResolveCollectionAsync(ResolveRequest request)
     {
+        string collectionId = request.CollectionId;
+        var resolveCancellation = request.Cancellation;
         try
         {
             ObjectCollection record;
@@ -802,20 +765,20 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
                     return;
                 }
 
-                record = CloneCollectionRecord(state.Record);
+                record = state.Record.DeepCopy();
             }
 
             ObjectCollectionResolveResult result = await _resolver.ResolveAsync(
-                record, usage.Snapshots, resolveCancellation.Token).ConfigureAwait(false);
-            if (TryApplyResolveResult(collectionId, usage, resolveCancellation, materializationStamp, result))
+                record, request.Snapshots, resolveCancellation.Token).ConfigureAwait(false);
+            if (TryApplyResolveResult(request, result))
             {
                 DiagnosticLog.Write(() => _logger.LogInformation(
-                    "object collection {CollectionId} resolve result {ResolveState} with {RedirectCount} redirects for {UsageCount} objects: {StatusText}",
-                    collectionId, result.ResolveState, result.Redirects.Count, usage.Snapshots.Count, result.StatusText));
+                    "object collection {CollectionId} resolve result {ResolveState} with {RedirectCount} redirects for {UsageCount} distinct resource requests: {StatusText}",
+                    collectionId, result.ResolveState, result.Redirects.Count, request.Snapshots.Length, result.StatusText));
                 RaiseCollectionsChanged();
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (resolveCancellation.IsCancellationRequested)
         {
             // ignore replaced resolve requests
         }
@@ -824,7 +787,7 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
             ObjectCollectionResolveResult failure = ObjectCollectionResolveResult.Failed(
                 $"object collection resolve failed: {ex.Message}");
 
-            if (TryApplyResolveResult(collectionId, usage, resolveCancellation, materializationStamp, failure))
+            if (TryApplyResolveResult(request, failure))
             {
                 DiagnosticLog.Write(() => _logger.LogWarning(ex, "object collection {CollectionId} resolve task failed", collectionId));
                 RaiseCollectionsChanged();
@@ -836,26 +799,18 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
         }
     }
 
-    private bool TryApplyResolveResult(
-        string collectionId,
-        CollectionUsage usage,
-        CancellationTokenSource resolveCancellation,
-        CollectionMaterializationStamp materializationStamp,
-        ObjectCollectionResolveResult resolveResult)
+    private bool TryApplyResolveResult(ResolveRequest request, ObjectCollectionResolveResult resolveResult)
     {
         lock (_stateLock)
         {
-            if (IsDisposing
-                || resolveCancellation.IsCancellationRequested
-                || !_collections.TryGetValue(collectionId, out CollectionState? state)
-                || !CanApplyResolveResultLocked(state, usage, resolveCancellation, materializationStamp))
-            {
+            if (IsDisposing || request.Cancellation.IsCancellationRequested
+                || !_collections.TryGetValue(request.CollectionId, out var state) || !request.IsCurrent(state))
                 return false;
-            }
 
+            var materializationStamp = request.Stamp;
             ObjectCollectionResolveData? retainedSnapshot = null;
             bool keepLastGoodSnapshot = resolveResult.KeepLastGoodSnapshot
-                && state.CurrentMaterialization.MatchesUsage(usage.Signature, state.MaterializationGeneration)
+                && state.CurrentMaterialization.MatchesUsage(materializationStamp)
                 && _resolvedCollectionStore.TryGetCollection(state.Record.CollectionId, out retainedSnapshot);
 
             state.CurrentMaterialization = materializationStamp;
@@ -916,143 +871,6 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
         }
     }
 
-    private static bool CanApplyResolveResultLocked(
-        CollectionState state,
-        CollectionUsage usage,
-        CancellationTokenSource resolveCancellation,
-        CollectionMaterializationStamp materializationStamp)
-    {
-        if (!ReferenceEquals(state.ResolveCancellation, resolveCancellation)
-         || state.MaterializationGeneration != materializationStamp.MaterializationGeneration
-         || state.InvalidationVersion != materializationStamp.InvalidationVersion)
-        {
-            return false;
-        }
-
-        return state.UsageGeneration == usage.UsageGeneration
-            || string.Equals(BuildUsageSignature(state.TrackedSnapshots.Values), usage.Signature, StringComparison.Ordinal);
-    }
-
-    private static CollectionMaterializationStamp CreateMaterializationStampLocked(CollectionState state, string usageSignature)
-        => new(usageSignature, state.MaterializationGeneration, state.InvalidationVersion);
-
-    private static bool HasPendingResolveLocked(CollectionState state, CollectionMaterializationStamp materializationStamp)
-        => state.ResolveCancellation is { IsCancellationRequested: false }
-            && state.PendingMaterialization == materializationStamp;
-
-    private static bool IsMaterializedLocked(CollectionState state, CollectionMaterializationStamp materializationStamp)
-        => state.CurrentMaterialization == materializationStamp;
-
-    private static bool TryNormalizeRecord(ObjectCollection? record, out ObjectCollection normalizedRecord)
-    {
-        if (record is null)
-        {
-            normalizedRecord = default!;
-            return false;
-        }
-
-        string collectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(record.CollectionId);
-        string normalizedName = TextUtility.TrimOrEmpty(record.Name);
-        if (collectionId.Length == 0 || normalizedName.Length == 0 || record.Entries is null)
-        {
-            normalizedRecord = default!;
-            return false;
-        }
-
-        List<ObjectCollectionModSettings> normalizedEntries = [];
-        foreach (ObjectCollectionModSettings? entry in record.Entries)
-        {
-            if (!TryNormalizeEntry(entry, out ObjectCollectionModSettings normalizedEntry))
-            {
-                normalizedRecord = default!;
-                return false;
-            }
-
-            if (normalizedEntry.ModDirectory.Length > 0)
-            {
-                normalizedEntries.Add(normalizedEntry);
-            }
-        }
-
-        List<ObjectCollectionModSettings> entries = normalizedEntries
-            .GroupBy(static entry => ObjectCollectionKeyUtility.NormalizeModDirectory(entry.ModDirectory), StringComparer.OrdinalIgnoreCase)
-            .Select(static group => group.Last())
-            .OrderByDescending(static entry => entry.Priority)
-            .ThenBy(static entry => entry.ModName, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(static entry => entry.ModDirectory, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        normalizedRecord = new ObjectCollection
-        {
-            CollectionId = collectionId,
-            Name = normalizedName,
-            Entries = entries,
-        };
-        return true;
-    }
-
-    private static bool TryNormalizeEntry(ObjectCollectionModSettings? entry, out ObjectCollectionModSettings normalizedEntry)
-    {
-        normalizedEntry = default!;
-        if (entry?.Settings is null)
-        {
-            return false;
-        }
-
-        Dictionary<string, List<string>> settings = new(StringComparer.Ordinal);
-        foreach ((string groupName, List<string>? optionNames) in entry.Settings)
-        {
-            string normalizedGroupName = CollectionModSettingsUtility.NormalizeGroupName(groupName);
-            if (!CollectionModSettingsUtility.TryNormalizeOptionNames(optionNames, out List<string> normalizedOptions))
-            {
-                return false;
-            }
-
-            settings[normalizedGroupName] = normalizedOptions;
-        }
-
-        normalizedEntry = new ObjectCollectionModSettings
-        {
-            ModDirectory = TextUtility.TrimOrEmpty(entry.ModDirectory),
-            ModName = TextUtility.TrimOrEmpty(entry.ModName),
-            Enabled = entry.Enabled,
-            Priority = entry.Priority,
-            Settings = settings,
-        };
-        return true;
-    }
-
-    private static bool AreEntriesEqual(IReadOnlyList<ObjectCollectionModSettings> left, IReadOnlyList<ObjectCollectionModSettings> right)
-    {
-        if (left.Count != right.Count)
-        {
-            return false;
-        }
-
-        for (int index = 0; index < left.Count; ++index)
-        {
-            if (!AreEntriesEqual(left[index], right[index]))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static bool AreEntriesEqual(ObjectCollectionModSettings left, ObjectCollectionModSettings right)
-    {
-        if (!string.Equals(left.ModDirectory, right.ModDirectory, StringComparison.OrdinalIgnoreCase)
-         || !string.Equals(left.ModName, right.ModName, StringComparison.OrdinalIgnoreCase)
-         || left.Enabled != right.Enabled
-         || left.Priority != right.Priority)
-        {
-            return false;
-        }
-
-        return CollectionModSettingsUtility.AreEqual(left.Settings, right.Settings);
-    }
-
     private PersistentMutationStatus AdvanceDependentRevisions(IReadOnlySet<string> collectionIds)
     {
         bool standaloneAffected = _persistenceState.GetStandaloneSnapshots().Any(snapshot => collectionIds.Contains(
@@ -1071,32 +889,12 @@ internal sealed class ObjectCollectionManager : IObjectCollectionManager
     private static ObjectCollectionSnapshot CreateSnapshot(CollectionState state)
         => new()
         {
-            Record = CloneCollectionRecord(state.Record),
+            Record = state.Record.DeepCopy(),
             ResolveState = state.ResolveState,
             StatusText = state.StatusText,
             Warnings = state.Warnings.ToList(),
             KeepingLastGoodSnapshot = state.KeepingLastGoodSnapshot,
             RedirectCount = state.RedirectCount,
-        };
-
-    private static ObjectCollection CloneCollectionRecord(ObjectCollection record)
-        => new()
-        {
-            CollectionId = record.CollectionId,
-            Name = record.Name,
-            Entries = record.Entries
-                .Select(CloneCollectionEntry)
-                .ToList(),
-        };
-
-    private static ObjectCollectionModSettings CloneCollectionEntry(ObjectCollectionModSettings entry)
-        => new()
-        {
-            ModDirectory = entry.ModDirectory,
-            ModName = entry.ModName,
-            Enabled = entry.Enabled,
-            Priority = entry.Priority,
-            Settings = CollectionModSettingsUtility.CloneSettings(entry.Settings),
         };
 
     private void RaiseCollectionsChanged()

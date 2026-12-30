@@ -47,10 +47,7 @@ internal sealed class ObjectMemoryResourceRegistry
             throw new ArgumentException("memory resource path must fit the native UTF8 path buffer without embedded nulls", nameof(gamePath));
         }
 
-        ObjectMemoryResource resource = new(
-            memoryPath,
-            normalizedGamePath,
-            data.ToArray());
+        ObjectMemoryResource resource = new(memoryPath, normalizedGamePath, data.AsSpan().ToArray());
 
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();
         lock (_stateLock)
@@ -81,7 +78,7 @@ internal sealed class ObjectMemoryResourceRegistry
                 return;
             }
 
-            List<string> unreferencedPaths = [];
+            ImmutableDictionary<string, ObjectMemoryResource>.Builder? resources = null;
             foreach (string path in ownerPaths)
             {
                 int remainingOwners = _ownerCountByPath[path] - 1;
@@ -95,10 +92,11 @@ internal sealed class ObjectMemoryResourceRegistry
                 }
 
                 _ownerCountByPath.Remove(path);
-                unreferencedPaths.Add(path);
+                (resources ??= _resourcesByPath.ToBuilder()).Remove(path);
             }
 
-            Volatile.Write(ref _resourcesByPath, _resourcesByPath.RemoveRange(unreferencedPaths));
+            if (resources != null)
+                Volatile.Write(ref _resourcesByPath, resources.ToImmutable());
         }
     }
 
@@ -106,30 +104,30 @@ internal sealed class ObjectMemoryResourceRegistry
     {
         resource = default;
         string normalizedOwnerId = TextUtility.TrimOrEmpty(ownerId);
-        if (normalizedOwnerId.Length == 0
-            || !ObjectMemoryResourcePathUtility.TryParse(memoryResourcePath, out ObjectMemoryResourcePath memoryPath))
-        {
+        if (normalizedOwnerId.Length == 0)
             return false;
-        }
 
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferWrites();
         lock (_stateLock)
         {
-            if (!_resourcesByPath.TryGetValue(memoryPath.Path, out resource))
-            {
+            if (!TryGetResource(memoryResourcePath, out resource))
                 return false;
-            }
 
-            AddOwnerPath(normalizedOwnerId, memoryPath.Path);
+            AddOwnerPath(normalizedOwnerId, resource.MemoryPath);
             return true;
         }
     }
 
     public bool TryGetResource(string memoryResourcePath, out ObjectMemoryResource resource)
     {
+        var resources = Volatile.Read(ref _resourcesByPath);
+        if (!string.IsNullOrEmpty(memoryResourcePath) && resources.TryGetValue(memoryResourcePath, out resource)
+            && string.Equals(resource.MemoryPath, memoryResourcePath, StringComparison.Ordinal))
+            return true;
+
         resource = default;
-        return ObjectMemoryResourcePathUtility.TryParse(memoryResourcePath, out ObjectMemoryResourcePath memoryPath)
-            && Volatile.Read(ref _resourcesByPath).TryGetValue(memoryPath.Path, out resource);
+        return ObjectMemoryResourcePathUtility.TryParse(memoryResourcePath, out var path)
+            && resources.TryGetValue(path.Path, out resource);
     }
 
     public void Clear()

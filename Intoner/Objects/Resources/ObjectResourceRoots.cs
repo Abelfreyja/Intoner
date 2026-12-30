@@ -4,6 +4,30 @@ using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.Resources;
 
+internal readonly record struct ObjectResourceKey(string Path, string CollectionId, long Revision)
+{
+    public static ObjectResourceKey? Resolve(IObjectResolvedCollectionStore collections, string path, string collectionId)
+    {
+        path = ObjectResolvedPath.FromGamePath(path).Path.ToLowerInvariant();
+        if (path.Length == 0)
+            return null;
+
+        if (collectionId.Length == 0)
+            return new(path, string.Empty, 0);
+
+        return collections.TryGetCollection(collectionId, out var collection) && collection.GetResourceRevision(path) is { } revision
+            ? new(path, collection.CollectionId, revision) : null;
+    }
+
+    public bool IsCurrent(IObjectResolvedCollectionStore collections)
+        => CollectionId is "" || collections.TryGetCollection(CollectionId, out var collection) && Matches(collection);
+
+    public bool Matches(ObjectCollectionResolveData? collection)
+        => collection is null
+            ? CollectionId is ""
+            : string.Equals(collection.CollectionId, CollectionId, StringComparison.Ordinal) && collection.GetResourceRevision(Path) == Revision;
+}
+
 internal readonly record struct ObjectResourceRoots(string Primary, string Collision)
 {
     public static ObjectResourceRoots FromModel(ObjectData model)

@@ -33,7 +33,7 @@ internal sealed unsafe class VfxObjectRuntime : DrawObjectRuntime
         => _needsPlaybackApply
         || _needsVisualReplay
         || HasActiveLoopReplay
-        || (_resource.HasCollection && !_rootHandleRegistration.IsRegistered);
+        || (_resource.IsScoped && !_rootHandleRegistration.IsRegistered);
 
     protected override DrawObject* DrawObjectPointer => (DrawObject*)_vfxObject;
 
@@ -332,7 +332,7 @@ internal sealed unsafe class VfxObjectRuntime : DrawObjectRuntime
 
     private void UpdateRegisteredRootHandle()
     {
-        if (_resource.HasCollection && _vfxObject != null)
+        if (_resource.IsScoped && _vfxObject != null)
             _rootHandleRegistration.UpdateRootHandle(_resourceTracker, (nint)ObjectSceneInterop.GetVfxResourceHandle(_vfxObject), _resource);
     }
 }

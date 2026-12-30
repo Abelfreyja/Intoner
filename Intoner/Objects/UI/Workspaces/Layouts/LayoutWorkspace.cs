@@ -175,7 +175,7 @@ internal sealed class LayoutWorkspace
     private void DrawLayoutListEntryContextMenu(ObjectLayoutSnapshot layout)
     {
         bool enabled = _layoutManager.IsLayoutEnabled(layout.Id);
-        SceneSelectionMenu.DrawChildren(_interaction.Selection, enabled ? layout.Objects : [],
+        SceneSelectionMenu.DrawChildren(_interaction.Selection, enabled ? SceneItemSelection.Roots(layout.Objects, layout.Groups) : [],
             enabled ? layout.Environments.Select(entry => ((Guid?)layout.Id, entry)) : []);
         EditorContextMenu.DrawSeparator();
 

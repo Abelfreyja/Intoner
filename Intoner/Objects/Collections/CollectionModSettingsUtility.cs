@@ -27,6 +27,23 @@ internal static class CollectionModSettingsUtility
         return true;
     }
 
+    public static bool TryNormalize(Dictionary<string, List<string>>? settings, out Dictionary<string, List<string>> normalized)
+    {
+        normalized = new(StringComparer.Ordinal);
+        if (settings is null)
+            return false;
+
+        foreach (var (group, options) in settings)
+        {
+            if (!TryNormalizeOptionNames(options, out var names))
+                return false;
+
+            normalized[NormalizeGroupName(group)] = names;
+        }
+
+        return true;
+    }
+
     public static Dictionary<string, List<string>> CloneSettings(IReadOnlyDictionary<string, List<string>> settings)
         => settings.ToDictionary(
             static pair => pair.Key,
@@ -44,19 +61,8 @@ internal static class CollectionModSettingsUtility
 
         foreach ((string groupName, List<string> optionNames) in left)
         {
-            if (!right.TryGetValue(groupName, out List<string>? rightOptionNames)
-             || optionNames.Count != rightOptionNames.Count)
-            {
+            if (!right.TryGetValue(groupName, out var other) || !optionNames.SequenceEqual(other, StringComparer.Ordinal))
                 return false;
-            }
-
-            for (int index = 0; index < optionNames.Count; ++index)
-            {
-                if (!string.Equals(optionNames[index], rightOptionNames[index], StringComparison.Ordinal))
-                {
-                    return false;
-                }
-            }
         }
 
         return true;
@@ -70,7 +76,7 @@ internal static class CollectionModSettingsUtility
             return true;
         }
 
-        foreach (string savedGroupName in settings.Keys.ToArray())
+        foreach (string savedGroupName in settings.Keys)
         {
             if (string.Equals(savedGroupName, normalizedGroupName, StringComparison.OrdinalIgnoreCase))
             {

@@ -10,7 +10,9 @@ namespace Intoner.Objects.UI.Components;
 
 internal sealed class EditorColorField
 {
-    internal static FloatDragSettings ChannelDrag(float maxComponent) => new(0f, maxComponent, .005f);
+    private static readonly FloatDragFormat ChannelFormat = FloatDragFormat.Fixed(3);
+
+    internal static FloatDragSettings ChannelDrag(float maxComponent) => new(0f, maxComponent, .005f) { Format = ChannelFormat };
 
     internal readonly record struct Palette(Vector4 First, int ObjectCount = 1, bool MixedAlpha = false, (Vector3 Color, int Count)[]? Colors = null)
     {
@@ -177,7 +179,7 @@ internal sealed class EditorColorField
             float value = shared ?? palette.First[axis];
             string id = axis switch { 0 => "color_r", 1 => "color_g", _ => "color_b" };
 
-            if (EditorPropertyTable.DrawDragFloatInput(id, ref value, drag, shared.HasValue ? "%.3f" : ""))
+            if (EditorPropertyTable.DrawDragFloatInput(id, ref value, drag, shared.HasValue ? null : string.Empty))
             {
                 value = drag.Clamp(value);
                 edit = new(new(axis == 0 ? value : null, axis == 1 ? value : null, axis == 2 ? value : null), null);

@@ -105,14 +105,44 @@ internal sealed class EditorSelectionService
 internal sealed class SceneItemSelection : OrderedSelection<Guid>, IEditorSelection
 {
     private EditorSceneGroups _groups = EditorSceneGroups.Empty;
+    private IReadOnlyDictionary<Guid, SceneItemSnapshot> _placed = new Dictionary<Guid, SceneItemSnapshot>();
+    private IReadOnlyList<ObjectSnapshot>? _objects;
+
+    private protected override void Invalidate() => _objects = null;
+
+    public IReadOnlyList<ObjectSnapshot> ResolveObjects()
+    {
+        if (_objects is not null)
+            return _objects;
+
+        if (Count == 0)
+            return [];
+
+        List<ObjectSnapshot> objects = new(Count);
+        foreach (Guid id in Ids)
+        {
+            switch (_placed.GetValueOrDefault(id))
+            {
+                case ObjectSnapshot item:
+                    objects.Add(item);
+                    break;
+                case SceneGroupSnapshot:
+                    objects.AddRange(_groups.Members(id));
+                    break;
+            }
+        }
+
+        return _objects = objects;
+    }
 
     public SceneSelectionSnapshot Capture()
         => SceneSelectionSnapshot.ForItems(Ids);
 
+    public static IEnumerable<SceneItemSnapshot> Roots(IEnumerable<ObjectSnapshot> objects, IEnumerable<SceneGroupSnapshot> groups)
+        => objects.Where(static item => item.GroupId is null).Concat<SceneItemSnapshot>(groups);
+
     public SceneSelectionSnapshot ForPlacement(Guid? layoutId, ObjectSceneContent content)
-        => content.Objects.Count == 0 && content.Groups.Count == 0 ? SceneSelectionSnapshot.Empty
-            : SceneSelectionSnapshot.ForItems(content.Objects.Where(static item => !item.Locked && item.GroupId is null)
-                .Select(static item => item.Id).Concat(content.Groups.Where(static group => !group.Locked).Select(static group => group.Id)));
+        => SceneSelectionSnapshot.ForItems(Roots(content.Objects, content.Groups).Where(static item => !item.Locked).Select(static item => item.Id));
 
     public bool TryRestore(SceneSelectionSnapshot snapshot, SelectionRestoreContext? context)
     {
@@ -135,14 +165,18 @@ internal sealed class SceneItemSelection : OrderedSelection<Guid>, IEditorSelect
     public static bool IsSelectable(IReadOnlyDictionary<Guid, SceneItemSnapshot> items, Guid id)
         => items.TryGetValue(id, out var item) && !item.Locked;
 
-    public void UpdateGroups(EditorSceneGroups groups)
+    public void UpdateScene(EditorSceneState.EditorSceneData scene)
     {
-        _groups = groups;
-        TryPrune(this, static (selection, id) => !selection._groups.TryGetOwner(id, out Guid owner) || !selection.Contains(owner));
+        _groups = scene.Groups;
+        _placed = scene.ItemLookup;
+        Invalidate();
+        TryPrune(this, static (selection, id) => selection.ParentOf(id) is not { } owner || !selection.Contains(owner));
     }
 
-    public Guid ResolveWorldSelectionId(Guid id)
-        => _groups.TryGetOwner(id, out Guid owner) ? owner : id;
+    private protected override Guid? ParentOf(Guid id)
+        => _groups.TryGetOwner(id, out Guid owner) ? owner : null;
+
+    public Guid ResolveWorldSelectionId(Guid id) => ParentOf(id) ?? id;
 
     public override bool Includes(Guid id) => GetRole(id) != EditorSelectionRole.None;
 
@@ -153,7 +187,7 @@ internal sealed class SceneItemSelection : OrderedSelection<Guid>, IEditorSelect
 
         if (!Contains(id))
         {
-            if (!_groups.TryGetOwner(id, out Guid owner) || !Contains(owner))
+            if (ParentOf(id) is not { } owner || !Contains(owner))
                 return EditorSelectionRole.None;
 
             id = owner;
@@ -167,7 +201,7 @@ internal sealed class SceneItemSelection : OrderedSelection<Guid>, IEditorSelect
         if (_groups.Items.Count == 0)
             return;
 
-        if (_groups.TryGetOwner(id, out Guid owner))
+        if (ParentOf(id) is { } owner)
         {
             Exclude(owner);
             return;

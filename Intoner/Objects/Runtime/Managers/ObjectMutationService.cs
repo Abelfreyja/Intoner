@@ -96,7 +96,7 @@ internal interface IObjectSceneMutationService
     /// <summary> creates one active object entry from the given snapshot </summary>
     bool TryCreateActiveObject(ObjectSnapshot snapshot, ObjectSceneSource source);
 
-    /// <summary> disposes active entries removed from the desired scene </summary>
+    /// <summary> disposes removed runtimes and releases their collection usage </summary>
     void DestroyEntries(IEnumerable<ObjectSceneEntry> entries);
 
     /// <summary> updates an active runtime from saved scene state without writing persistence </summary>
@@ -111,8 +111,6 @@ internal interface IObjectSceneMutationService
     /// <returns> true when replacement and ownership updates succeeded. </returns>
     bool TryReplaceObject(ObjectSnapshot snapshot, ObjectSceneSource source);
 
-    /// <summary> clears every active object entry and optionally its persisted state </summary>
-    void ClearAllActiveEntries(bool removePersistedState);
 }
 
 internal sealed class ObjectMutationService : IObjectMutationService, IObjectSceneMutationService
@@ -141,6 +139,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         Persist,
         PrepareBatch,
         RuntimeOnly,
+        Restore,
     }
 
     private static PersistentMutationStatus ToPersistentMutationStatus(ObjectUpdateStatus status)
@@ -936,6 +935,12 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
     {
         lock (_stateLock)
         {
+            if (!_objectKindService.CanCreate(snapshot.Kind))
+            {
+                _sceneState.SetRuntimeFailure(snapshot.Id, ObjectRuntimeFailureCodes.ServiceMissing);
+                return false;
+            }
+
             return CreateObjectCore(snapshot, out _, persistSnapshot: false, sourceOverride: source) == PersistentMutationStatus.Success;
         }
     }
@@ -977,7 +982,7 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             return PersistentMutationStatus.InvalidRequest;
         }
 
-        _objectCollectionManager.EnsureCollectionMaterialized(sanitizedSnapshot.CollectionId, [sanitizedSnapshot]);
+        _objectCollectionManager.EnsureCollectionMaterialized(sanitizedSnapshot);
 
         if (!_runtimeFactory.TryCreate(sanitizedSnapshot, out IObjectRuntime runtime, out string failureCode))
         {
@@ -1052,10 +1057,14 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
                 return false;
             }
 
+            PreparedObjectUpdate update = new(entry, entry.Snapshot, sanitizedSnapshot);
+
+            if (replace && update.HasChange)
+                _objectCollectionManager.EnsureCollectionMaterialized(sanitizedSnapshot);
+
             ObjectUpdateStatus status = replace
-                ? TryReplaceEntryRuntime(entry, entry.Snapshot, sanitizedSnapshot,
-                    persistSnapshot: false, sourceOverride: source, updateCollectionUsage: true, out _)
-                : ApplyActiveEntryUpdate(entry, entry.Snapshot, sanitizedSnapshot, ObjectUpdateMode.RuntimeOnly, source, out _);
+                ? TryReplaceEntryRuntime(update, ObjectUpdateMode.RuntimeOnly, source)
+                : ApplyActiveEntryUpdate(update, ObjectUpdateMode.RuntimeOnly, source, out _);
 
             if (status == ObjectUpdateStatus.Rejected)
             {
@@ -1068,37 +1077,34 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
 
     private bool TryRemoveActiveEntry(ObjectSceneEntry entry)
     {
-        _sceneState.TryRemoveEntry(entry.Snapshot.Id, out _);
-        return TryDestroyEntry(entry);
+        var snapshot = entry.Snapshot;
+        _sceneState.TryRemoveEntry(snapshot.Id, out _);
+        bool disposed = TryDisposeRuntime(entry.Runtime, snapshot.Id);
+        return TryRefreshCollectionUsage(snapshot, null) && disposed;
     }
 
     public void DestroyEntries(IEnumerable<ObjectSceneEntry> entries)
     {
+        List<ObjectSnapshot>? removed = null;
         foreach (var entry in entries)
         {
-            _ = TryDestroyEntry(entry);
-        }
-    }
+            var snapshot = entry.Snapshot;
+            if (snapshot.CollectionId.Length != 0)
+                (removed ??= []).Add(snapshot);
 
-    public void ClearAllActiveEntries(bool removePersistedState)
-    {
-        var entries = _sceneState.RemoveAllEntries();
-        if (entries.Count == 0)
-        {
+            _ = TryDisposeRuntime(entry.Runtime, snapshot.Id);
+        }
+
+        if (removed == null)
             return;
-        }
 
-        _logger.LogTrace("clearing {Count} active objects", entries.Count);
-        DestroyEntries(entries);
-
-        if (!removePersistedState)
+        try
         {
-            return;
+            _objectCollectionManager.ReleaseCollectionUsage(removed);
         }
-
-        foreach (var entry in entries)
+        catch (Exception ex)
         {
-            _ = _persistenceState.TryRemovePersistedSnapshot(entry.Snapshot.Id);
+            HandleCollectionFailure(ex);
         }
     }
 
@@ -1218,13 +1224,9 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             return ObjectUpdateStatus.Applied;
         }
 
-        ObjectUpdateStatus status = ApplyActiveEntryUpdate(
-            preparedUpdate.Entry!,
-            preparedUpdate.PreviousSnapshot,
-            preparedUpdate.NextSnapshot,
-            mode,
-            sourceOverride: preparedUpdate.ChangesLayout ? _persistenceState.ResolveSceneSource(preparedUpdate.NextSnapshot) : null,
-            out appliedSnapshot);
+        ObjectSceneSource source = preparedUpdate.ChangesLayout
+            ? _persistenceState.ResolveSceneSource(preparedUpdate.NextSnapshot) : preparedUpdate.Entry!.Source;
+        ObjectUpdateStatus status = ApplyActiveEntryUpdate(preparedUpdate, mode, source, out appliedSnapshot);
         if (status == ObjectUpdateStatus.RecoveryRequired)
         {
             _revisionTracker.Increment();
@@ -1356,94 +1358,38 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
     }
 
     private ObjectUpdateStatus ApplyActiveEntryUpdate(
-        ObjectSceneEntry entry,
-        ObjectSnapshot previousSnapshot,
-        ObjectSnapshot nextSnapshot,
+        PreparedObjectUpdate update,
         ObjectUpdateMode mode,
-        ObjectSceneSource? sourceOverride,
+        ObjectSceneSource source,
         out ObjectSnapshot appliedSnapshot)
     {
-        bool persistSnapshot = mode == ObjectUpdateMode.Persist;
-        ObjectCollectionMaterializationState collectionState = _objectCollectionManager.EnsureCollectionMaterialized(nextSnapshot.CollectionId, [nextSnapshot]);
-        if (ShouldStorePendingCollectionAssignment(collectionState, previousSnapshot, nextSnapshot))
-        {
-            return ApplyPendingCollectionAssignment(
-                entry,
-                previousSnapshot,
-                nextSnapshot,
-                persistSnapshot,
-                sourceOverride,
-                out appliedSnapshot);
-        }
+        ObjectSceneEntry entry = update.Entry!;
+        ObjectSnapshot next = update.NextSnapshot;
+        var state = _objectCollectionManager.EnsureCollectionMaterialized(next);
+        bool pending = state == ObjectCollectionMaterializationState.Pending
+            && ObjectSnapshotUtility.IsCollectionOnlyChange(update.PreviousSnapshot, next)
+            && !_collectionStore.TryGetCollectionResourceRevision(next.CollectionId, ObjectSnapshotUtility.GetRootResourcePath(next), out _);
 
-        switch (entry.Runtime.TryUpdate(nextSnapshot))
+        var result = pending ? entry.Runtime.TryUpdateCollectionAssignment(next) : entry.Runtime.TryUpdate(next);
+        switch (result)
         {
             case ObjectRuntimeUpdateResult.Applied:
-                UpsertActiveEntryMetadata(entry, sourceOverride ?? entry.Source,
-                    entry.ResourceCollection.WithRevision(entry.Runtime.ResourceRevision));
-                return CompleteActiveEntryUpdate(
-                    entry,
-                    previousSnapshot,
-                    persistSnapshot,
-                    out appliedSnapshot);
+                var resources = pending
+                    ? SceneResourceCollectionState.Pending
+                    : entry.ResourceCollection.WithRevision(entry.Runtime.ResourceRevision);
+                _sceneState.UpsertEntry(entry.WithResources(resources, source));
+                return CompleteActiveEntryUpdate(entry, update.PreviousSnapshot, mode == ObjectUpdateMode.Persist, out appliedSnapshot);
 
-            case ObjectRuntimeUpdateResult.RequiresRecreate:
-                if (mode == ObjectUpdateMode.PrepareBatch)
-                {
-                    appliedSnapshot = nextSnapshot;
-                    return ObjectUpdateStatus.Deferred;
-                }
-
-                return TryReplaceEntryRuntime(
-                    entry,
-                    previousSnapshot,
-                    nextSnapshot,
-                    persistSnapshot,
-                    sourceOverride,
-                    updateCollectionUsage: true,
-                    out appliedSnapshot);
+            case ObjectRuntimeUpdateResult.RequiresRecreate when !pending:
+                appliedSnapshot = next;
+                return mode == ObjectUpdateMode.PrepareBatch
+                    ? ObjectUpdateStatus.Deferred
+                    : TryReplaceEntryRuntime(update, mode, source);
 
             default:
                 appliedSnapshot = default!;
                 return ObjectUpdateStatus.Rejected;
         }
-    }
-
-    private bool ShouldStorePendingCollectionAssignment(
-        ObjectCollectionMaterializationState collectionState,
-        ObjectSnapshot previousSnapshot,
-        ObjectSnapshot nextSnapshot)
-        => collectionState == ObjectCollectionMaterializationState.Pending
-            && ObjectSnapshotUtility.IsCollectionOnlyChange(previousSnapshot, nextSnapshot)
-            && !_collectionStore.TryGetCollectionResourceRevision(
-                nextSnapshot.CollectionId,
-                ObjectSnapshotUtility.GetRootResourcePath(nextSnapshot),
-                out _);
-
-    private ObjectUpdateStatus ApplyPendingCollectionAssignment(
-        ObjectSceneEntry entry,
-        ObjectSnapshot previousSnapshot,
-        ObjectSnapshot nextSnapshot,
-        bool persistSnapshot,
-        ObjectSceneSource? sourceOverride,
-        out ObjectSnapshot appliedSnapshot)
-    {
-        if (entry.Runtime.TryUpdateCollectionAssignment(nextSnapshot) != ObjectRuntimeUpdateResult.Applied)
-        {
-            appliedSnapshot = default!;
-            return ObjectUpdateStatus.Rejected;
-        }
-
-        UpsertActiveEntryMetadata(
-            entry,
-            sourceOverride ?? entry.Source,
-            SceneResourceCollectionState.Pending);
-
-        return CompleteActiveEntryUpdate(
-            entry,
-            previousSnapshot,
-            persistSnapshot,
-            out appliedSnapshot);
     }
 
     private ObjectUpdateStatus CompleteActiveEntryUpdate(
@@ -1484,16 +1430,12 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             : ObjectUpdateStatus.AppliedWithRuntimeFailure;
     }
 
-    private ObjectUpdateStatus TryReplaceEntryRuntime(
-        ObjectSceneEntry entry,
-        ObjectSnapshot previousSnapshot,
-        ObjectSnapshot nextSnapshot,
-        bool persistSnapshot,
-        ObjectSceneSource? sourceOverride,
-        bool updateCollectionUsage,
-        out ObjectSnapshot appliedSnapshot)
+    private ObjectUpdateStatus TryReplaceEntryRuntime(PreparedObjectUpdate update, ObjectUpdateMode mode, ObjectSceneSource source)
     {
-        appliedSnapshot = default!;
+        ObjectSceneEntry entry = update.Entry!;
+        ObjectSnapshot previousSnapshot = update.PreviousSnapshot;
+        ObjectSnapshot nextSnapshot = update.NextSnapshot;
+        bool persistSnapshot = mode == ObjectUpdateMode.Persist;
         nint previousAddress = entry.Runtime.Address;
         using IDisposable? scope = DiagnosticLog.BeginScope(_logger, "object={ObjectId}; operation=runtime replacement", nextSnapshot.Id);
         _logger.LogDebug("object runtime replacement started; object={ObjectId}; oldAddress=0x{OldAddress:X}; oldCollection={OldCollectionId}; newCollection={NewCollectionId}; oldRevision={OldRevision}",
@@ -1506,7 +1448,6 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             return ObjectUpdateStatus.RecreateFailed;
         }
 
-        _objectCollectionManager.EnsureCollectionMaterialized(nextSnapshot.CollectionId, [nextSnapshot]);
         if (!_runtimeFactory.TryCreate(nextSnapshot, out IObjectRuntime replacement, out string failureCode))
         {
             _logger.LogDebug("object runtime replacement rejected; object={ObjectId}; retainedAddress=0x{Address:X}; failure={FailureCode}",
@@ -1542,19 +1483,17 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             _sceneState.UpsertEntry(new ObjectSceneEntry
             {
                 Runtime = replacement,
-                Source = sourceOverride ?? entry.Source,
+                Source = source,
                 ResourceCollection = resourceCollection,
             });
             ownsReplacement = false;
-            bool runtimeApplied = TryDestroyEntry(entry, releaseCollectionUsage: false);
+            bool runtimeApplied = TryDisposeRuntime(entry.Runtime, previousSnapshot.Id);
 
-            if (updateCollectionUsage)
+            if (mode != ObjectUpdateMode.Restore && update.HasChange)
             {
                 runtimeApplied &= TryRefreshCollectionUsage(previousSnapshot, nextSnapshot);
             }
 
-            _sceneState.ClearRuntimeFailure(nextSnapshot.Id);
-            appliedSnapshot = nextSnapshot;
             DiagnosticLog.Write(() => _logger.Log(runtimeApplied ? LogLevel.Debug : LogLevel.Warning,
                 "object runtime replacement completed; object={ObjectId}; oldAddress=0x{OldAddress:X}; newAddress=0x{NewAddress:X}; cleanupAndUsageSucceeded={Succeeded}",
                 nextSnapshot.Id, (ulong)previousAddress, (ulong)replacementAddress, runtimeApplied));
@@ -1578,18 +1517,12 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
             switch (entry.Runtime.TryUpdate(previousSnapshot))
             {
                 case ObjectRuntimeUpdateResult.Applied:
-                    UpsertActiveEntryMetadata(entry, entry.Source,
-                        entry.ResourceCollection.WithRevision(entry.Runtime.ResourceRevision));
+                    _sceneState.UpsertEntry(entry.WithResources(entry.ResourceCollection.WithRevision(entry.Runtime.ResourceRevision)));
                     return true;
                 case ObjectRuntimeUpdateResult.RequiresRecreate:
-                    return TryReplaceEntryRuntime(
-                            entry,
-                            entry.Snapshot,
-                            previousSnapshot,
-                            persistSnapshot: false,
-                            sourceOverride: entry.Source,
-                            updateCollectionUsage: false,
-                            out _)
+                    _objectCollectionManager.EnsureCollectionMaterialized(previousSnapshot);
+                    PreparedObjectUpdate restore = new(entry, entry.Snapshot, previousSnapshot);
+                    return TryReplaceEntryRuntime(restore, ObjectUpdateMode.Restore, entry.Source)
                         == ObjectUpdateStatus.Applied;
             }
         }
@@ -1600,19 +1533,6 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
 
         _sceneState.MarkNeedsRefresh();
         return false;
-    }
-
-    private void UpsertActiveEntryMetadata(
-        ObjectSceneEntry entry,
-        ObjectSceneSource source,
-        SceneResourceCollectionState resourceCollection)
-    {
-        _sceneState.UpsertEntry(new ObjectSceneEntry
-        {
-            Runtime = entry.Runtime,
-            Source = source,
-            ResourceCollection = resourceCollection,
-        });
     }
 
     private delegate bool RecoverSnapshot(ObjectSnapshot snapshot, out PersistentMutationStatus status);
@@ -1673,18 +1593,6 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         return SceneMutationStatus.RecoveryRequired;
     }
 
-    private bool TryDestroyEntry(ObjectSceneEntry entry, bool releaseCollectionUsage = true)
-    {
-        bool success = TryDisposeRuntime(entry.Runtime, entry.Snapshot.Id);
-
-        if (releaseCollectionUsage)
-        {
-            success &= TryRefreshCollectionUsage(entry.Snapshot, null);
-        }
-
-        return success;
-    }
-
     private bool TryDisposeRuntime(IObjectRuntime runtime, Guid objectId)
     {
         try
@@ -1709,10 +1617,15 @@ internal sealed class ObjectMutationService : IObjectMutationService, IObjectSce
         }
         catch (Exception ex)
         {
-            DiagnosticLog.Write(() => _logger.LogError(ex, "failed to refresh object collection usage"));
-            _sceneState.MarkNeedsRefresh();
+            HandleCollectionFailure(ex);
             return false;
         }
+    }
+
+    private void HandleCollectionFailure(Exception ex)
+    {
+        DiagnosticLog.Write(() => _logger.LogError(ex, "failed to refresh object collection usage"));
+        _sceneState.MarkNeedsRefresh();
     }
 
     private bool TryBuildSnapshotChangeBatch(IReadOnlyList<SceneItemSnapshotChange> changes,

@@ -170,11 +170,11 @@ namespace Intoner.Objects.Runtime
             }
         }
 
-        private void HandleCollectionChanged(ObjectResolvedCollectionChangedInfo _)
+        private void HandleCollectionChanged(ObjectResolvedCollectionChangedInfo change)
         {
             if (_started)
             {
-                _scene.MarkNeedsRefresh();
+                _scene.HandleCollectionChanged(change.CollectionId);
                 _revisions.Increment();
             }
         }

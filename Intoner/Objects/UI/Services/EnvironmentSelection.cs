@@ -10,14 +10,7 @@ internal sealed class SceneEnvironmentSelection : OrderedSelection<(Guid? Layout
 {
     private EnvironmentSelection? _resolved;
 
-    public SceneEnvironmentSelection()
-        => Changed += () => _resolved = null;
-
-    public override void ClearSilently()
-    {
-        _resolved = null;
-        base.ClearSilently();
-    }
+    private protected override void Invalidate() => _resolved = null;
 
     public SceneSelectionSnapshot Capture()
         => SceneSelectionSnapshot.ForEnvironments(Ids);

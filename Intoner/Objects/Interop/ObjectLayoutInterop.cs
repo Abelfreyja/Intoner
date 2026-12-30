@@ -5,7 +5,9 @@ using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Node;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using InteropGenerator.Runtime;
 using Intoner.Objects.Models;
+using Intoner.Objects.Resources;
 using Intoner.Scene;
+using Intoner.Utils;
 using System.Numerics;
 using SceneObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
 
@@ -16,6 +18,7 @@ namespace Intoner.Objects.Interop;
 /// </summary>
 internal static unsafe class ObjectLayoutInterop
 {
+    private static readonly int PageSize = Environment.SystemPageSize;
     private static readonly InstanceType[] ColliderOwnerTypes =
     [
         InstanceType.BgPart,
@@ -39,6 +42,37 @@ internal static unsafe class ObjectLayoutInterop
 
     public static bool IsSharedGroup(InstanceType type)
         => type is InstanceType.SharedGroup or InstanceType.HelperObject;
+
+    public static bool TryGetInstancePath(CStringPointer pointer, out ReadOnlySpan<byte> bytes)
+    {
+        bytes = default;
+        byte* path = pointer;
+
+        if (path == null)
+            return true;
+
+        const int capacity = ObjectResourcePathEncoding.MaxNativePathByteCount;
+        int pageOffset = (int)((nuint)path & (nuint)(PageSize - 1));
+        int available = Math.Min(capacity, PageSize - pageOffset);
+        int length = new ReadOnlySpan<byte>(path, available).IndexOf((byte)0);
+
+        if (length < 0)
+        {
+            if (available == capacity
+             || !PtrGuard.TryGetReadableRegionSize((nint)(path + available), (nuint)(capacity - available), out nuint size))
+                return false;
+
+            int remaining = new ReadOnlySpan<byte>(path + available, (int)size).IndexOf((byte)0);
+
+            if (remaining < 0)
+                return false;
+
+            length = available + remaining;
+        }
+
+        bytes = new ReadOnlySpan<byte>(path, length);
+        return true;
+    }
 
     /// <summary>
     /// Creates a native layout transform from one object transform snapshot.

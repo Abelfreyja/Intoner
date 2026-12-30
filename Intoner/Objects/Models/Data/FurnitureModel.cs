@@ -19,16 +19,14 @@ internal sealed record FurnitureColorModel
             : StainId == other.StainId);
 }
 
-internal sealed record FurnitureModel : ObjectData
+internal sealed record FurnitureModel : MaterialModel
 {
     internal override ObjectKind Kind => ObjectKind.Furniture;
     internal override string RootResourcePath { get => SharedGroupPath; init => SharedGroupPath = value; }
 
     public string SharedGroupPath { get; init; } = string.Empty;
-    public bool CameraCollision { get; init; } = true;
     public bool SoundEnabled { get; init; } = true;
     public FurnitureColorModel Color { get; init; } = new();
-    public float Transparency { get; init; }
     public ObjectOutlineColor OutlineColor { get; init; }
     public uint HousingRowId { get; init; }
     public uint ItemRowId { get; init; }
@@ -43,7 +41,7 @@ internal sealed record FurnitureModel : ObjectData
 
     internal override FurnitureModel? Sanitize()
     {
-        if (Color is null || !float.IsFinite(Transparency) || !NumericsUtility.IsFinite(Color.CustomColor))
+        if (Color is null || !HasValidMaterialValues || !NumericsUtility.IsFinite(Color.CustomColor))
             return null;
 
         return this with
@@ -54,6 +52,7 @@ internal sealed record FurnitureModel : ObjectData
                 CustomColor = ColorUtility.ClampOpaqueNormalizedColor(Color.CustomColor),
             },
             Transparency = Math.Clamp(Transparency, 0f, 1f),
+            Emission = Emission.Sanitize(),
             OutlineColor = Enum.IsDefined(OutlineColor) ? OutlineColor : ObjectOutlineColor.None,
         };
     }

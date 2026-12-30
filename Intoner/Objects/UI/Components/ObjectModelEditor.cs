@@ -1,5 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
+using Intoner.Objects.Assets;
 using Intoner.Objects.Catalog;
 using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
@@ -11,9 +12,8 @@ namespace Intoner.Objects.UI.Components;
 /// <remarks> callbacks receive the edit id, history title, updated model, and whether to record immediately </remarks>
 internal static class ObjectModelEditor
 {
-    private static readonly ModelScalarProperty<BgObjectModel> BgTransparencyProperty = new(
-        new("Transparency", "BgObjectTransparency", "Change BgObject Transparency", static model => model.Transparency,
-            static (model, value) => model with { Transparency = value }), 0f, 1f);
+    private static readonly ModelScalarProperty<BgObjectModel> BgTransparencyProperty =
+        MaterialPropertyRows<BgObjectModel>.Transparency(ObjectKind.BgObject);
 
     private static readonly ModelColorProperty<BgObjectModel> BgDyeColorProperty = new(
         new("Dye Color", "BgObjectDyeColor", "Change BgObject Dye Color", static model => model.DyeColor,
@@ -34,9 +34,11 @@ internal static class ObjectModelEditor
         rows.Toggle(BgRainCoverageProperty);
     }
 
-    public static void DrawBgObjectRows(ModelPropertyEditor<BgObjectModel> rows, ObjectCatalogBgObjectInfo? catalogInfo)
+    public static void DrawBgObjectRows(ModelPropertyEditor<BgObjectModel> rows, ObjectCatalogBgObjectInfo? catalogInfo,
+        AssetFeatures features)
     {
         DrawBgSurface(rows);
+        MaterialPropertyRows<BgObjectModel>.Draw(rows, features);
         IReadOnlyList<BgColliderDefinition> definitions = catalogInfo?.ColliderDefinitions ?? [];
         BgColliderDefinition? availableCollider = ResolveBgCameraCollider(rows.Model, catalogInfo);
         using (ImRaii.Disabled(availableCollider is null))

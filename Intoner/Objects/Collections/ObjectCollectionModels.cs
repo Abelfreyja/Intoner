@@ -1,4 +1,5 @@
 using Intoner.Objects.Resources;
+using Intoner.Objects.Utils;
 using System.Text.Json.Serialization;
 
 namespace Intoner.Objects.Collections;
@@ -26,6 +27,12 @@ internal sealed record ObjectCollectionModSettings
     public bool Enabled { get; init; } = true;
     public int Priority { get; init; }
     public Dictionary<string, List<string>> Settings { get; init; } = new(StringComparer.Ordinal);
+
+    public bool Matches(ObjectCollectionModSettings other)
+        => Enabled == other.Enabled && Priority == other.Priority
+            && string.Equals(ModDirectory, other.ModDirectory, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(ModName, other.ModName, StringComparison.OrdinalIgnoreCase)
+            && CollectionModSettingsUtility.AreEqual(Settings, other.Settings);
 }
 
 internal enum ObjectCollectionModSettingsGroupKind
@@ -66,6 +73,69 @@ internal sealed record ObjectCollection
     public string CollectionId { get; init; } = string.Empty;
     public string Name { get; init; } = string.Empty;
     public List<ObjectCollectionModSettings> Entries { get; init; } = [];
+
+    public static IComparer<ObjectCollection> NameOrder { get; } = Comparer<ObjectCollection>.Create(static (left, right) =>
+    {
+        int name = StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name);
+        return name != 0 ? name : StringComparer.OrdinalIgnoreCase.Compare(left.CollectionId, right.CollectionId);
+    });
+
+    public ObjectCollection DeepCopy()
+        => this with
+        {
+            Entries = Entries.ConvertAll(static entry => entry with { Settings = CollectionModSettingsUtility.CloneSettings(entry.Settings) }),
+        };
+
+    public bool HasSameEntries(ObjectCollection other)
+    {
+        if (Entries.Count != other.Entries.Count)
+            return false;
+
+        for (int i = 0; i < Entries.Count; ++i)
+            if (!Entries[i].Matches(other.Entries[i]))
+                return false;
+
+        return true;
+    }
+
+    public static bool TryNormalize(ObjectCollection? record, out ObjectCollection normalized)
+    {
+        normalized = default!;
+        if (record?.Entries is null)
+            return false;
+
+        string id = ObjectCollectionKeyUtility.NormalizeCollectionId(record.CollectionId);
+        string name = TextUtility.TrimOrEmpty(record.Name);
+        if (id.Length == 0 || name.Length == 0)
+            return false;
+
+        Dictionary<string, ObjectCollectionModSettings> entries = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in record.Entries)
+        {
+            if (entry is null || !CollectionModSettingsUtility.TryNormalize(entry.Settings, out var settings))
+                return false;
+
+            string directory = TextUtility.TrimOrEmpty(entry.ModDirectory);
+            if (directory.Length != 0)
+                entries[ObjectCollectionKeyUtility.NormalizeModDirectory(directory)] = entry with
+                {
+                    ModDirectory = directory,
+                    ModName = TextUtility.TrimOrEmpty(entry.ModName),
+                    Settings = settings,
+                };
+        }
+
+        normalized = record with
+        {
+            CollectionId = id,
+            Name = name,
+            Entries = entries.Values.OrderByDescending(static entry => entry.Priority)
+                .ThenBy(static entry => entry.ModName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(static entry => entry.ModDirectory, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
+        };
+        return true;
+    }
 }
 
 internal sealed record ObjectCollectionSnapshot

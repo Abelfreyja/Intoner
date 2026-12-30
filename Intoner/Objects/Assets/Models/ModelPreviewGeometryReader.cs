@@ -166,7 +166,7 @@ internal sealed class ModelPreviewGeometryReader
         return true;
     }
 
-    public static bool TryLoadTriangles(byte[] data, out (Vector3[] Positions, int[] Indices) triangles,
+    public static bool TryLoadTriangles(ReadOnlyMemory<byte> data, out (Vector3[] Positions, int[] Indices) triangles,
         out string? reason, CancellationToken cancellationToken)
     {
         ModelPreviewGeometryReader reader = new(cancellationToken, preview: false);
@@ -175,7 +175,7 @@ internal sealed class ModelPreviewGeometryReader
         return loaded;
     }
 
-    private MdlFile? Read(byte[] data, out string? reason)
+    private MdlFile? Read(ReadOnlyMemory<byte> data, out string? reason)
     {
         _cancellationToken.ThrowIfCancellationRequested();
         reason = null;

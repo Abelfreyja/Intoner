@@ -1,7 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
-using Dalamud.Interface.Utility.Raii;
 using Intoner.Objects.Catalog;
 using Intoner.Objects.Library;
 using Intoner.Objects.Models;
@@ -19,7 +18,7 @@ internal sealed class CreateWorkspace
     private readonly EditorColorField _colors = new();
     private readonly FurnitureModelEditor _furnitureEditor;
     private readonly ObjectEditorCatalog _catalogInfo;
-    private readonly EditorAssetSoundQuery _assetSound;
+    private readonly EditorAssetFeatureQuery _assets;
     private readonly CreateBrowserSelection _browserSelection;
     private readonly ObjectCreationDraft _draft;
     private readonly ObjectPreviewRenderer _preview;
@@ -35,7 +34,7 @@ internal sealed class CreateWorkspace
         SceneTransformEditor transformEditor,
         FurnitureModelEditor furnitureEditor,
         ObjectEditorCatalog catalogInfo,
-        EditorAssetSoundQuery assetSound,
+        EditorAssetFeatureQuery assets,
         CreateBrowserSelection browserSelection,
         ObjectCreationDraft draft,
         ObjectPreviewRenderer preview,
@@ -49,7 +48,7 @@ internal sealed class CreateWorkspace
         _transformEditor       = transformEditor;
         _furnitureEditor       = furnitureEditor;
         _catalogInfo           = catalogInfo;
-        _assetSound            = assetSound;
+        _assets                = assets;
         _browserSelection      = browserSelection;
         _draft                 = draft;
         _preview               = preview;
@@ -231,7 +230,9 @@ internal sealed class CreateWorkspace
         {
             EditorPropertyTable.Checkbox("bgobjectCreateVisible", "Visible", ref _draft.BgObject.Visible);
             _transformEditor.DrawScaleClipboardRow("bgobjectCreateScale", ref _draft.BgObject.Scale);
-            ObjectModelEditor.DrawBgObjectRows(new(ref _draft.BgObject.Model, _colors), _catalogInfo.ResolveBgObjectCatalogInfo(_draft.BgObject.Model.ModelPath));
+            string path = _draft.BgObject.Model.ModelPath;
+            ObjectModelEditor.DrawBgObjectRows(new(ref _draft.BgObject.Model, _colors), _catalogInfo.ResolveBgObjectCatalogInfo(path),
+                _assets.Get(path));
         }
     }
 
@@ -291,7 +292,7 @@ internal sealed class CreateWorkspace
             vfxModel = vfxModel with { Loop = false };
         }
 
-        ObjectModelEditor.DrawVfxRows(rows, canUseReplayLoop, _assetSound.HasSound(vfxModel.VfxPath));
+        ObjectModelEditor.DrawVfxRows(rows, canUseReplayLoop, _assets.Get(vfxModel.VfxPath).Sound == true);
         _draft.Vfx.Model = vfxModel;
 
         _transformEditor.DrawScaleClipboardRow("vfxCreateScale", ref _draft.Vfx.Scale);

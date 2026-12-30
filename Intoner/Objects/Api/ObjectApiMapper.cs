@@ -785,6 +785,7 @@ internal static class ObjectApiMapper
         {
             ModelPath = model.ModelPath,
             Transparency = model.Transparency,
+            Emission = ToEmission(model.Emission),
             DyeColor = ToVector4(model.DyeColor),
             IsCoveredFromRain = model.IsCoveredFromRain,
             CameraCollision = model.CameraCollision,
@@ -800,6 +801,7 @@ internal static class ObjectApiMapper
             SoundEnabled = model.SoundEnabled,
             Color = ToPatch(model.Color),
             Transparency = model.Transparency,
+            Emission = ToEmission(model.Emission),
             OutlineColor = ToOutlineColor(model.OutlineColor),
         };
 
@@ -877,6 +879,17 @@ internal static class ObjectApiMapper
                 ShadowPlaneFar = shadow.ShadowPlaneFar,
             };
 
+    private static MaterialEmissionData? ToEmissionData(MaterialEmission emission)
+    {
+        if (emission.IsDefault)
+            return null;
+
+        return new(emission.Strength, emission.Color is { } color ? ToObjectVector4(color) : null);
+    }
+
+    private static MaterialEmission? ToEmission(MaterialEmissionData? emission)
+        => emission is null ? null : new(emission.Strength, ToVector4(emission.Color));
+
     private static WorldObjectModelData ToBgObjectData(BgObjectModel model)
         => new(BgObject: new BgObjectModelData(
             model.ModelPath,
@@ -884,7 +897,8 @@ internal static class ObjectApiMapper
             ToObjectVector4(model.DyeColor),
             model.IsCoveredFromRain,
             ToColliderDefinitionData(model.ColliderDefinition),
-            model.CameraCollision));
+            model.CameraCollision,
+            ToEmissionData(model.Emission)));
 
     private static WorldObjectModelData ToFurnitureData(FurnitureModel model)
         => new(Furniture: new FurnitureModelData(
@@ -897,7 +911,8 @@ internal static class ObjectApiMapper
             model.AttachmentParentId,
             ToFurnitureMaterialItemDto(model.MaterialItem),
             model.CameraCollision,
-            model.SoundEnabled));
+            model.SoundEnabled,
+            ToEmissionData(model.Emission)));
 
     private static WorldObjectModelData ToVfxData(VfxModel model)
         => new(Vfx: new VfxModelData(
@@ -954,6 +969,7 @@ internal static class ObjectApiMapper
         {
             ModelPath = model.ModelPath ?? string.Empty,
             Transparency = model.Transparency,
+            Emission = ToEmission(model.Emission) ?? default,
             DyeColor = ToVector4(model.DyeColor),
             IsCoveredFromRain = model.IsCoveredFromRain,
             CameraCollision = model.CameraCollision ?? true,
@@ -968,6 +984,7 @@ internal static class ObjectApiMapper
             SoundEnabled = model.SoundEnabled ?? true,
             Color = ToFurnitureColorModel(model.Color),
             Transparency = model.Transparency,
+            Emission = ToEmission(model.Emission) ?? default,
             OutlineColor = ToOutlineColor(model.OutlineColor),
             HousingRowId = model.HousingRowId,
             ItemRowId = model.ItemRowId,

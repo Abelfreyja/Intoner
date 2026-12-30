@@ -295,7 +295,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferNativeWrites();
         try
         {
-            using ObjectResourceLoadScopeToken scope = EnterRegisteredHandleScopeToken((nint)handle, out bool canLoad);
+            using ObjectResourceLoadScopeToken scope = EnterRegisteredHandleScopeToken(handle, out bool canLoad);
 
             if (!canLoad)
             {
@@ -324,7 +324,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         using ObjectResourceLog.WriteScope logWrites = ObjectResourceLog.DeferNativeWrites();
         try
         {
-            using var scope = EnterRegisteredHandleScopeToken((nint)handle, out bool canLoad);
+            using var scope = EnterRegisteredHandleScopeToken(handle, out bool canLoad);
             if (!canLoad)
             {
                 return ObjectModelResourceLoadGuard.FailureResult;
@@ -427,7 +427,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         try
         {
             canForward = _ownership.CurrentOwner is null && !IsOwnedSharedGroupResource(sharedGroup, handle);
-            using ObjectResourceLoadScopeToken scope = EnterSharedGroupResourceLoadScopeToken(sharedGroup, handle, out bool canLoad);
+            using ObjectResourceLoadScopeToken scope = EnterRegisteredHandleScopeToken(handle, out bool canLoad, sharedGroup);
             if (!canLoad)
             {
                 return;
@@ -483,7 +483,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             SharedGroupLayoutInstance* sharedGroup = instance != null ? instance->Instance : null;
             handle = sharedGroup == null ? null : sharedGroup->ResourceHandle;
             canForward = !IsOwnedSharedGroupResource(sharedGroup, handle);
-            using ObjectResourceLoadScopeToken scope = EnterSharedGroupResourceLoadScopeToken(sharedGroup, handle, out bool canLoad);
+            using ObjectResourceLoadScopeToken scope = EnterRegisteredHandleScopeToken(handle, out bool canLoad, sharedGroup);
 
             if (canLoad)
             {
@@ -673,14 +673,14 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
             ResourceHandle* handle = CallOriginalWithPath(request, load.HandlePath);
 
+            uint resourceType = request.Type;
             if (handle == null)
             {
-                uint resourceType = request.Type;
                 ObjectResourceLog.Write(() => _logger.LogWarning("object resource request returned null; collection={CollectionId}; generation={ResourceScopeId}; resolved={ResolvedPath}; resourceType=0x{ResourceType:X8}",
                     load.Collection.CollectionId, load.Collection.ResourceScopeId, load.TrackedPath, resourceType));
             }
 
-            RegisterLoadedHandle(handle, load, request.Type);
+            RegisterLoadedHandle(handle, load, resourceType);
             return handle;
         }
         finally
@@ -966,55 +966,73 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         return true;
     }
 
-    internal ObjectResourceLoadScopeToken EnterRegisteredHandleScopeToken(nint resourceHandleAddress, out bool canLoad)
+    public ObjectResourceLoadScopeToken EnterSharedGroupLoadScope(SharedGroupLayoutInstance* instance, out bool canLoad)
+        => EnterRegisteredHandleScopeToken(instance == null ? null : instance->ResourceHandle, out canLoad, instance);
+
+    internal ObjectResourceLoadScopeToken EnterRegisteredHandleScopeToken(ResourceHandle* handle, out bool canLoad,
+        SharedGroupLayoutInstance* instance = null)
     {
         canLoad = true;
+
         if (IsDisposing)
-        {
             return default;
+
+        nint address = (nint)handle;
+        ObjectResourcePathEncoding.TryReadHandlePath(handle, out string path);
+
+        if (ObjectScopedResourcePathUtility.IsObjectScopedPath(path))
+        {
+            if (!ObjectScopedResourcePathUtility.TryParse(path, out ObjectScopedResourcePath scoped))
+            {
+                canLoad = false;
+                LogRejectedHandleScope("malformed private path", address, path);
+                return _loadScope.Suspend();
+            }
+
+            ObjectResourceLoadScopeToken scope = _resourceTracker.EnterHandleScope(address, scoped);
+            canLoad = scope.IsActive;
+
+            if (!canLoad)
+                LogRejectedHandleScope("generation unavailable", address, path, new(string.Empty, scoped.Path, scoped.ResourceScopeId));
+
+            return scope;
         }
 
-        if (resourceHandleAddress == nint.Zero)
-        {
+        if (ObjectScopedResourcePathUtility.IsForeignScopedPath(path))
             return _loadScope.Suspend();
-        }
 
-        var resourceHandle = (ResourceHandle*)resourceHandleAddress;
-        if (ObjectResourcePathEncoding.TryReadHandlePath(resourceHandle, out string handlePath))
+        if (ObjectMemoryResourcePathUtility.IsMemoryResourcePath(path))
         {
-            if (ObjectScopedResourcePathUtility.TryParse(handlePath, out ObjectScopedResourcePath scopedPath))
-            {
-                ObjectResourceLoadScopeToken scopedHandleScope = _resourceTracker.EnterHandleScope(resourceHandleAddress, scopedPath);
-                canLoad = scopedHandleScope.IsActive;
-                if (!canLoad)
-                {
-                    LogRejectedHandleScope("generation unavailable", resourceHandleAddress, handlePath, new(string.Empty, scopedPath.Path, scopedPath.ResourceScopeId));
-                }
-
-                return scopedHandleScope;
-            }
-
-            if (ObjectScopedResourcePathUtility.IsObjectScopedPath(handlePath))
+            if (!ObjectMemoryResourcePathUtility.TryParse(path, out _))
             {
                 canLoad = false;
-                LogRejectedHandleScope("malformed private path", resourceHandleAddress, handlePath);
-                return _loadScope.Suspend();
-            }
-
-            if (ObjectMemoryResourcePathUtility.IsMemoryResourcePath(handlePath)
-             && !ObjectMemoryResourcePathUtility.TryParse(handlePath, out _))
-            {
-                canLoad = false;
-                LogRejectedHandleScope("malformed memory path", resourceHandleAddress, handlePath);
-                return _loadScope.Suspend();
-            }
-
-            if (ObjectScopedResourcePathUtility.IsForeignScopedPath(handlePath))
-            {
+                LogRejectedHandleScope("malformed memory path", address, path);
                 return _loadScope.Suspend();
             }
         }
+        else if (instance != null)
+        {
+            if (TryEnterTrackedSharedGroupInstanceScope(instance, out var tracked, out canLoad))
+                return tracked;
 
+            ResourceHandle* primary = instance->ResourceHandle;
+
+            if (primary != null && primary != handle)
+            {
+                ObjectResourceLoadScopeToken fallback = EnterRegisteredHandleScopeToken(primary, out canLoad);
+
+                if (fallback.IsActive || !canLoad)
+                    return fallback;
+
+                fallback.Dispose();
+            }
+        }
+
+        return handle == null ? _loadScope.Suspend() : EnterTrackedHandleScope(address, path, out canLoad);
+    }
+
+    private ObjectResourceLoadScopeToken EnterTrackedHandleScope(nint resourceHandleAddress, string handlePath, out bool canLoad)
+    {
         if (!_resourceTracker.TryGetHandleScope(resourceHandleAddress, out var handleScope, out bool isTracked))
         {
             canLoad = !isTracked;
@@ -1026,7 +1044,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             return _loadScope.Suspend();
         }
 
-        if (!DoesTrackedHandleMatch(resourceHandleAddress, handleScope))
+        if (!handleScope.MatchesPath(handlePath))
         {
             LogRejectedHandleScope("path mismatch", resourceHandleAddress, handlePath, handleScope);
             _resourceTracker.RemoveTrackedHandle(resourceHandleAddress, "path mismatch");
@@ -1044,44 +1062,6 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         return scope;
     }
 
-    private ObjectResourceLoadScopeToken EnterSharedGroupInstanceScopeToken(SharedGroupLayoutInstance* instance, out bool canLoad)
-    {
-        canLoad = true;
-        if (instance == null)
-        {
-            return _loadScope.Suspend();
-        }
-
-        if (TryEnterTrackedSharedGroupInstanceScope(instance, out ObjectResourceLoadScopeToken instanceScope, out canLoad))
-        {
-            return instanceScope;
-        }
-
-        return EnterRegisteredHandleScopeToken((nint)instance->ResourceHandle, out canLoad);
-    }
-
-    public ObjectResourceLoadScopeToken EnterSharedGroupLoadScope(SharedGroupLayoutInstance* instance, out bool canLoad)
-        => EnterSharedGroupResourceLoadScopeToken(instance, instance != null ? instance->ResourceHandle : null, out canLoad);
-
-    internal ObjectResourceLoadScopeToken EnterSharedGroupResourceLoadScopeToken(SharedGroupLayoutInstance* instance, ResourceHandle* handle, out bool canLoad)
-    {
-        if (instance == null || (ObjectResourcePathEncoding.TryReadHandlePath(handle, out string handlePath)
-         && (ObjectResourcePathUtility.IsOwnedResourcePath(handlePath)
-             || ObjectScopedResourcePathUtility.IsForeignScopedPath(handlePath))))
-        {
-            return EnterRegisteredHandleScopeToken((nint)handle, out canLoad);
-        }
-
-        ObjectResourceLoadScopeToken scope = EnterSharedGroupInstanceScopeToken(instance, out canLoad);
-        if (scope.IsActive || !canLoad)
-        {
-            return scope;
-        }
-
-        scope.Dispose();
-        return EnterRegisteredHandleScopeToken((nint)handle, out canLoad);
-    }
-
     private static SharedGroupLayoutInstance* ResolveSharedGroupInstance(ResourceEventListener* listener)
         => listener == null
             ? null
@@ -1094,10 +1074,6 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     {
         scope = default;
         canLoad = true;
-        if (instance == null)
-        {
-            return false;
-        }
 
         if (!_resourceTracker.TryGetInstanceScope((nint)instance, out var instanceScope, out bool isTracked))
         {
@@ -1135,7 +1111,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         canLoad = true;
         return bgObject == null
             ? _loadScope.Suspend()
-            : EnterRegisteredHandleScopeToken((nint)bgObject->ModelResourceHandle, out canLoad);
+            : EnterRegisteredHandleScopeToken((ResourceHandle*)bgObject->ModelResourceHandle, out canLoad);
     }
 
     internal ObjectResourceLoadScopeToken EnterSchedulerTimelineResourceScopeToken(SchedulerTimeline* timeline, out bool canLoad)
@@ -1150,7 +1126,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         // initial timeline loads request the TMB before assigning a resource handle
         return resourceHandle == null
             ? EnterActiveCollectionScopeToken()
-            : EnterRegisteredHandleScopeToken((nint)resourceHandle, out canLoad);
+            : EnterRegisteredHandleScopeToken(resourceHandle, out canLoad);
     }
 
     private ObjectResourceLoadScopeToken EnterActiveCollectionScopeToken()
@@ -1303,7 +1279,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         if (IsDisposing
             || resourceHandle == null
             || (!ShouldIsolateResourceCache(resourceType) && !ObjectMemoryResourcePathUtility.IsMemoryResourcePath(resolvedLoad.TrackedPath))
-            || resolvedLoad.Collection.CollectionId.Length == 0
+            || resolvedLoad.Collection.ResourceScopeId == 0
             || resolvedLoad.TrackedPath.Length == 0)
         {
             return;
@@ -1311,9 +1287,8 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
         try
         {
-            _resourceTracker.RegisterOrUpdateHandleScope(
-                (nint)resourceHandle,
-                new ObjectResourceScope(resolvedLoad.Collection.CollectionId, resolvedLoad.TrackedPath, resolvedLoad.Collection.ResourceScopeId));
+            var scope = ObjectResourceScope.FromCollection(resolvedLoad.Collection, resolvedLoad.TrackedPath);
+            _resourceTracker.RegisterOrUpdateHandleScope((nint)resourceHandle, scope);
         }
         catch (Exception ex)
         {
@@ -1367,7 +1342,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
         _resourceTracker.RegisterOrUpdateHandleScope(
             (nint)resourceHandle,
-            new ObjectResourceScope(collection.CollectionId, resourcePath, collection.ResourceScopeId));
+            ObjectResourceScope.FromCollection(collection, resourcePath));
     }
 
     private static ResourceHandle* ResolveSchedulerTimelineResourceHandle(SchedulerTimeline* timeline)
@@ -1375,25 +1350,8 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             ? null
             : timeline->SchedulerResource->Resource;
 
-    private static bool DoesTrackedHandleMatch(nint resourceHandleAddress, ObjectResourceScope scope)
-        => ObjectResourcePathEncoding.TryReadHandlePath((ResourceHandle*)resourceHandleAddress, out string handlePath)
-            && scope.MatchesPath(handlePath);
-
     private static bool DoesTrackedSharedGroupInstanceMatch(SharedGroupLayoutInstance* instance, ObjectResourceScope scope)
-    {
-        if (instance == null)
-        {
-            return false;
-        }
-
-        var primaryPath = instance->GetPrimaryPath();
-        if (!primaryPath.HasValue)
-        {
-            return false;
-        }
-
-        return scope.MatchesPath(primaryPath.ToString());
-    }
+        => ObjectResourcePathEncoding.TryReadNativePath(instance->GetPrimaryPath(), out string path) && scope.MatchesPath(path);
 
     private bool IsOwnedSharedGroupResource(SharedGroupLayoutInstance* instance, ResourceHandle* handle)
     {

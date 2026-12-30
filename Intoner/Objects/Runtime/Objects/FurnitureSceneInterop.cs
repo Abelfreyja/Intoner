@@ -5,6 +5,7 @@ using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Node;
 using InteropGenerator.Runtime;
 using Intoner.Objects.Interop;
 using Intoner.Objects.Models;
+using Intoner.Objects.Resources;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
 using DrawObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.DrawObject;
@@ -209,5 +210,6 @@ internal static unsafe class FurnitureSceneInterop
     }
 
     private static string GetInstancePath(CStringPointer path)
-        => path.HasValue ? path.ToString() : string.Empty;
+        => ObjectLayoutInterop.TryGetInstancePath(path, out var bytes) && ObjectResourcePathEncoding.TryDecodeUtf8(bytes, out string value)
+            ? value : string.Empty;
 }

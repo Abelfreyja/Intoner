@@ -3,6 +3,7 @@ using Intoner.Displays;
 using Intoner.Objects.Catalog;
 using Intoner.Objects.Models;
 using Intoner.Objects.UI.Components;
+using Intoner.Objects.UI.Services;
 using Intoner.Objects.Utils;
 using Intoner.Scene;
 using System.Collections.Immutable;
@@ -76,7 +77,7 @@ internal sealed record SceneListState(
     EditorTabBar.Tab Header,
     IReadOnlyList<SceneListItem> RootItems,
     IReadOnlyList<PlacedTreeNode> RootNodes,
-    IReadOnlyList<SceneItemSnapshot> AllItems,
+    IEnumerable<SceneItemSnapshot> SelectionRoots,
     ImmutableArray<SceneEnvironment> Environments)
 {
     public Vector4 Accent => Header.Accent ?? ThemeColors.AccentPrimary;
@@ -171,8 +172,8 @@ internal sealed class SceneListBuilder(SceneListSource source)
             layout is null ? FontAwesomeIcon.Cubes : FontAwesomeIcon.LayerGroup,
             layout?.Name ?? ObjectDestinationMenu.UnassignedLabel, count.ToString(), Badges: badges,
             Accent: layout is null ? ThemeColors.AccentRose : ColorUtility.ParseHexColor(layout.RowColor));
-        IReadOnlyList<SceneItemSnapshot> items = displays.Count == 0 ? objects : [.. objects, .. displays];
-        return new SceneListState(layoutId, header, rootItems, BuildRoots(), items, environments)
+        var roots = SceneItemSelection.Roots(objects, _groups[layoutId]).Concat(displays);
+        return new SceneListState(layoutId, header, rootItems, BuildRoots(), roots, environments)
         {
             Count = count,
             HasClearableItems = objects.Length > 0 || hasGroups || environments.Any(static entry => !entry.Locked),

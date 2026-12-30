@@ -25,6 +25,26 @@ internal readonly struct ObjectAssetFileData : IDisposable
     public ReadOnlyMemory<byte>? Data => _owner is null ? _bytes?.AsMemory() : _owner.Memory[.._length];
     public bool IsComplete { get; }
 
+    public (T? Value, bool Complete) Parse<T>(Func<ReadOnlyMemory<byte>, T?> parse, CancellationToken cancellationToken) where T : class
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (Data is not { } data)
+            return (null, IsComplete);
+
+        T? value;
+        try
+        {
+            value = parse(data);
+        }
+        catch (Exception ex) when (ObjectAssetFileUtility.IsParseFailure(ex))
+        {
+            value = null;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return (value, IsComplete && value != null);
+    }
+
     public void Dispose()
         => _owner?.Dispose();
 }

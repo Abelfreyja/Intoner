@@ -71,12 +71,23 @@ internal class OrderedSelection<T> where T : struct
             next.Remove(target);
         }
 
-        for (int i = start; i <= end; ++i)
+        T? endParent = ParentOf(rows[end]);
+        var comparer = EqualityComparer<T>.Default;
+        int index = start;
+        while (index <= end)
         {
-            T id = rows[i];
-            if (!EqualityComparer<T>.Default.Equals(id, target) && (!preserveSelection || !Contains(id)))
+            T id = rows[index++];
+
+            if (endParent is { } parent && comparer.Equals(parent, id))
+                continue;
+
+            if (!comparer.Equals(id, target) && (!preserveSelection || !Contains(id)))
                 next.Add(id);
+
+            while (index <= end && ParentOf(rows[index]) is { } owner && comparer.Equals(owner, id))
+                ++index;
         }
+
         next.Add(target);
         return Apply(next);
     }
@@ -118,19 +129,25 @@ internal class OrderedSelection<T> where T : struct
         return Compact(_order) && Publish();
     }
 
-    public bool TryClear()
-    {
-        bool changed = Count > 0;
-        ClearSilently();
-        return changed && Publish();
-    }
+    public bool TryClear() => Clear(notify: true);
 
-    public virtual void ClearSilently()
+    public void ClearSilently() => Clear(notify: false);
+
+    private bool Clear(bool notify)
     {
         _anchor = null;
+
+        if (Count == 0)
+            return false;
+
         _selected.Clear();
         _order.Clear();
+        return Publish(notify);
     }
+
+    private protected virtual void Invalidate() { }
+
+    private protected virtual T? ParentOf(T id) => null;
 
     private protected virtual void RemoveConflicts(T id) { }
 
@@ -160,9 +177,13 @@ internal class OrderedSelection<T> where T : struct
     private bool Compact(List<T> order)
         => order.Count != _selected.Count && order.RemoveAll(id => !_selected.Contains(id)) > 0;
 
-    private bool Publish()
+    private bool Publish(bool notify = true)
     {
-        Changed?.Invoke();
+        Invalidate();
+
+        if (notify)
+            Changed?.Invoke();
+
         return true;
     }
 

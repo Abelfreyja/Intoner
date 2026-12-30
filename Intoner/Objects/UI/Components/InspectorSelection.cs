@@ -37,11 +37,10 @@ internal readonly record struct InspectorAxes(float? X, float? Y, float? Z)
 internal sealed record InspectorMultiSelection(
     InspectorTransformTargets Transforms,
     InspectorTransformTargets? Pivots,
-    InspectorSelection<ObjectSnapshot>? Objects,
     InspectorSelection<ObjectSnapshot>[] Kinds,
     EditorBadge[] Badges)
 {
-    public bool GroupsOnly => Objects is null;
+    public bool GroupsOnly => Kinds.Length == 0;
 }
 
 internal static class InspectorSelection

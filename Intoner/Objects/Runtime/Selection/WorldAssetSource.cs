@@ -417,7 +417,7 @@ internal sealed unsafe class WorldAssetSource(IObjectSceneState scene) : IWorldA
     {
         ApricotResourceHandle* handle = ObjectSceneInterop.GetVfxResourceHandle(vfx);
         if (!ObjectSceneInterop.IsDrawObjectLoaded((DrawObject*)vfx) || !vfx->IsVisible
-            || handle == null || handle->ReadState != 2 || handle->LoadState != 7)
+            || !ObjectSceneInterop.IsResourceLoaded((ResourceHandle*)handle))
         {
             return null;
         }

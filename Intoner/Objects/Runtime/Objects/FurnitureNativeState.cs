@@ -7,10 +7,11 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
 using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
+using SceneBgObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.BgObject;
 
 namespace Intoner.Objects.Runtime;
 
-internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics diagnostics)
+internal sealed unsafe class FurnitureNativeState(FurnitureNativeInstance native, ObjectFrameworkDiagnostics diagnostics)
 {
     [StructLayout(LayoutKind.Auto)]
     private struct BoundsInput
@@ -22,6 +23,7 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
 
     private readonly List<nint> _instances = [];
     private readonly List<BoundsInput> _boundsInputs = [];
+    private EmittingParts? _emittingParts;
     private int _count;
     private bool _meshesReady;
     private bool _hasLights;
@@ -38,8 +40,16 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
     public bool VisualsChanged { get; private set; }
     public bool HasActiveColliders { get; private set; }
 
-    public void Observe(SharedGroupLayoutInstance* instance, bool inspectColliders)
+    public void Observe(bool ready, MaterialEmission emission)
     {
+        SharedGroupLayoutInstance* instance = native.Instance;
+        EmittingParts? parts = null;
+        if (ready && (!emission.IsDefault || _emittingParts != null) && native.OwnsRoot(instance))
+        {
+            parts = _emittingParts ??= new();
+            parts.Begin(emission);
+        }
+
         bool wasReady = _meshesReady;
         _count = 0;
         _meshesReady = true;
@@ -49,7 +59,9 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
         VisualsChanged = false;
         HasActiveColliders = false;
 
-        bool geometryChanged = instance != null && ObserveInstance((ILayoutInstance*)instance, 0, inspectColliders && diagnostics.IsCapturing);
+        bool geometryChanged = instance != null && ObserveInstance((ILayoutInstance*)instance, 0, ready && diagnostics.IsCapturing, parts);
+        if (parts != null && !parts.End())
+            _emittingParts = null;
 
         if (_count < _instances.Count)
         {
@@ -73,8 +85,9 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
         _clearance = null;
     }
 
-    public ObjectRuntimeBounds GetBounds(SharedGroupLayoutInstance* instance)
+    public ObjectRuntimeBounds GetBounds()
     {
+        SharedGroupLayoutInstance* instance = native.Instance;
         if (instance == null)
         {
             return default;
@@ -153,7 +166,7 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
         return clearance;
     }
 
-    private bool ObserveInstance(ILayoutInstance* instance, nint parent, bool inspectColliders)
+    private bool ObserveInstance(ILayoutInstance* instance, nint parent, bool inspectColliders, EmittingParts? parts)
     {
         if (inspectColliders && !HasActiveColliders)
         {
@@ -165,11 +178,16 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
 
         if (type == InstanceType.BgPart)
         {
-            if (!geometry.TryObserve(((BgPartsLayoutInstance*)instance)->GraphicsObject, out NativeBoundsChange change))
+            var graphics = ((BgPartsLayoutInstance*)instance)->GraphicsObject;
+            bool loaded = geometry.TryObserve(graphics, out NativeBoundsChange change);
+            if (!loaded)
             {
                 _meshesReady = false;
                 diagnostics.Count(ObjectFrameworkCounter.FurniturePendingMeshes);
             }
+
+            if (parts != null && graphics != null && native.Owns(instance))
+                parts.Observe((nint)instance, graphics, loaded);
 
             VisualsChanged |= change == NativeBoundsChange.Resource;
             return change != NativeBoundsChange.None;
@@ -202,7 +220,7 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
                 continue;
             }
 
-            changed |= ObserveInstance(child.Value->Instance, (nint)instance, inspectColliders);
+            changed |= ObserveInstance(child.Value->Instance, (nint)instance, inspectColliders, parts);
         }
 
         return changed;
@@ -239,5 +257,48 @@ internal sealed unsafe class FurnitureNativeState(ObjectFrameworkDiagnostics dia
         node.Parent = parent;
         VisualsChanged = true;
         return ref node.Geometry;
+    }
+
+    private sealed class EmittingParts
+    {
+        private readonly Dictionary<(nint Part, nint Graphics), (BgObjectSceneInterop.EmissionState State, int Frame)> _parts = [];
+        private MaterialEmission _settings;
+        private int _frame;
+        private int _active;
+
+        public void Begin(MaterialEmission settings)
+        {
+            _settings = settings;
+            _active = 0;
+            ++_frame;
+        }
+
+        public void Observe(nint part, SceneBgObject* graphics, bool hasBounds)
+        {
+            ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_parts, (part, (nint)graphics), out bool existing);
+            if (existing && entry.Frame == _frame)
+                return;
+
+            entry.Frame = _frame;
+            if (hasBounds || BgObjectSceneInterop.IsModelLoaded(graphics))
+                entry.State.Update(graphics, _settings);
+
+            if (entry.State.Active)
+                ++_active;
+        }
+
+        public bool End()
+        {
+            if (_active != _parts.Count)
+            {
+                foreach (var (key, entry) in _parts)
+                {
+                    if (entry.Frame != _frame || !entry.State.Active)
+                        _parts.Remove(key);
+                }
+            }
+
+            return !_settings.IsDefault || _parts.Count != 0;
+        }
     }
 }

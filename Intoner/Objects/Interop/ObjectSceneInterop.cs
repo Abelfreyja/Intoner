@@ -14,6 +14,9 @@ internal static unsafe class ObjectSceneInterop
     public static bool IsDrawObjectLoaded(DrawObject* drawObject)
         => drawObject != null && drawObject->LoadState == DrawObjectLoadedState;
 
+    public static bool IsResourceLoaded(ResourceHandle* handle)
+        => handle != null && handle->ReadState == 2 && handle->LoadState == 7;
+
     public static ApricotResourceHandle* GetVfxResourceHandle(VfxObject* vfx)
         => vfx != null && vfx->VfxResourceInstance != null && vfx->VfxResourceInstance->VfxResourceObject != null
             ? vfx->VfxResourceInstance->VfxResourceObject->ApricotResourceHandle : null;

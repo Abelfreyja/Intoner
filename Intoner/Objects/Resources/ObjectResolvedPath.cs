@@ -140,9 +140,6 @@ internal static class ObjectResourcePathUtility
             _ => false,
         };
 
-    public static bool Exists(IDataManager gameData, ObjectResolvedRootPath resolvedPath)
-        => resolvedPath.IsReady && Exists(gameData, resolvedPath.ToResolvedPath());
-
     public static bool IsSupportedRedirection(string requestedPath, ObjectResolvedPath resolvedPath)
     {
         string normalizedRequestedPath = ObjectResolvedPath.FromGamePath(requestedPath).Path;

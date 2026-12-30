@@ -1,7 +1,6 @@
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using Intoner.Objects.Resources;
-using System.Text;
 
 namespace Intoner.Objects.Interop
 {
@@ -72,7 +71,7 @@ namespace Intoner.Objects.Interop
         internal void BindResources(ObjectResourceTracker tracker, ObjectResourceScope rootScope)
         {
             RootPath = rootScope.ResolvedPath;
-            if (rootScope.HasCollection)
+            if (rootScope.IsScoped)
                 _resources = new(tracker, rootScope);
         }
 
@@ -81,6 +80,7 @@ namespace Intoner.Objects.Interop
             if (_resources is not { } resources)
                 return false;
 
+            using var writes = ObjectResourceLog.DeferWrites();
             lock (resources)
             {
                 SharedGroupLayoutInstance* instance = Instance;
@@ -109,6 +109,7 @@ namespace Intoner.Objects.Interop
             if (Interlocked.Exchange(ref _resources, null) is not { } resources)
                 return;
 
+            using var writes = ObjectResourceLog.DeferWrites();
             lock (resources)
                 resources.Clear();
         }
@@ -118,15 +119,28 @@ namespace Intoner.Objects.Interop
             private ObjectResourceRegistration _instance = new();
             private ObjectResourceRegistration _handle = new();
             private ObjectResourceScope _scope;
-            private byte[] _primaryPath = [];
+            private byte[]? _primaryPath;
 
             internal bool Update(SharedGroupLayoutInstance* instance)
             {
-                ReadOnlySpan<byte> path = instance->GetPrimaryPath().AsSpan();
-                bool changed = !_scope.HasCollection || !path.SequenceEqual(_primaryPath);
+                if (!ObjectLayoutInterop.TryGetInstancePath(instance->GetPrimaryPath(), out var path))
+                {
+                    bool registered = _instance.IsRegistered || _handle.IsRegistered;
+                    Clear();
+                    return registered;
+                }
+
+                bool changed = _primaryPath is null || !path.SequenceEqual(_primaryPath);
+
                 if (changed)
                 {
-                    _scope = path.IsEmpty ? rootScope : new(rootScope.ResourceCollectionId, Encoding.UTF8.GetString(path));
+                    if (path.IsEmpty)
+                        _scope = rootScope;
+                    else if (ObjectResourcePathEncoding.TryDecodeUtf8(path, out string primary))
+                        _scope = rootScope.WithPrimaryPath(primary);
+                    else
+                        _scope = default;
+
                     _primaryPath = path.ToArray();
                 }
 
@@ -134,6 +148,7 @@ namespace Intoner.Objects.Interop
                     _instance.UpdateRootInstance(tracker, (nint)instance, _scope);
 
                 nint handle = (nint)instance->ResourceHandle;
+
                 if (changed || _handle.Address != handle)
                     _handle.UpdateRootHandle(tracker, handle, _scope);
 
@@ -144,6 +159,8 @@ namespace Intoner.Objects.Interop
             {
                 _instance.Clear(tracker);
                 _handle.Clear(tracker);
+                _primaryPath = null;
+                _scope = default;
             }
         }
     }

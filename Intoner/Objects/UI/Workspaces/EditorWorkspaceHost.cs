@@ -183,7 +183,7 @@ internal sealed class EditorWorkspaceHost
 
         if (_workspaceMode == WorkspaceMode.Collections)
         {
-            _collections.DrawCollectionsWorkspace(frame.Scene.Objects, frame.Scene.ActiveObjectIds);
+            _collections.DrawCollectionsWorkspace(frame.Scene);
             return;
         }
 

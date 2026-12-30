@@ -3,6 +3,7 @@ using Intoner.Objects.Models;
 using Intoner.Objects.Resources;
 using Intoner.Scene;
 using Intoner.Utils;
+using System.Collections.Immutable;
 using System.Runtime.InteropServices;
 
 namespace Intoner.Objects.Runtime;
@@ -79,6 +80,9 @@ internal interface IObjectScene
     /// </summary>
     void MarkNeedsRefresh();
 
+    /// <summary> schedules a resource refresh for objects using this collection </summary>
+    void HandleCollectionChanged(string collectionId);
+
     /// <summary>
     /// Checks whether temporary scene mutations can be applied immediately.
     /// </summary>
@@ -114,8 +118,9 @@ internal interface IObjectScene
 
 internal sealed class ObjectScene : IObjectScene, IDisposable
 {
+    private static readonly ImmutableHashSet<string> NoCollections = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase);
+
     private readonly IFramework                     _framework;
-    private readonly IObjectKindService             _objectKindService;
     private readonly IObjectSceneSnapshotResolver   _snapshotResolver;
     private readonly IObjectSceneState              _sceneState;
     private readonly IObjectSceneMutationService    _sceneMutations;
@@ -124,13 +129,14 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
     private readonly IObjectResolvedCollectionStore _collectionStore;
     private readonly ObjectFrameworkDiagnostics     _frameworkDiagnostics;
     private readonly List<ObjectBoundsSnapshot> _boundsBuffer = [];
+    private HashSet<Guid>? _resourceRetries;
+    private ImmutableHashSet<string> _changedCollections = NoCollections;
     private long? _blockedFurnitureSlotReleaseRevision;
 
     public event Action? SceneRefreshed;
 
     public ObjectScene(
         IFramework framework,
-        IObjectKindService objectKindService,
         IObjectSceneSnapshotResolver snapshotResolver,
         IObjectSceneState sceneState,
         IObjectSceneMutationService sceneMutations,
@@ -140,7 +146,6 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
         ObjectFrameworkDiagnostics frameworkDiagnostics)
     {
         _framework = framework;
-        _objectKindService = objectKindService;
         _snapshotResolver = snapshotResolver;
         _sceneState = sceneState;
         _sceneMutations = sceneMutations;
@@ -212,12 +217,7 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
     {
         _locationService.LocationInvalidated -= HandleLocationInvalidated;
         FrameworkThreadUtility.RunDuringShutdown(_framework, () =>
-        {
-            if (!FrameworkUnloadUtility.IsGameFrameworkDestroying())
-            {
-                _sceneMutations.ClearAllActiveEntries(removePersistedState: false);
-            }
-        });
+            ClearScene(FrameworkUnloadUtility.IsGameFrameworkDestroying() ? [] : _sceneState.RemoveAllEntries()));
     }
 
     public SceneReloadResult ReloadForCurrentLocation()
@@ -245,8 +245,7 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
     public void HandleZoneSwitchStart()
     {
         _sceneState.BeginZoning();
-        _blockedFurnitureSlotReleaseRevision = null;
-        _sceneMutations.ClearAllActiveEntries(removePersistedState: false);
+        ClearScene(_sceneState.RemoveAllEntries());
         SceneRefreshed?.Invoke();
     }
 
@@ -256,11 +255,35 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
     public void HandleLogout()
         => HandleZoneSwitchStart();
 
+    public void HandleCollectionChanged(string collectionId)
+    {
+        if (!_sceneState.GetRefreshState().HasLoadedLocation)
+            _sceneState.MarkNeedsRefresh();
+        else
+            ImmutableInterlocked.Update(ref _changedCollections, static (ids, id) => ids.Add(id), collectionId);
+    }
+
     private void RefreshObjectsForCurrentLocation()
     {
+        var collections = Volatile.Read(ref _changedCollections);
+        if (!collections.IsEmpty)
+            collections = Interlocked.Exchange(ref _changedCollections, NoCollections);
+
+        var changes = _resourceRetries;
+        _resourceRetries = null;
         var refreshState = _sceneState.GetRefreshState();
+
         if (!ShouldReloadForCurrentLocation(refreshState, out var currentLocation))
         {
+            if (refreshState.IsZoning || !refreshState.HasLoadedLocation || refreshState.NeedsRefresh)
+                return;
+
+            if (!collections.IsEmpty)
+                CollectChanges(collections, changes ??= []);
+
+            if (changes is { Count: > 0 })
+                RefreshPlacements(changes);
+
             return;
         }
 
@@ -268,6 +291,39 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
         if (result.IsApplied)
         {
             SceneRefreshed?.Invoke();
+        }
+    }
+
+    private void CollectChanges(ImmutableHashSet<string> collections, HashSet<Guid> affected)
+    {
+        foreach (var entry in _sceneState.GetEntriesSnapshot())
+        {
+            var snapshot = entry.Snapshot;
+            if (collections.Contains(snapshot.CollectionId))
+                affected.Add(snapshot.Id);
+        }
+
+        foreach (var id in _sceneState.GetRuntimeFailureCodes().Keys)
+            if (_snapshotResolver.TryGetSceneSnapshot(id, out var item) && collections.Contains(item.CollectionId))
+                affected.Add(id);
+    }
+
+    private void RefreshPlacements(IReadOnlySet<Guid> changes)
+    {
+        long slotRevision = _runtimeFactory.FurnitureSlotReleaseRevision;
+        foreach (Guid id in changes)
+        {
+            bool active = _sceneState.TryGetEntry(id, out var entry);
+
+            if (_sceneState.TryGetRuntimeFailureCode(id, out _)
+             && (!active || !_snapshotResolver.TryGetSceneSnapshot(id, out var saved) || saved != entry.Snapshot))
+            {
+                _sceneState.MarkNeedsRefresh();
+                return;
+            }
+
+            if (active && !TryRefreshResources(entry) && ShouldRetry(id, slotRevision))
+                (_resourceRetries ??= []).Add(id);
         }
     }
 
@@ -385,8 +441,7 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
 
     private SceneReloadResult ClearSceneForInvalidLocation()
     {
-        _blockedFurnitureSlotReleaseRevision = null;
-        _sceneMutations.ClearAllActiveEntries(removePersistedState: false);
+        ClearScene(_sceneState.RemoveAllEntries());
         _sceneState.ClearLoadedLocation(needsRefresh: false);
         return SceneReloadResult.InvalidLocation;
     }
@@ -394,17 +449,9 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
     private SceneReloadResult ReconcileEntries(IReadOnlyList<ObjectSceneLoadRequest> desiredRequests)
     {
         HashSet<Guid> desiredIds = desiredRequests.Select(static request => request.Snapshot.Id).ToHashSet();
-        List<ObjectSceneEntry> entriesToDestroy = [];
-        foreach (ObjectSceneEntry entry in _sceneState.GetEntriesSnapshot().Where(entry => !desiredIds.Contains(entry.Snapshot.Id)))
-        {
-            _sceneState.TryRemoveEntry(entry.Snapshot.Id, out _);
-            entriesToDestroy.Add(entry);
-        }
-
-        _sceneState.ClearRuntimeFailuresExcept(desiredIds);
-        _sceneMutations.DestroyEntries(entriesToDestroy);
+        _sceneMutations.DestroyEntries(_sceneState.RemoveAllEntries(desiredIds));
         long furnitureSlotReleaseRevision = _runtimeFactory.FurnitureSlotReleaseRevision;
-        bool furnitureCapacityBlocked = false;
+        _blockedFurnitureSlotReleaseRevision = null;
         bool loadedAll = true;
         bool needsRetry = false;
 
@@ -415,84 +462,72 @@ internal sealed class ObjectScene : IObjectScene, IDisposable
                 continue;
             }
 
-            _sceneState.TryGetRuntimeFailureCode(request.Snapshot.Id, out string? failureCode);
             loadedAll = false;
-            needsRetry |= ObjectRuntimeFailureCodes.ShouldRetrySceneLoad(failureCode);
-            furnitureCapacityBlocked |= string.Equals(failureCode, ObjectRuntimeFailureCodes.FurnitureCapacityExhausted, StringComparison.Ordinal);
+            needsRetry |= ShouldRetry(request.Snapshot.Id, furnitureSlotReleaseRevision);
         }
 
-        _blockedFurnitureSlotReleaseRevision = furnitureCapacityBlocked ? furnitureSlotReleaseRevision : null;
         return SceneReloadResult.LoadedLocation(loadedAll, needsRetry);
+    }
+
+    private void ClearScene(IReadOnlyList<ObjectSceneEntry> entries)
+    {
+        _blockedFurnitureSlotReleaseRevision = null;
+        _sceneMutations.DestroyEntries(entries);
+    }
+
+    private bool ShouldRetry(Guid id, long slotRevision)
+    {
+        _sceneState.TryGetRuntimeFailureCode(id, out string? failure);
+
+        if (string.Equals(failure, ObjectRuntimeFailureCodes.FurnitureCapacityExhausted, StringComparison.Ordinal))
+            _blockedFurnitureSlotReleaseRevision ??= slotRevision;
+
+        return ObjectRuntimeFailureCodes.ShouldRetrySceneLoad(failure);
     }
 
     private bool TryReconcileEntry(ObjectSceneLoadRequest request)
     {
-        if (_sceneState.TryGetEntry(request.Snapshot.Id, out ObjectSceneEntry entry))
+        ObjectSnapshot snapshot = request.Snapshot;
+
+        if (!_sceneState.TryGetEntry(snapshot.Id, out ObjectSceneEntry entry))
         {
-            switch (TryReuseActiveEntry(entry, request))
-            {
-                case ObjectRuntimeUpdateResult.Applied:
-                    _sceneState.ClearRuntimeFailure(request.Snapshot.Id);
-                    return true;
-                case ObjectRuntimeUpdateResult.RequiresRecreate:
-                    return _sceneMutations.TryReplaceObject(request.Snapshot, request.Source);
-                default:
-                    return false;
-            }
+            return _sceneMutations.TryCreateActiveObject(snapshot, request.Source);
         }
 
-        if (!_objectKindService.CanCreate(request.Snapshot.Kind))
-        {
-            _sceneState.SetRuntimeFailure(request.Snapshot.Id, ObjectRuntimeFailureCodes.ServiceMissing);
+        if (entry.Runtime.Kind != snapshot.Kind)
+            return _sceneMutations.TryReplaceObject(snapshot, request.Source);
+
+        if ((entry.Source != request.Source || entry.Snapshot != snapshot)
+         && (!_sceneMutations.TryUpdateActiveObject(snapshot, request.Source) || !_sceneState.TryGetEntry(snapshot.Id, out entry)))
             return false;
-        }
 
-        return _sceneMutations.TryCreateActiveObject(request.Snapshot, request.Source);
+        return TryRefreshResources(entry);
     }
 
-    private ObjectRuntimeUpdateResult TryReuseActiveEntry(ObjectSceneEntry entry, ObjectSceneLoadRequest desiredRequest)
+    private bool TryRefreshResources(ObjectSceneEntry entry)
     {
-        if (entry.Runtime.Kind != desiredRequest.Snapshot.Kind)
+        ObjectSnapshot snapshot = entry.Snapshot;
+        ObjectResourceRoots roots = ObjectResourceRoots.FromModel(snapshot.Model);
+        var revision = _collectionStore.GetCollectionRevision(snapshot.CollectionId, roots);
+
+        if (entry.ResourceCollection.CanKeepLoadedResources(revision, roots))
         {
-            return ObjectRuntimeUpdateResult.RequiresRecreate;
+            _sceneState.ClearRuntimeFailure(snapshot.Id);
+            return true;
         }
 
-        if ((entry.Source != desiredRequest.Source || entry.Snapshot != desiredRequest.Snapshot)
-            && (!_sceneMutations.TryUpdateActiveObject(desiredRequest.Snapshot, desiredRequest.Source)
-                || !_sceneState.TryGetEntry(desiredRequest.Snapshot.Id, out entry)))
-        {
-            return ObjectRuntimeUpdateResult.Rejected;
-        }
-
-        ObjectResourceRoots roots = ObjectResourceRoots.FromModel(desiredRequest.Snapshot.Model);
-        ObjectResourceRevision? currentCollectionRevision = _collectionStore.GetCollectionRevision(
-            desiredRequest.Snapshot.CollectionId, roots);
-        if (entry.ResourceCollection.CanKeepLoadedResources(currentCollectionRevision, roots))
-        {
-            return ObjectRuntimeUpdateResult.Applied;
-        }
-
-        ObjectRuntimeUpdateResult result = entry.Runtime.TryRefreshResources(desiredRequest.Snapshot);
-        switch (result)
+        switch (entry.Runtime.TryRefreshResources(snapshot))
         {
             case ObjectRuntimeUpdateResult.Applied:
-                UpsertEntryResourceCollection(entry, SceneResourceCollectionState.Current(entry.Runtime.ResourceRevision));
-                break;
-            case ObjectRuntimeUpdateResult.Rejected:
-                _sceneState.SetRuntimeFailure(entry.Snapshot.Id, ObjectRuntimeFailureCodes.UpdateRejected);
-                break;
+                _sceneState.UpsertEntry(entry.WithResources(SceneResourceCollectionState.Current(entry.Runtime.ResourceRevision)));
+                return true;
+            case ObjectRuntimeUpdateResult.RequiresRecreate:
+                return _sceneMutations.TryReplaceObject(snapshot, entry.Source);
+            default:
+                _sceneState.SetRuntimeFailure(snapshot.Id, ObjectRuntimeFailureCodes.UpdateRejected);
+                return false;
         }
-
-        return result;
     }
-
-    private void UpsertEntryResourceCollection(ObjectSceneEntry entry, SceneResourceCollectionState resourceCollection)
-        => _sceneState.UpsertEntry(new ObjectSceneEntry
-        {
-            Runtime = entry.Runtime,
-            Source = entry.Source,
-            ResourceCollection = resourceCollection,
-        });
 
     private bool TryCreateInactiveRuntimeStateSnapshot(
         Guid id,

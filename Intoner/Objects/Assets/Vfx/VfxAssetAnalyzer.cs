@@ -271,7 +271,7 @@ internal static class VfxAssetAnalyzer
             return AssetDependencyPaths.Empty;
         }
 
-        using ObjectAssetFileData file = ObjectAssetFileUtility.ReadResolvedFile(gameData, vfxPath, cancellationToken);
+        using ObjectAssetFileData file = ResolvedAssetReader.Full.Read(gameData, vfxPath, cancellationToken);
         return CollectAvfxDependencyPaths(file, cancellationToken);
     }
 

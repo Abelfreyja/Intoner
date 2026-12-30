@@ -56,7 +56,7 @@ internal sealed unsafe class FurnitureObjectRuntime : ObjectRuntime
         _emoteGuard           = emoteGuard;
         _frameworkDiagnostics = frameworkDiagnostics;
 
-        _nativeState = new FurnitureNativeState(frameworkDiagnostics);
+        _nativeState = new FurnitureNativeState(native, frameworkDiagnostics);
         _visualState = new(ApplyRuntimeStateUnsafe, static (model, previous) => model.NeedsDrawUpdate(previous),
             model => FurnitureSceneInterop.TryApplyDrawState(Instance, model));
         _visualState.RequestReplay();
@@ -107,7 +107,7 @@ internal sealed unsafe class FurnitureObjectRuntime : ObjectRuntime
     }
 
     public override ObjectRuntimeBounds GetBounds()
-        => _nativeState.GetBounds(Instance);
+        => _nativeState.GetBounds();
 
     public override bool ContainsCollider(nint colliderAddress)
         => ObjectLayoutInterop.SharedGroupContainsCollider(Address, colliderAddress);
@@ -240,7 +240,7 @@ internal sealed unsafe class FurnitureObjectRuntime : ObjectRuntime
 
     private void RefreshNativeState(bool childReady)
     {
-        _nativeState.Observe(Instance, childReady);
+        _nativeState.Observe(childReady, ((FurnitureModel)Snapshot.Model).Emission);
         if (_nativeState.MembershipChanged || _native.EmoteTargetsDirty)
         {
             _emoteGuard.RegisterInstanceTree(_native, _nativeState.Instances);

@@ -1,3 +1,4 @@
+using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using FFXIVClientStructs.STD;
 using Intoner.Objects.Models;
 using Intoner.Objects.Utils;
@@ -16,7 +17,6 @@ namespace Intoner.Objects.Interop;
 internal sealed unsafe partial class BgObjectSceneInterop(nint boundsManagerAddress)
 {
     private const byte DestroyFlagsFree = 1;
-    private const byte ModelResourceLoadedState = 7;
 
     private static ReadOnlySpan<byte> PoolName
         => "Intoner.BgObject\0"u8;
@@ -146,9 +146,7 @@ internal sealed unsafe partial class BgObjectSceneInterop(nint boundsManagerAddr
 
     public static bool IsModelLoaded(SceneBgObject* bgObject)
         => ObjectSceneInterop.IsDrawObjectLoaded((DrawObject*)bgObject)
-            && bgObject->ModelResourceHandle != null
-            && bgObject->ModelResourceHandle->ReadState == 2
-            && bgObject->ModelResourceHandle->LoadState == ModelResourceLoadedState;
+            && ObjectSceneInterop.IsResourceLoaded((ResourceHandle*)bgObject->ModelResourceHandle);
 
     public static AxisAlignedBounds* GetModelBounds(SceneBgObject* graphics)
         => IsModelLoaded(graphics) ? graphics->ModelResourceHandle->AxisAlignedBounds : null;
@@ -170,6 +168,64 @@ internal sealed unsafe partial class BgObjectSceneInterop(nint boundsManagerAddr
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct ModelLoadState(nint Handle, byte DrawState, byte ReadState,
         byte LoadState, uint ResourceLodBytes, byte LodCount);
+
+    [StructLayout(LayoutKind.Auto)]
+    internal struct EmissionState
+    {
+        private const int PowerOffset = 0xCD;
+
+        private MaterialEmission _settings;
+        private byte _originalPower;
+        private byte _appliedPower;
+        private Tint _originalTint;
+        private Tint _appliedTint;
+
+        public readonly bool Active => !_settings.IsDefault;
+
+        public void Update(SceneBgObject* graphics, MaterialEmission settings)
+        {
+            ref byte power = ref ((byte*)graphics)[PowerOffset];
+            bool powerChanged = _settings.Strength.HasValue && power != _appliedPower;
+            if (powerChanged || !Nullable.Equals(settings.Strength, _settings.Strength))
+            {
+                if (powerChanged || !_settings.Strength.HasValue)
+                    _originalPower = power;
+
+                _appliedPower = settings.Strength is { } fraction ? (byte)MathF.Round(_originalPower * fraction) : _originalPower;
+                if (power != _appliedPower)
+                    power = _appliedPower;
+            }
+
+            if (settings.Color.HasValue || _settings.Color.HasValue)
+            {
+                Tint current = new(graphics->Color.RGBA, graphics->ColorIntensity);
+                if (!_settings.Color.HasValue || current != _appliedTint)
+                    _originalTint = current;
+
+                if (_settings.Color != settings.Color)
+                    _appliedTint = settings.Color is { } color ? Tint.Encode(color) : _originalTint;
+
+                if (current != _appliedTint)
+                {
+                    graphics->ColorIntensity = _appliedTint.Intensity;
+                    graphics->Color.RGBA = _appliedTint.Rgba;
+                }
+            }
+
+            _settings = settings;
+        }
+
+        [StructLayout(LayoutKind.Auto)]
+        private readonly record struct Tint(uint Rgba, byte Intensity)
+        {
+            public static Tint Encode(Vector4 color)
+            {
+                Vector3 rgb = Vector3.SquareRoot(new(color.X, color.Y, color.Z));
+                byte scale = (byte)Math.Clamp(MathF.Ceiling(Math.Max(rgb.X, Math.Max(rgb.Y, rgb.Z))), 1f, 255f);
+                return new(ColorUtility.ToByteColor(new(rgb / scale, color.W)).RGBA, scale);
+            }
+        }
+    }
 
     private static void ApplyDyeColor(SceneBgObject* bgObject, Vector4 dyeColor)
     {

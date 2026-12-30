@@ -109,7 +109,7 @@ internal sealed class SharedGroupAssetResolver(IObjectAssetFiles gameData, Layou
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            using ObjectAssetFileData file = ObjectAssetFileUtility.ReadResolvedFile(gameData, effectivePath, cancellationToken);
+            using ObjectAssetFileData file = ResolvedAssetReader.Full.Read(gameData, effectivePath, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
 
             if (file.Data is not { } bytes)

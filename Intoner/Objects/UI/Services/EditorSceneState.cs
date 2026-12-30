@@ -231,7 +231,7 @@ internal sealed class EditorSceneState
             };
 
             if (persistentChanged)
-                _selection.Items.UpdateGroups(_editorSceneData.Groups);
+                _selection.Items.UpdateScene(_editorSceneData);
 
             return _editorSceneData;
         }

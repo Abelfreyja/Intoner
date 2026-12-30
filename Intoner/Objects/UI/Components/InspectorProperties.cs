@@ -19,7 +19,7 @@ internal sealed class InspectorProperties(
 
     public void Reset() => _input.Reset();
 
-    public void Draw(ObjectSceneItemSnapshot snapshot, InspectorMultiSelection? selected)
+    public void Draw(ObjectSceneItemSnapshot snapshot, InspectorMultiSelection? selected, IReadOnlyList<ObjectSnapshot> collectionTargets)
     {
         using var table = EditorPropertyTable.Begin("commonInspector");
         if (!table)
@@ -42,7 +42,10 @@ internal sealed class InspectorProperties(
                 Record("CommonName", SceneHistoryKind.Organization, $"Rename {ItemTypeName(snapshot)}", snapshot with { Name = name }, immediate: false);
         }
 
-        DrawOrganizationRows(snapshot, selected);
+        DrawOrganizationRows(snapshot, selected?.Transforms);
+
+        if (collectionTargets.Count > 0)
+            DrawCollection(collectionTargets);
 
         if (selected is not null)
         {
@@ -76,9 +79,8 @@ internal sealed class InspectorProperties(
     private static string ItemTypeName(ObjectSceneItemSnapshot snapshot)
         => snapshot is SceneGroupSnapshot ? "Group" : "Object";
 
-    private void DrawOrganizationRows(ObjectSceneItemSnapshot snapshot, InspectorMultiSelection? selected)
+    private void DrawOrganizationRows(ObjectSceneItemSnapshot snapshot, InspectorTransformTargets? targets)
     {
-        var targets = selected?.Transforms;
         var roots = targets?.Roots;
 
         if (roots is not null)
@@ -106,9 +108,6 @@ internal sealed class InspectorProperties(
             if (EditorFieldFrame.FinishInput(ImGui.InputTextWithHint("##commonFolderPath", FolderSelectionMenu.RootLabel, ref folder, 256)))
                 SetSingleFolder(folder, immediate: false);
         }
-
-        if ((selected?.Objects?.Items[0] ?? snapshot as ObjectSnapshot) is { } obj)
-            DrawCollection(obj, selected);
 
         void DrawDestinationRow(bool folderOnly)
         {
@@ -159,17 +158,10 @@ internal sealed class InspectorProperties(
         }
     }
 
-    private void DrawCollection(ObjectSnapshot snapshot, InspectorMultiSelection? multi)
+    private void DrawCollection(IReadOnlyList<ObjectSnapshot> targets)
     {
-        var selection = multi?.Objects;
-        int count = multi?.Transforms.Roots.Items.Count ?? 1;
-        static string CollectionId(ObjectSnapshot item) => ObjectCollectionKeyUtility.NormalizeCollectionId(item.CollectionId);
-
-        string? currentId;
-        if (selection is null)
-            currentId = CollectionId(snapshot);
-        else
-            currentId = selection.TryGet(CollectionId, out string sharedId) ? sharedId : null;
+        string? currentId = InspectorSelection.TryGet(targets, static item => ObjectCollectionKeyUtility.NormalizeCollectionId(item.CollectionId),
+            out string sharedId) ? sharedId : null;
 
         string? currentName = currentId is { Length: > 0 } ? collections.GetCollectionName(currentId) : null;
         string? previewLabel = currentId switch
@@ -178,8 +170,7 @@ internal sealed class InspectorProperties(
             "" => "<none>",
             _ => currentName ?? $"<missing: {currentId}>",
         };
-        EditorPropertyTable.NextRow(selection is not null && selection.Items.Count < count
-            ? new EditorPropertyLabel("Collection", selection.Items, count) : "Collection");
+        EditorPropertyTable.NextRow("Collection");
         using var combo = EditorFieldFrame.Combo("##commonCollection", previewLabel);
         if (!combo)
         {
@@ -235,12 +226,7 @@ internal sealed class InspectorProperties(
             if (currentId is not null && ObjectCollectionKeyUtility.Matches(currentId, normalized))
                 return;
 
-            if (selection is not null)
-                commands.ApplyObjectCollectionToSelectedObjects(normalized, selection.Items);
-            else
-                history.ApplyInspectorSnapshotEdit("CommonCollection", SceneHistoryKind.Appearance,
-                    normalized.Length == 0 ? "Clear Object Collection" : "Set Object Collection", snapshot,
-                    snapshot with { CollectionId = normalized }, recordImmediately: true);
+            commands.ApplyObjectCollectionToSelectedObjects(normalized, targets);
         }
     }
 }

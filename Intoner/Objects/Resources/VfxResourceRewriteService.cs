@@ -106,18 +106,19 @@ internal sealed unsafe class VfxResourceRewriteService : IVfxResourceRewriteServ
 
     private VfxResourceIdentity? ResolveResourceIdentity(ObjectResolvedRootPath rootPath, uint? isolatedResourceHash)
     {
-        if (rootPath.ResourceCollectionId.Length == 0)
+        if (!rootPath.Scope.IsScoped)
         {
             return isolatedResourceHash.HasValue ? new VfxResourceIdentity(isolatedResourceHash.Value, 0) : null;
         }
 
         if (!_loadScope.TryReadActiveCollection(out ObjectCollectionResolveData collection)
-            || !string.Equals(collection.CollectionId, rootPath.ResourceCollectionId, StringComparison.OrdinalIgnoreCase))
+            || collection.ResourceScopeId != rootPath.Scope.ResourceScopeId
+            || !rootPath.Scope.MatchesCollection(collection.CollectionId))
         {
             return null;
         }
 
-        string handlePath = ObjectScopedResourcePathUtility.Create(collection.ResourceScopeId, rootPath.ResolvedPath);
+        string handlePath = ObjectScopedResourcePathUtility.Create(collection.ResourceScopeId, rootPath.Scope.ResolvedPath);
         return handlePath.Length > 0
             ? new VfxResourceIdentity(unchecked((uint)ObjectResourcePathEncoding.ComputeResourceHash(handlePath, null)), collection.ResourceScopeId)
             : null;
@@ -264,7 +265,7 @@ internal sealed unsafe class VfxResourceRewriteService : IVfxResourceRewriteServ
         HashSet<string> paths = new(StringComparer.OrdinalIgnoreCase);
         AddResourcePathAliases(paths, rootPath.RequestedPath);
         AddResourcePathAliases(paths, rootPath.CreatePath);
-        AddResourcePathAliases(paths, rootPath.ResolvedPath);
+        AddResourcePathAliases(paths, rootPath.Scope.ResolvedPath);
         return paths.ToArray();
     }
 

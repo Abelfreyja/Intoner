@@ -1,7 +1,5 @@
-using Dalamud.Plugin.Services;
 using Intoner.Objects.Assets;
 using Intoner.Objects.Resources;
-using Intoner.Objects.Utils;
 using Intoner.Scene;
 using Microsoft.Extensions.Logging;
 
@@ -35,7 +33,7 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
     }
 
     private readonly ILogger<ObjectModelSelectionGeometryCache> _logger;
-    private readonly IDataManager _gameData;
+    private readonly IObjectAssetFiles _gameData;
     private readonly Lock _cacheLock = new();
     private readonly Dictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentExclusiveSchedulerPair _buildScheduler = new(TaskScheduler.Default, maxConcurrencyLevel: MaxConcurrentBuilds);
@@ -44,7 +42,7 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
     private DateTime _nextTrimUtc;
     private bool _disposed;
 
-    public ObjectModelSelectionGeometryCache(ILogger<ObjectModelSelectionGeometryCache> logger, IDataManager gameData)
+    public ObjectModelSelectionGeometryCache(ILogger<ObjectModelSelectionGeometryCache> logger, IObjectAssetFiles gameData)
     {
         _logger = logger;
         _gameData = gameData;
@@ -239,12 +237,13 @@ internal sealed class ObjectModelSelectionGeometryCache : ISceneSelectionGeometr
         try
         {
             _disposeToken.ThrowIfCancellationRequested();
-            byte[]? data = ObjectLocalFilePathUtility.IsLocalFilePath(modelPath)
-                ? ObjectAssetFileUtility.TryReadLocalFileBytes(modelPath, _disposeToken)
-                : _gameData.GetFile(modelPath)?.Data;
+            if (!ObjectResolvedPath.TryCreate(modelPath, out ObjectResolvedPath path))
+                return null;
+
+            using ObjectAssetFileData file = ResolvedAssetReader.Full.Read(_gameData, path, _disposeToken);
             _disposeToken.ThrowIfCancellationRequested();
 
-            if (data is null)
+            if (!file.IsComplete || file.Data is not { } data)
             {
                 _logger.LogDebug("object selection geometry missing file {ModelPath}", modelPath);
                 return null;

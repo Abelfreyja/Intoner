@@ -18,6 +18,7 @@ internal sealed record ObjectCollectionResolveData
     public long ContentSignature { get; init; }
     public long ResourceScopeId { get; init; }
     public bool UsesResourceViews { get; init; }
+    public ImmutableArray<string> MemoryPaths { get; init; } = [];
     public IReadOnlyDictionary<string, ObjectResolvedPath> Redirects { get; init; }
         = ImmutableDictionary<string, ObjectResolvedPath>.Empty;
     public IReadOnlyDictionary<string, CollectionResourceRevision> ResourceRevisions { get; init; }
@@ -497,7 +498,8 @@ internal sealed class ObjectResolvedCollectionStore : IObjectResolvedCollectionS
             {
                 CollectionsByResourceScopeId = current.CollectionsByResourceScopeId.Remove(resourceScopeId),
             });
-            _memoryResources.ReleaseOwner(GetMemoryOwner(resourceScopeId));
+            if (!snapshot.MemoryPaths.IsEmpty)
+                _memoryResources.ReleaseOwner(GetMemoryOwner(resourceScopeId));
         }
     }
 
@@ -546,12 +548,13 @@ internal sealed class ObjectResolvedCollectionStore : IObjectResolvedCollectionS
         return new ObjectCollectionResolveData
         {
             CollectionId = collectionId,
-            Revision = Interlocked.Increment(ref _nextRuntimeRevision),
             ContentSignature = contentSignature,
-            ResourceScopeId = ObjectResourceIdentity.Next(),
-            Redirects = redirectSnapshot,
             ResourceRevisions = resourceRevisions,
             UsesResourceViews = resourceViews is not null,
+            Revision = Interlocked.Increment(ref _nextRuntimeRevision),
+            ResourceScopeId = ObjectResourceIdentity.Next(),
+            Redirects = redirectSnapshot,
+            MemoryPaths = [..redirectSnapshot.Values.Where(static path => path.IsMemory).Select(static path => path.Path)],
         };
     }
 
@@ -571,35 +574,42 @@ internal sealed class ObjectResolvedCollectionStore : IObjectResolvedCollectionS
     private void PublishCollections(ImmutableDictionary<string, ObjectCollectionResolveData> collections)
     {
         StoreState current = Volatile.Read(ref _state);
-        ImmutableDictionary<long, ObjectCollectionResolveData>.Builder byResourceScopeId
-            = ImmutableDictionary.CreateBuilder<long, ObjectCollectionResolveData>();
-        foreach (long scopeId in _scopeLeaseCounts.Keys)
-        {
-            byResourceScopeId[scopeId] = current.CollectionsByResourceScopeId[scopeId];
-        }
+        var generations = current.CollectionsByResourceScopeId.ToBuilder();
 
         foreach (ObjectCollectionResolveData collection in collections.Values)
         {
-            byResourceScopeId[collection.ResourceScopeId] = collection;
-            if (current.CollectionsByResourceScopeId.ContainsKey(collection.ResourceScopeId))
-            {
+            if (!generations.TryAdd(collection.ResourceScopeId, collection))
                 continue;
-            }
 
-            string memoryOwner = GetMemoryOwner(collection.ResourceScopeId);
-            foreach (ObjectResolvedPath path in collection.Redirects.Values.Where(static path => path.IsMemory))
-            {
-                _memoryResources.TryAcquireResource(memoryOwner, path.Path, out _);
-            }
+            if (collection.MemoryPaths.IsEmpty)
+                continue;
+
+            string owner = GetMemoryOwner(collection.ResourceScopeId);
+            foreach (string path in collection.MemoryPaths)
+                _memoryResources.TryAcquireResource(owner, path, out _);
         }
 
-        List<long> retiredScopeIds = current.CollectionsByResourceScopeId.Keys.Where(scopeId => !byResourceScopeId.ContainsKey(scopeId)).ToList();
-
-        Volatile.Write(ref _state, new StoreState(collections, byResourceScopeId.ToImmutable()));
-        foreach (long scopeId in retiredScopeIds)
+        var previous = _disposed ? current.CollectionsByResourceScopeId.Values : current.Collections.Values;
+        List<long>? retired = null;
+        foreach (ObjectCollectionResolveData collection in previous)
         {
-            _memoryResources.ReleaseOwner(GetMemoryOwner(scopeId));
+            long id = collection.ResourceScopeId;
+
+            if (_scopeLeaseCounts.ContainsKey(id) || ReferenceEquals(collections.GetValueOrDefault(collection.CollectionId), collection))
+                continue;
+
+            generations.Remove(id);
+            if (!collection.MemoryPaths.IsEmpty)
+                (retired ??= []).Add(id);
         }
+
+        Volatile.Write(ref _state, new StoreState(collections, generations.ToImmutable()));
+
+        if (retired is null)
+            return;
+
+        foreach (long id in retired)
+            _memoryResources.ReleaseOwner(GetMemoryOwner(id));
     }
 
     private string GetMemoryOwner(long resourceScopeId)
@@ -803,14 +813,7 @@ internal sealed class ObjectResolvedCollectionStore : IObjectResolvedCollectionS
 
     private void RaiseCollectionChanged(ObjectResolvedCollectionChangedInfo info)
     {
-        Action<ObjectResolvedCollectionChangedInfo>? handlers = CollectionChanged;
-        if (handlers is null)
-        {
-            return;
-        }
-
-        foreach (Action<ObjectResolvedCollectionChangedInfo> handler in handlers.GetInvocationList()
-                     .Cast<Action<ObjectResolvedCollectionChangedInfo>>())
+        foreach (var handler in Delegate.EnumerateInvocationList(CollectionChanged))
         {
             try
             {

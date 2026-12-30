@@ -204,7 +204,7 @@ internal sealed partial class SceneItemInspector
         using var tableColors = PushPropertyTableColors();
         using var borders = new EditorFieldFrame.InputBorders(multi is null ? default : _pixelPattern.GetWrapOrEmpty().Handle);
         if (sections.Draw("Properties", FontAwesomeIcon.SlidersH))
-            _properties.Draw(snapshot, multi);
+            _properties.Draw(snapshot, multi, _interaction.Selection.Items.ResolveObjects());
         if (sections.Draw("Transform", FontAwesomeIcon.ArrowsAlt))
             DrawInspectorTransform(snapshot, scene);
         if (multi is null ? snapshot is SceneGroupSnapshot : multi.Pivots is not null)

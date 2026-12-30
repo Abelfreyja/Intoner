@@ -123,8 +123,11 @@ internal sealed class SelectionModelRows<TModel>(InspectorSelection<ObjectSnapsh
     public SelectionModelRows<TModel>? Matching(Func<ObjectSnapshot, bool> predicate)
         => WithTargets(Selection.Matching(predicate));
 
+    public SelectionModelRows<TModel>? Matching<TState>(TState state, Func<ObjectSnapshot, TState, bool> predicate)
+        => WithTargets(Selection.Matching(state, predicate));
+
     public SelectionModelRows<TModel>? MatchingModels(Func<TModel, bool> predicate)
-        => WithTargets(Selection.Matching(predicate, static (item, test) => test((TModel)item.Model)));
+        => Matching(predicate, static (item, test) => test((TModel)item.Model));
 
     private SelectionModelRows<TModel>? WithTargets(InspectorSelection<ObjectSnapshot>? targets)
     {

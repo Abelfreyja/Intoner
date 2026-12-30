@@ -21,6 +21,7 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
     private readonly ObjectResourceScope   _resource;
     private ObjectResourceRegistration _rootHandleRegistration = new();
     private BgObjectSceneInterop.ModelLoadState? _lastModelLoadState;
+    private BgObjectSceneInterop.EmissionState _emission = new();
     private NativeBoundsInput _boundsInput = new();
     private ObjectRuntimeBounds _bounds;
 
@@ -71,6 +72,10 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
 
         LogModelLoadState();
         _visualState.Replay(Snapshot);
+        MaterialEmission emission = ((BgObjectModel)Snapshot.Model).Emission;
+        if ((_emission.Active || !emission.IsDefault) && BgObjectSceneInterop.IsModelLoaded(_bgObject))
+            _emission.Update(_bgObject, emission);
+
         UpdateRegisteredRootHandle();
     }
 
@@ -114,7 +119,7 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
 
         if (!string.Equals(_collectionId, snapshot.CollectionId, StringComparison.OrdinalIgnoreCase)
          || ResourceRevision is not { } loaded || revision is not { } current
-         || _resource.HasCollection != current.UsesResourceScope || current.Primary != loaded.Primary)
+         || _resource.IsScoped != current.UsesResourceScope || current.Primary != loaded.Primary)
         {
             return ObjectRuntimeUpdateResult.RequiresRecreate;
         }
@@ -243,7 +248,7 @@ internal sealed unsafe class BgObjectRuntime : DrawObjectRuntime
 
     private void UpdateRegisteredRootHandle()
     {
-        if (_resource.HasCollection && _bgObject != null)
+        if (_resource.IsScoped && _bgObject != null)
             _rootHandleRegistration.UpdateRootHandle(_resourceTracker, (nint)_bgObject->ModelResourceHandle, _resource);
     }
 }
